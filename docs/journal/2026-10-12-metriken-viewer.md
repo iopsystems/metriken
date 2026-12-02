@@ -19,9 +19,11 @@ the evaluation").
 The plan's GO criterion 5: `cachecannon view` and `rezolus view` show the same
 dashboard for the same archive, both served by `metriken-viewer`. rezolus
 mounts the library for `rezolus view` and builds its static site viewer from
-it; cachecannon mounts it in place of its own viewer. rezolus 6.0.0 is
+it; cachecannon mounts it in place of its own viewer. rezolus 6.0.0 was to be
 released after this step (the rezolus 6.0 entry, rezolus
-`docs/journal/2026-10-08-6-0-release-readiness.md`, decision 7).
+`docs/journal/2026-10-08-6-0-release-readiness.md`, decision 7). Superseded
+2026-12-02: the same entry's decision 8 (2026-11-05) narrowed 6.0.0 to path
+step 4 plus the step 5 work merged by then, so this step comes after 6.0.0.
 
 ## Today
 
@@ -531,7 +533,8 @@ subcommand.)
 
 ### Q9. Which consumers move inside step 7?
 
-- rezolus: required (it is the source of the code, and 6.0.0 waits for it).
+- rezolus: required (it is the source of the code; 6.0.0 waited for it until
+  rezolus readiness decision 8, 2026-11-05).
 - cachecannon: the plan's GO 5 names `cachecannon view`; cachecannon's own
   plan says "after rezolus 6.0.0".
 - systemslab: piece 5 says it mounts the same library. Its UI is Svelte; it

@@ -3,13 +3,20 @@
 **Status:** OPEN. Plan opened 2026-10-08. Path steps 1 to 3 built and
 released by 2026-10-11 (metriken-model; metriken-storage and metriken-query;
 the stream route). The rezolus agent, cachecannon and llm-perf (on main
-since 2026-10-12) serve the stream. Step 4 (`metriken-recorder`) is next.
+since 2026-10-12) serve the stream. Step 4 (`metriken-recorder`) was next on 2026-10-12; the crate was at 0.16.0
+on 2026-12-02.
+Correction 2026-12-02: rezolus's readiness entry (rezolus
+`docs/journal/2026-10-08-6-0-release-readiness.md`), decision 8 (2026-11-05),
+narrowed 6.0.0 to path step 4 plus the step 5 work merged by then. Steps 5
+(rest), 6 and 7 and the decision 7 follow-ups come after 6.0.0. The
+2026-10-12 plan below, which releases 6.0.0 after steps 4 to 7, is superseded.
 Decided 2026-10-12: rezolus's 5.x line stays on its own dependencies and
 recorder; rezolus 6.x writes `.dendro` only (`.rez`, parquet and raw output
 are removed; reading them stays), so `metriken-recorder` writes `.dendro` only
 and an agent older than 5.21.0 is refused by 6.x, replacing the rezolus
-entry's decision 1; rezolus 6.0.0 is released after steps 4 to 7 and the
-follow-ups listed in step 7; rezolus's sampler sections become a section
+entry's decision 1; rezolus 6.0.0 was to be released after steps 4 to 7 and the
+follow-ups listed in step 7 (superseded by decision 8, see the correction
+above); rezolus's sampler sections become a section
 template the agent sends in its handshake, expanded by `metriken-dashboard`,
 replacing the planned `rezolus-dashboard` crate (viewer entry, Q12). Decided
 2026-10-08:
@@ -376,7 +383,8 @@ Recommended: bindings.
 mount the same library. rezolus moves before 6.0.0 is tagged, and a
 cachecannon branch is on the released crates by then (decided 2026-10-12; it
 was planned for after, because the viewer is the part of rezolus changing
-fastest). systemslab, which today vendors rezolus's chart code at a rezolus
+fastest). Superseded 2026-11-05: rezolus readiness decision 8 puts this step
+after 6.0.0. systemslab, which today vendors rezolus's chart code at a rezolus
 revision and takes `dashboard` from a rezolus git tag, moves to
 `metriken-dashboard` and `metriken-viewer`'s assets, with the rezolus
 template registered in its registry (viewer entry, Q7), after rezolus 6.0.0,
@@ -473,12 +481,13 @@ re-exports what it moves, in the release after.
 6. **`metriken-py`** (piece 4), before any consumer outside Rust gets
    `.dendro` by default. Design and gate: [metriken-py](2026-10-12-metriken-py.md).
 7. **`metriken-dashboard` and `metriken-viewer`** (piece 5), before rezolus
-   6.0.0 (decided 2026-10-12: 6.0.0 is released after every open step and
+   6.0.0 (decided 2026-10-12: 6.0.0 was to be released after every open step and
    these follow-ups, so its wire, formats and CLI ship complete: stream frame
    size, sending only changed histogram members or sparse buckets; dendro's
    compaction keeping long-layout metadata; whether the route helper refuses
    an interval below its floor; the histogram query path; the storage scan's
-   gaps, each kept only if measured a clear win). Two metriken-storage
+   gaps, each kept only if measured a clear win). Superseded 2026-11-05: rezolus readiness decision 8 puts step 7 and
+   its follow-ups after 6.0.0. Two metriken-storage
    correctness fixes are also in scope, both found from the code and not
    reproduced ([metriken-py](2026-10-12-metriken-py.md), "A file still
    being written"): `DbSegmentStore::build` reads `segment_meta` and
