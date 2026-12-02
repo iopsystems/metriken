@@ -1,7 +1,7 @@
 # metriken-recorder: one recorder for every metriken producer
 
 **Status:** OPEN. Design 2026-10-12; the crate built 2026-10-12 (order of
-work step 3, see Built below), not yet released. This is path step 4 of
+work step 3, see Built below); released, now at 0.16.0 (2026-12-02). This is path step 4 of
 [one recording stack](2026-10-08-one-recording-stack.md) (piece 2). "Step N
 below" means this entry's own order of work. Decided 2026-10-12:
 
@@ -21,9 +21,13 @@ below" means this entry's own order of work. Decided 2026-10-12:
   stream"; the rezolus 6.0 entry is to be updated to match (decision 1
   withdrawn, and the removal of the Save as Report and `recording` writers
   added to its plan).
-- rezolus 6.0.0 is released after every open step of the plan (4 to 7) and
-  its follow-ups (the plan's step 7 said "after rezolus 6.0.0" until
-  2026-10-12).
+- rezolus 6.0.0 was to be released after every open step of the plan (4 to
+  7) and its follow-ups (the plan's step 7 said "after rezolus 6.0.0" until
+  2026-10-12). Superseded 2026-12-02: rezolus's readiness entry (rezolus
+  `docs/journal/2026-10-08-6-0-release-readiness.md`), decision 8
+  (2026-11-05), narrowed 6.0.0 to path step 4 plus the step 5 work merged by
+  then; steps 5 (rest), 6 and 7 and the decision 7 follow-ups come after
+  6.0.0.
 
 ## Goal
 
@@ -640,7 +644,11 @@ Status 2026-10-12, on the branches above (macOS; Linux-only tests not run):
 - Check 5 holds: with default features and with `--no-default-features
   --features http`, `cargo tree -e normal` lists no `metriken`,
   `metriken-core` or `linkme`; feature `registry` adds them.
-- Check 6 is not run. It needs a Linux host, an agent, and a harness that
+- Check 6 was not run. Rezolus's readiness entry
+  (`docs/journal/2026-10-08-6-0-release-readiness.md`) records that decision
+  10 waived the 24-hour run and decision 11 deferred the measurement harness;
+  neither names check 6, and whether it blocks rezolus 6.0.0 is not decided
+  (noted 2026-12-02). Check 6 needs a Linux host, an agent, and a harness that
   runs each build's `rezolus record` and `rezolus hindsight` for 300
   one-second passes, five alternating runs per build, reading `utime` and
   `stime` from `/proc/<pid>/stat` and `VmHWM` from `/proc/<pid>/status`
@@ -697,7 +705,7 @@ wrong and this entry records why.
    rezolus builds against the branch through `[patch.crates-io]` and passes
    check 1 before the release; checks 5 and 6 run here. Built 2026-10-12,
    with hindsight and the live viewer moved too (see Built); check 6 not
-   yet run.
+   run (see GO check 6).
 4. **rezolus on the released crate,** with `record`, hindsight and the live
    viewer all on `Recorder` (check 1).
 5. **llm-perf in process** (its plan's step 5), check 2. cachecannon's

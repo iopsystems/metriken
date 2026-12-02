@@ -1,9 +1,10 @@
 # Float scalars: Prometheus counters and gauges without truncation
 
 **Status:** OPEN. Design 2026-11-06, owner decisions the same day (below).
-Steps 1–4 are built and reviewed on branch `feat/float-scalars`, not yet
-released.
-Issue #378. rezolus 6.0.0 waits for it (rezolus
+Steps 1–4 were built on branch `feat/float-scalars`; merged as #384
+(67ac8ee) and released in metriken-recorder 0.9.0 and metriken-storage 0.8.0
+(noted 2026-12-02).
+Issue #378. rezolus 6.0.0 waited for it (rezolus
 `docs/journal/2026-10-08-6-0-release-readiness.md`, decision 13).
 
 ## Goal

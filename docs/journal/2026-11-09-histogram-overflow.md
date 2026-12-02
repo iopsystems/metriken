@@ -1,8 +1,9 @@
 # Histogram overflow: observations above the highest finite bucket
 
 **Status:** OPEN. Design 2026-11-09, owner decisions the same day (below).
-Built on branch `feat/histogram-overflow` (see "As built"); not merged, not
-released.
+Built on branch `feat/histogram-overflow` (see "As built"); merged as #388
+(7a515dc) and released in metriken-recorder 0.11.0 and metriken-storage
+0.10.0 (noted 2026-12-02).
 Issue #377.
 
 ## Goal
