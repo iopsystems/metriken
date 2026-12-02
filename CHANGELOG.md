@@ -165,6 +165,18 @@ Requires dendro 0.8.1, metriken-exposition 0.28.0 and metriken-storage
 - **Changed:** a recording discarded because nothing was recorded removes
   its `-lock` file with the archive.
 
+### metriken-charts (unreleased)
+
+- **Changed:** a chart tooltip lists its rows by value, largest first,
+  within the pinned and unpinned groups. A row clamped to the chart's range
+  sorts by its raw value. A line or multi-series row whose value is
+  `+Infinity` comes first and one at `-Infinity` after every finite value.
+  Rows with no value (`null`, `NaN`) go last. Rows with equal values keep the
+  earlier name order. Per-CPU
+  (`id=`) rows were listed in id order and now sort by value like the rest,
+  and compare-mode rows (baseline, experiment) change places where their
+  values cross.
+
 ### metriken-charts 0.1.5
 
 Additive (0.1.5): a spec without `format.unit` formats as before, apart
