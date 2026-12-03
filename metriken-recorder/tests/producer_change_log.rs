@@ -170,11 +170,30 @@ async fn a_split_with_the_same_labels_does_not_warn_about_them() {
     .await;
     let mut cfg = RecorderConfig::new(dir.path().join("late.dendro"), interval);
     cfg.timeout = Duration::from_millis(200);
-    let (recorder, _ids, rx) = Recorder::start(cfg, client(), probe, detected, Vec::new())
+    let (recorder, ids, mut rx) = Recorder::start(cfg, client(), probe, detected, Vec::new())
         .await
         .unwrap();
+    // Both endpoints commit once added; the late one is added at once on
+    // `Retry` and relabelled when its hook reply arrives, which is when the
+    // identical-labels warning is logged.
+    let mut done = [false; 2];
+    wait_for_event(&mut rx, "a commit from both endpoints", |e| {
+        for (flag, id) in done.iter_mut().zip(&ids) {
+            *flag |= commit_reaches(e, *id, 1);
+        }
+        done.iter().all(|d| *d)
+    })
+    .await;
+    tokio::time::timeout(EVENT_DEADLINE, async {
+        while !String::from_utf8_lossy(&captured.0.lock().unwrap()[before..])
+            .contains("carry identical labels")
+        {
+            tokio::time::sleep(interval).await;
+        }
+    })
+    .await
+    .expect("the late reply's identical-labels warning");
     drop(rx);
-    tokio::time::sleep(Duration::from_millis(1500)).await;
     recorder
         .finish(Stop::Now, CancellationToken::new())
         .await
