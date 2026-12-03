@@ -174,3 +174,24 @@ test('a percentage zoom rescales y over the time_range', () => {
     const y = chart.echart.getOption().yAxis[0];
     assert.deepEqual([y.min, y.max], [0 - 1.5, 30 + 1.5]);
 });
+
+// A last sample after a gap spans one spacing, not the gap to the window's end.
+test('a heatmap last cell after a gap does not fill the trailing window', (t) => {
+    t.mock.method(globalThis.document, 'createElement', element);
+    const gapped = [...times.slice(0, 50), T0 + 500];
+    const chart = configured(configureHeatmap, {
+        opts: { id: 'h', title: 't', type: 'gauge', style: 'heatmap', format },
+        time_data: gapped,
+        data: gapped.map((_, i) => [i, 0, 1]),
+        min_value: 0,
+        max_value: 1,
+        time_range: WINDOW,
+    });
+    const cells = [...chart.echart.renderToSVGString().matchAll(/<path d="M([\d.]+) [\d.]+l([\d.e+]+) 0/g)]
+        .map((m) => [Number(m[1]), Number(m[2])]);
+    // The paths include the grid background; the median width is a cell's.
+    const widths = cells.map((c) => c[1]).sort((a, b) => a - b);
+    const median = widths[Math.floor(widths.length / 2)];
+    const lastCell = cells.reduce((a, c) => (c[0] > a[0] ? c : a));
+    assert.ok(lastCell[1] <= median * 1.5, `last cell ${lastCell[1]} px, a cell ${median} px`);
+});
