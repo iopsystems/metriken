@@ -70,6 +70,17 @@ export function getTooltipFreezeFooter(chart) {
 }
 
 /**
+ * The number a tooltip row displays. A scatter row shows the raw value
+ * (value[2]) when clamped; a line row shows value[1], or value[2] when
+ * value[1] is null (a ±Infinity gap).
+ */
+function tooltipRowValue(p, style) {
+    const isClamped = p.value[2] != null;
+    if (style === 'scatter') return isClamped ? p.value[2] : p.value[1];
+    return isClamped && p.value[1] == null ? p.value[2] : p.value[1];
+}
+
+/**
  * Approximates echarts' built-in tooltip formatter, but with our own x axis formatting
  * (using formatDateTime) and our own value formatting (using valueFormatter).
  */
@@ -92,6 +103,16 @@ export function getTooltipFormatter(valueFormatter, pinnedSet, chart, style) {
                 if (!aPinned && bPinned) return 1;
             }
 
+            // Largest value first, using the raw value (value[2]) when a row
+            // has one; rows with no value go last.
+            const aVal = a.value[2] != null ? a.value[2] : a.value[1];
+            const bVal = b.value[2] != null ? b.value[2] : b.value[1];
+            const aNone = aVal == null || Number.isNaN(aVal);
+            const bNone = bVal == null || Number.isNaN(bVal);
+            if (aNone !== bNone) return aNone ? 1 : -1;
+            if (!aNone && aVal !== bVal) return aVal > bVal ? -1 : 1;
+
+            // Ties keep name order.
             const aHasId = aName.startsWith('id=');
             const bHasId = bName.startsWith('id=');
 
@@ -116,6 +137,7 @@ export function getTooltipFormatter(valueFormatter, pinnedSet, chart, style) {
                     ${sortedParams.map(p => {
                         const faded = hasPins && !pinnedSet.has(p.seriesName);
                         const isClamped = p.value[2] != null;
+                        const rowValue = tooltipRowValue(p, style);
                         const nameColor = faded ? COLORS.fgMuted : COLORS.fgSecondary;
                         const opacity = faded ? 'opacity: 0.5;' : '';
                         let marker, valColor, displayValue;
@@ -125,16 +147,15 @@ export function getTooltipFormatter(valueFormatter, pinnedSet, chart, style) {
                             marker = isClamped && !faded
                                 ? `<span style="display:inline-block;margin-right:4px;border-radius:10px;width:10px;height:10px;background-color:${COLORS.clamped};"></span>`
                                 : p.marker;
-                            displayValue = fmt(isClamped ? p.value[2] : p.value[1]);
+                            displayValue = fmt(rowValue);
                         } else {
                             // Line/multi: normal color, (raw: value) annotation
                             valColor = faded ? COLORS.fgMuted : COLORS.fg;
                             marker = p.marker;
-                            displayValue = fmt(p.value[1]);
-                            if (isClamped && p.value[1] == null) {
-                                // A gap that keeps its value: ±Infinity.
-                                displayValue = fmt(p.value[2]);
-                            } else if (isClamped) {
+                            displayValue = fmt(rowValue);
+                            // A clamped row with a value[1] adds its raw value; a
+                            // ±Infinity gap shows value[2] alone.
+                            if (isClamped && p.value[1] != null) {
                                 displayValue += ` <span style="color: ${COLORS.fgMuted};">(raw: ${fmt(p.value[2])})</span>`;
                             }
                         }
