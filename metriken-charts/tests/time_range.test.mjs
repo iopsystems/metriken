@@ -129,3 +129,20 @@ test('the zoom extent is the time_range when set, else the data', () => {
     assert.deepEqual(axisExtentMs({}, times), [times[0] * 1000, times[59] * 1000]);
     assert.equal(axisExtentMs({}, [T0]), null);
 });
+
+// The narrowest zoom is five samples whatever the window: echarts takes the
+// dataZoom's minSpan as a percentage of the pinned axis, not of the data.
+test('a chart with a time_range zooms to five samples', () => {
+    const range = [T0, T0 + 3600];
+    const chart = configured(configureLineChart, lineSpec({ time_range: range }));
+    chart.echart.dispatchAction({
+        type: 'dataZoom',
+        startValue: (T0 + 310) * 1000,
+        endValue: (T0 + 320) * 1000,
+    });
+    const dz = chart.echart.getOption().dataZoom[0];
+    const span = 3600 * 1000;
+    const visible = ((dz.end - dz.start) / 100) * span / 1000;
+    assert.ok(Math.abs(visible - 10) < 0.01, `visible ${visible} s, minSpan ${dz.minSpan}`);
+    assert.ok(Math.abs(dz.minSpan - (5 / 3600) * 100) < 1e-9, `minSpan ${dz.minSpan}`);
+});
