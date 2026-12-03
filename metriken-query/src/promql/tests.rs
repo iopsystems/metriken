@@ -6926,3 +6926,78 @@ fn set_operators_are_refused_against_a_scalar() {
         assert!(err.contains("scalar"), "{q}: {err}");
     }
 }
+
+/// `f` at 1000 to 1002 and `e` at 1006 to 1009 with the same labels, `g`
+/// with them over the whole range, and in raw mode `v` (0 to 9) each second
+/// with `w` half a second after it.
+fn create_merge_source() -> Memory {
+    const S: u64 = 1_000_000_000;
+    let mut source = Memory::new(1000);
+    let mut add = |name: &str, times: Vec<u64>, v: Vec<i64>| {
+        source.add_gauge(
+            name,
+            Gauge {
+                labels: make_labels(&[("host", "x")]),
+                timestamps: times,
+                values: v.into(),
+                windows: None,
+            },
+        );
+    };
+    add("f", (1000..=1002).map(|s| s * S).collect(), vec![1; 3]);
+    add("e", (1006..=1009).map(|s| s * S).collect(), vec![2; 4]);
+    add("g", (1000..=1009).map(|s| s * S).collect(), vec![100; 10]);
+    add(
+        "v",
+        (1000..=1009).map(|s| s * S).collect(),
+        (0..10).collect(),
+    );
+    add(
+        "w",
+        (1000..=1009).map(|s| s * S + S / 2).collect(),
+        vec![10; 10],
+    );
+    source
+}
+
+/// Arithmetic and `*_over_time` drop the names an `or` of two metrics gave
+/// its series; series left with the same labels are one series.
+#[test]
+fn dropping_the_names_of_an_or_merges_the_series_they_told_apart() {
+    let grid = QueryOptions::with_rate_mode(RateMode::Grid);
+    let host = labels_of(&[("host", "x")]);
+    // `f` is held to 1003.
+    let times = |t: &[u64]| t.iter().map(|t| *t as f64).collect::<Vec<_>>();
+    let ft = times(&[1000, 1001, 1002, 1003, 1006, 1007, 1008, 1009]);
+    let got = set_matrix(create_merge_source(), "(f or e) * 2", &grid);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].0, host);
+    assert_eq!(
+        got[0].1.iter().map(|p| p.0).collect::<Vec<_>>(),
+        ft,
+        "{got:?}"
+    );
+    // A join of the merged series against one with its labels.
+    let got = set_matrix(create_merge_source(), "((f or e) * 2) + g", &grid);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].1[0], (1000.0, 102.0));
+    let got = set_matrix(
+        create_merge_source(),
+        "max_over_time((f or e)[1s:1s])",
+        &grid,
+    );
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].0, host);
+}
+
+/// In raw mode `(v > 5)` leaves timing points where it drops `v`'s; `or v`
+/// fills `v`'s values in at them, and a join holds those values as it holds
+/// `v`'s.
+#[test]
+fn a_raw_or_merge_holds_the_points_it_fills_in() {
+    let raw = QueryOptions::with_rate_mode(RateMode::Raw);
+    let points = |q: &str| set_matrix(create_merge_source(), q, &raw);
+    let want = points("v + w");
+    assert!(!want.is_empty());
+    assert_eq!(points("((v > 5) or v) + w"), want);
+}

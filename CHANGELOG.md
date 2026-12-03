@@ -30,10 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   series' labels and name. `or` returns the left series, plus each right
   series' points at steps where no matching left series has a value. Each
   series keeps its own labels and name, and a right series with the same
-  labels as a left one is merged into it. In raw mode a series has a value
-  wherever its last point is held, as for an arithmetic operand. A series
-  that covers part of the range `and on()` one that covers all of it gives
-  points only in that part.
+  labels as a left one is merged into it. Arithmetic and `*_over_time` drop
+  the names, and merge the series that differed only by name. In raw mode a
+  series has a value wherever its last point is held, as for an arithmetic
+  operand.
 
 ### metriken-query 0.52.2
 

@@ -35,9 +35,9 @@ use promql_parser::parser::{self, Expr};
 
 use crate::promql::streaming::{
     aggregate, braces, collect_to_matrix, distinct_label_sets, interval_binop, matrix_grouped_op,
-    matrix_matrix_op, matrix_scalar_op, matrix_set_op, AggOp, AtPoints, BinOp, CounterGridRate,
-    CounterPairwiseRate, GaugeDeriv, GaugeIdelta, GaugeOverTime, GaugeStepGrid, GroupBy, Join,
-    LabeledSeries, MatchSpec, OneSide, OverTime, SeriesSet, SetOp,
+    matrix_matrix_op, matrix_scalar_op, matrix_set_op, merge_same_labels, AggOp, AtPoints, BinOp,
+    CounterGridRate, CounterPairwiseRate, GaugeDeriv, GaugeIdelta, GaugeOverTime, GaugeStepGrid,
+    GroupBy, Join, LabeledSeries, MatchSpec, OneSide, OverTime, SeriesSet, SetOp,
 };
 use crate::promql::Selection;
 use crate::promql::{nothing_read, MatrixSample, MetricKind, QueryError, QueryResult};
@@ -1120,15 +1120,22 @@ fn with_name<'a>(series: SeriesSet<'a>, name: Option<&str>) -> SeriesSet<'a> {
 }
 
 /// `series` without a `__name__` label; [`with_name`] gives one to the
-/// series of an `or` whose sides have different names.
+/// series of an `or` whose sides have different names. Series that differed
+/// only by it are merged into one ([`merge_same_labels`]).
 fn without_name(series: SeriesSet<'_>) -> SeriesSet<'_> {
-    series
+    let mut named = false;
+    let series: SeriesSet<'_> = series
         .into_iter()
         .map(|mut ls| {
-            ls.labels.inner.remove("__name__");
+            named |= ls.labels.inner.remove("__name__").is_some();
             ls
         })
-        .collect()
+        .collect();
+    if named {
+        merge_same_labels(series)
+    } else {
+        series
+    }
 }
 
 fn build_binary<'a, 'expr>(
@@ -1539,7 +1546,7 @@ where
         Vec::new()
     } else {
         match build(&inner, &sq.expr)? {
-            Built::Series { series, .. } => series
+            Built::Series { series, .. } => without_name(series)
                 .into_iter()
                 .map(|ls| {
                     let (mut ts, mut vs, mut fs) = (Vec::new(), Vec::new(), Vec::new());

@@ -965,10 +965,25 @@ impl Iterator for SetFilter<'_> {
     }
 }
 
-/// Two series' points in timestamp order, `a`'s first at a shared timestamp.
+/// Two series' points in timestamp order, as one series. At a timestamp both
+/// have a point, `a`'s is given unless it is a timing point, in which case
+/// `b`'s is: a timing point at a timestamp with a value would give the value
+/// a hold of 0 in a later join.
 struct MergeByTime<'a> {
     a: std::iter::Peekable<PointIter<'a>>,
     b: std::iter::Peekable<PointIter<'a>>,
+}
+
+impl<'a> MergeByTime<'a> {
+    /// `a` merged with `b`'s points other than its timing points: `a`'s
+    /// points are the ones a hold is measured from.
+    fn new(a: PointIter<'a>, b: PointIter<'a>) -> Self {
+        let b: PointIter<'a> = Box::new(b.filter(|p| !p.timing));
+        Self {
+            a: a.peekable(),
+            b: b.peekable(),
+        }
+    }
 }
 
 impl Iterator for MergeByTime<'_> {
@@ -977,10 +992,39 @@ impl Iterator for MergeByTime<'_> {
     fn next(&mut self) -> Option<Point> {
         match (self.a.peek(), self.b.peek()) {
             (Some(x), Some(y)) if y.t < x.t => self.b.next(),
+            (Some(x), Some(y)) if y.t == x.t => {
+                if x.timing {
+                    self.a.next();
+                    self.b.next()
+                } else {
+                    self.b.next();
+                    self.a.next()
+                }
+            }
             (Some(_), _) => self.a.next(),
             (None, _) => self.b.next(),
         }
     }
+}
+
+/// `set` with the series that have the same labels merged into the first of
+/// them ([`MergeByTime`]), in the order of their first.
+pub fn merge_same_labels(set: SeriesSet<'_>) -> SeriesSet<'_> {
+    let mut out: SeriesSet<'_> = Vec::with_capacity(set.len());
+    let mut by_labels: HashMap<Labels, usize> = HashMap::new();
+    for ls in set {
+        match by_labels.get(&ls.labels) {
+            Some(&i) => {
+                let a = std::mem::replace(&mut out[i].iter, Box::new(std::iter::empty()));
+                out[i].iter = Box::new(MergeByTime::new(a, ls.iter));
+            }
+            None => {
+                by_labels.insert(ls.labels.clone(), out.len());
+                out.push(ls);
+            }
+        }
+    }
+    out
 }
 
 /// The series of `set` whose key `wanted` selects, read into memory per key;
@@ -1082,15 +1126,9 @@ pub fn matrix_set_op<'a>(
                     ls
                 };
                 match by_labels.get(&ls.labels) {
-                    // The left series has its own points to measure a hold
-                    // from, so the right series' timing points are left out.
                     Some(&i) => {
                         let a = std::mem::replace(&mut out[i].iter, Box::new(std::iter::empty()));
-                        let b: PointIter<'a> = Box::new(ls.iter.filter(|p| !p.timing));
-                        out[i].iter = Box::new(MergeByTime {
-                            a: a.peekable(),
-                            b: b.peekable(),
-                        });
+                        out[i].iter = Box::new(MergeByTime::new(a, ls.iter));
                     }
                     None => out.push(ls),
                 }
