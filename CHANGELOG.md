@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### metriken-query (unreleased)
+
+- **Fixed:** `=~` and `!~` label matchers compared the pattern literally,
+  split on `|`, so `{name=~"/system.slice/.*"}` matched nothing and
+  `{name!~"/system.slice/.*"}` excluded nothing, with no error. They are now
+  regular expressions anchored at both ends, in selectors and in the
+  histogram functions' selectors; `=` and `!=` compare the whole value.
+  A filter built by hand for `Labels::matches` changes the same way: `~` and
+  `!` values are anchored regular expressions, and a plain value containing
+  `|` is no longer read as alternatives. Carried from metriken-query 0.44.0
+  (#362, #437).
+
 ### metriken-query 0.33.6
 
 - **Fixed:** the histogram functions read from a range's start with no

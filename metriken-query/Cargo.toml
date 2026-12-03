@@ -20,6 +20,7 @@ metriken-segment = { version = "0.1.5", path = "../metriken-segment", default-fe
 metriken-exposition = { version = "0.21.0", path = "../metriken-exposition", default-features = false, features = ["serde"], optional = true }
 parquet = { workspace = true, features = ["arrow", "zstd"] }
 promql-parser = "0.8"
+regex = "1.12"
 serde.workspace = true
 serde_json.workspace = true
 tempfile = { workspace = true, optional = true }
