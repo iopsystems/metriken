@@ -1,6 +1,6 @@
 # Float scalars: Prometheus counters and gauges without truncation
 
-**Status:** OPEN. Design 2026-11-06, owner decisions the same day (below).
+**Status:** DONE (2026-12-03). Design 2026-11-06, owner decisions the same day (below).
 Steps 1–4 were built on branch `feat/float-scalars`; merged as #384
 (67ac8ee) and released in metriken-recorder 0.9.0 and metriken-storage 0.8.0
 (noted 2026-12-02).

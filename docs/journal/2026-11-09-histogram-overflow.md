@@ -1,9 +1,11 @@
 # Histogram overflow: observations above the highest finite bucket
 
-**Status:** OPEN. Design 2026-11-09, owner decisions the same day (below).
+**Status:** DONE (2026-12-03). Design 2026-11-09, owner decisions the same day (below).
 Built on branch `feat/histogram-overflow` (see "As built"); merged as #388
 (7a515dc) and released in metriken-recorder 0.11.0 and metriken-storage
-0.10.0 (noted 2026-12-02).
+0.10.0 (noted 2026-12-02). Deferred (D3): `histogram_count`,
+`histogram_sum`, `histogram_mean`, `histogram_irate` and the heatmap do not
+count the overflow.
 Issue #377.
 
 ## Goal

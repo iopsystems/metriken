@@ -5,7 +5,15 @@
 [#118](https://github.com/iopsystems/metriken/pull/118), off `659b74e`).
 Consumer integration (rezolus viewer jitter chart) in progress in a separate
 repo. (This entry lands after #118 — the record was missed on the code PR and
-is checked in here as a follow-up.)
+is checked in here as a follow-up.) Status 2026-12-03: #149 (7d26be4) removed
+`snap_timestamp` and `snapped_sample_timestamps`, so the "snaps at ingest"
+premise below no longer holds: no reader rounds timestamps to a grid. The
+deferred `MemoryStore` item is closed: a live source returns its timestamps
+(`metriken-query/src/memory_store.rs`, test
+`sample_timestamps_are_declared_or_derived`). Still open:
+`MultiParquetSource` concatenates sample timestamps in file-list order
+without sorting (`metriken-storage/src/parquet.rs`), and the parquet
+timestamp read drops nulls with `.iter().flatten()`.
 
 ## Goal
 

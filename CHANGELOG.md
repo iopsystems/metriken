@@ -22,6 +22,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### metriken-query (unreleased)
 
+- **Fixed:** display queries could pick a bucket width that was not a whole
+  multiple of the step, so a 15 s step with a 20 s width put two grid points
+  in every third bucket and widened the min/max envelope periodically. When
+  `(end - start) / budget` exceeds the step, the width is now the smallest
+  multiple of the step at least that, rounded up to the next round width when
+  that is also a multiple of the step. Steps that divide every round width
+  (1 s, 0.5 s, 0.1 s) are unchanged.
+- **Added:** `bucket_width` and `nice_bucket_secs`, re-exported from the
+  crate root.
+- **Added:** the PromQL aggregations `topk(k, v)` and `bottomk(k, v)`, with
+  `by` and `without`. Each step keeps the `k` series of each group with the
+  largest (smallest) value, so over a range a series is present only at the
+  steps where it was selected, and a chart can show more than `k` series in
+  total. The output series keep their labels and `__name__`. NaN is selected
+  after every number; equal values go to the smaller label set. `k` is a
+  number or arithmetic on numbers, and below 1 selects nothing. Over
+  `histogram_quantile` they are not supported yet and return an error.
+  Before, both failed with `aggregation operator not supported`.
+- **Added:** the PromQL aggregations `group`, `stddev`, `stdvar`,
+  `quantile(φ, v)` and `count_values("label", v)`, with `by` and `without`.
+  `stddev` and `stdvar` are the population figures, computed as
+  `stddev_over_time` computes them (Welford's method with compensated sums),
+  so equal values give exactly 0. `quantile` interpolates as
+  `quantile_over_time` does, and a φ outside [0, 1] gives ±Inf. `φ` is a
+  number or arithmetic on numbers. `count_values` labels each value as
+  Prometheus writes it (`2.5`, `+Inf`, `NaN`). Before, each failed with
+  `aggregation operator not supported`.
 - **Added:** the set operators `and`, `or` and `unless`, with `on(...)` and
   `ignoring(...)` matching. They were refused as unsupported. As in
   Prometheus they are many-to-many, and `group_left` and `group_right` do
@@ -181,6 +208,23 @@ Requires dendro 0.8.1, metriken-exposition 0.28.0 and metriken-storage
   a producer whose clock stepped back, is not recorded.
 - **Changed:** a recording discarded because nothing was recorded removes
   its `-lock` file with the archive.
+
+### metriken-charts 0.1.7
+
+- **Fixed:** a percentile chart on a log y-axis where every value is 0 showed
+  an empty axis of 1 to 10; it now shows "all values are zero" (or "no data"
+  when it holds no value it can draw, or "no positive values to draw on a log
+  axis" when it holds a negative value and no positive one). On a chart that
+  also holds positive values, a value of 0 was left out of the plot (or, with
+  ECharts 5.4 as rezolus bundled before metriken-charts, collapsed the whole
+  axis to 1 to 10). The axis now starts at the power of ten at or below the
+  smallest positive value, and a 0 is drawn there as a clamped point whose
+  tooltip shows 0. Applies to the zoomed-out band view and the
+  native-resolution dots. `null`, `NaN` and `-Infinity` stay gaps. When a
+  log-axis line or multi chart is zoomed, values of 0 or less no longer set
+  the axis minimum, and a zoomed window holding only such values keeps the
+  previous axis. On a zoomed percentile chart they count at the axis floor.
+  Linear-axis charts are unchanged.
 
 ### metriken-charts 0.1.6
 

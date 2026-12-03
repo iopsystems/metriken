@@ -8,7 +8,12 @@ Phase 5 (slot identity, the group builder, families) is done. Phase 5d,
 sending a slot group's membership on the stream as occupant events rather
 than as a full schema, is open ([membership as events](2026-09-30-membership-as-events.md)). Every phase lands before rezolus 6.0 (iopsystems/rezolus#1224), which is
 then built on this stack rather than moved onto it afterwards (decided
-2026-09-28).
+2026-09-28). Status 2026-12-03: phase 5d is built and released (#223, #224;
+release #225), so phases 1–5 are done. `metriken-segment` and
+`metriken-archive` were folded into `metriken-storage` and
+`metriken-model` (#250, #253). The rezolus 6.0 scope is set by
+[one recording stack](2026-10-08-one-recording-stack.md), corrected
+2026-12-02.
 
 ## Goal
 
@@ -178,7 +183,8 @@ moved:
    5d, [membership as events](2026-09-30-membership-as-events.md): under
    churn, a changed task group resends its whole schema every tick (81% of
    the stream's bytes on a busy host); the stream should carry the long
-   form the archive stores, with occupants as events. Open.
+   form the archive stores, with occupants as events. Open. (Status
+   2026-12-03: done, #223, #224, release #225.)
 6. **rezolus 6.0** builds on the result: the agent uses metriken's groups
    and identity and its stream endpoint, and the recorder, hindsight and
    viewer use `metriken-archive`.

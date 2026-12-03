@@ -9,7 +9,11 @@ against 1.0 s and 1,200 MB on fresh 100 ms; 4.07 s against 2.0 s on
 9.6 h), prediction not refuted on fresh 100 ms, output unchanged, kept
 (see "Change 2: results"). Change 4, first two steps measured: GO
 (2.897 s against 3.4 s on 9.6 h), output unchanged (see "Change 4:
-results").
+results"). Status 2026-12-03: the kept changes merged as #432, #433 and
+#434, and Change 5 (opening a table from its segments' names indexes) as
+#438; #432 was released in metriken-query 0.52.1 and the other three in
+metriken-storage 0.14.1 (#440). Still open: Change 3, and histogram memory
+under the current code (see "Not yet measured here").
 
 ## Goal
 

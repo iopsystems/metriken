@@ -2,7 +2,15 @@
 
 **Status:** milestone 1 shipped on branch `feat/display-reducer` (off `main`
 @ `550e4c2`, metriken-query 0.11.0). Engine side complete and tested;
-consumer integration (rezolus viewer) not started. This is the first entry
+consumer integration (rezolus viewer) not started. Status 2026-12-03:
+milestone 1 merged as #115 (bba87e2) and extended since (#124, #147, #237,
+#241, #342). Two deferred items are done in this repository: display
+queries are reduced as series are computed (#237, #241), and metriken-query
+is published (the un-patch is rezolus's). Milestone 2 is rezolus work; its
+state after 2026-07 is not recorded here. Still open
+in this repository: a second reducer (LTTB; `Reducer` in
+`metriken-query/src/display.rs` has `Boxplot` only) and an array encoding of
+`EnvPoint`. This is the first entry
 in this repo's journal — see the engineering-journal convention it follows.
 
 ## Goal

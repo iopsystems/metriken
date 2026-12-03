@@ -9,7 +9,8 @@
 //! format 2 and a segment without one stays format 1; `convert` keeps the
 //! tag and stamps the file.
 //!
-//! Its own test binary, so the registry holds only these metrics.
+//! The tests share one registry under `cargo test`; each recording registers
+//! its own metrics and routes only those (see [`Metrics`]).
 #![cfg(feature = "write")]
 
 mod support;
@@ -19,8 +20,10 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use dendro::seal::SealPolicy;
-use metriken::{metric, AtomicCounterHistogram, GaugeHistogram, Window};
-use metriken_exposition::group_builder::{DefaultRouter, GroupBuilder};
+use metriken::{
+    AtomicCounterHistogram, DynBoxedMetric, GaugeHistogram, MetricBuilder, MetricEntry, Window,
+};
+use metriken_exposition::group_builder::{DefaultRouter, GroupBuilder, NoGuard, Route, Router};
 use metriken_exposition::{Snapshot, SnapshotV2, SnapshotV3};
 use metriken_storage::format::FORMAT_KEY;
 use metriken_storage::{
@@ -32,16 +35,71 @@ const S: u64 = 1_000_000_000;
 const BASE: u64 = 1_700_000_000 * S;
 const TICKS: u64 = 12;
 
-#[metric(name = "free_extents", metadata = { acq_group = "ext4", device = "sda1" })]
-static FREE_EXTENTS: GaugeHistogram = GaugeHistogram::new(0, 16);
+/// Buckets of the gauge histogram under test: grouping power 0, max value
+/// power 16.
+const TOTAL_BUCKETS: usize = 17;
 
-#[metric(name = "io_latency", metadata = { acq_group = "lat" })]
-static IO_LATENCY: AtomicCounterHistogram = AtomicCounterHistogram::new(0, 16);
+/// One test's own metrics, registered dynamically. The registry is
+/// process-global and the tests of this file share one process under
+/// `cargo test`, so [`Router`] below leaves out every metric but these.
+struct Metrics {
+    free_extents: DynBoxedMetric<GaugeHistogram>,
+    io_latency: DynBoxedMetric<AtomicCounterHistogram>,
+}
+
+impl Metrics {
+    fn new() -> Self {
+        Self {
+            free_extents: MetricBuilder::new("free_extents")
+                .metadata("acq_group", "ext4")
+                .metadata("device", "sda1")
+                .build(GaugeHistogram::new(0, 16)),
+            io_latency: MetricBuilder::new("io_latency")
+                .metadata("acq_group", "lat")
+                .build(AtomicCounterHistogram::new(0, 16)),
+        }
+    }
+
+    fn router(&self) -> OwnRouter {
+        OwnRouter {
+            inner: DefaultRouter::new("fs"),
+            owned: [
+                &*self.free_extents as *const GaugeHistogram as *const () as usize,
+                &*self.io_latency as *const AtomicCounterHistogram as *const () as usize,
+            ],
+        }
+    }
+}
+
+/// Routes the metrics of one [`Metrics`] as [`DefaultRouter`] does and
+/// leaves out the rest of the registry.
+struct OwnRouter {
+    inner: DefaultRouter,
+    owned: [usize; 2],
+}
+
+impl Router for OwnRouter {
+    type Guard = NoGuard;
+
+    fn route<'a>(&'a self, metric: &'a MetricEntry) -> Option<Route<'a>> {
+        // The entry points at the `ProviderMetric` that wraps our metric,
+        // which has another type and address, so `MetricEntry::is` never
+        // matches. Compare the inner metric's address, which `as_any`
+        // returns.
+        let addr = metric.as_any()?;
+        let addr = addr as *const dyn std::any::Any as *const () as usize;
+        if self.owned.contains(&addr) {
+            self.inner.route(metric)
+        } else {
+            None
+        }
+    }
+}
 
 /// The state at tick `t`: bucket 1 (size 1) shrinks, bucket 3 (sizes 4 to
 /// 7) grows, so consecutive rows differ in both directions.
 fn state(t: u64) -> Vec<u64> {
-    let mut b = vec![0u64; FREE_EXTENTS.config().total_buckets()];
+    let mut b = vec![0u64; TOTAL_BUCKETS];
     b[1] = 100 - t;
     b[3] = 10 + 2 * t;
     b
@@ -75,13 +133,15 @@ fn record(path: &Path, finalize: bool) {
     let mut writer = ArchiveWriter::create(path, config).unwrap();
     let labels = [("source".to_string(), "test".to_string())].into();
     let mut source = writer.add_source(labels, BTreeMap::new(), BASE).unwrap();
-    let mut builder = GroupBuilder::new(DefaultRouter::new("fs"));
+    let metrics = Metrics::new();
+    let mut builder = GroupBuilder::new(metrics.router());
     for t in 0..TICKS {
         let ts = BASE + t * S;
-        FREE_EXTENTS
+        metrics
+            .free_extents
             .set_with_window(&state(t), Window::new(ts - S / 2, ts))
             .unwrap();
-        IO_LATENCY.increment(3).unwrap();
+        metrics.io_latency.increment(3).unwrap();
         let snap = Snapshot::V3(SnapshotV3 {
             systemtime: SystemTime::UNIX_EPOCH + Duration::from_nanos(ts),
             duration: Duration::from_millis(1),

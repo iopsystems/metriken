@@ -2,7 +2,14 @@
 
 **Status:** OPEN. Design 2026-10-09; step 1 merged (#249); steps 2, 3 and 5
 built ("As built"); the gate run on 2026-10-10 failed one measure, released
-under an exception ("Gate result"). This is path step 2 of
+under an exception ("Gate result"). Status 2026-12-03: steps 1–3, 5
+and 7 are released (#249, #250, release #251); step 4 moved to path step 3
+and shipped in #253; of step 6, the writer's dependency is released and the
+`StreamDecoder` round trip is still deferred. The three "Left alone" gaps
+are open: prefetch of the next chunk; the batched path for `FileSource`,
+`MultiParquetSource` and the memory stores, which take the default `None`
+in `metriken-storage/src/source.rs`; and early finish outside grouped
+display queries (not re-checked against the code). This is path step 2 of
 [one recording stack](2026-10-08-one-recording-stack.md). "Step N below"
 means this entry's own order of work. Decided 2026-10-09:
 

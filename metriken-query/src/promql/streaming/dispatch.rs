@@ -15,8 +15,12 @@
 //! * `histogram_quantile(q, metric)` — single-quantile histogram
 //!   extraction. Output is `Built::Materialized` since the streaming
 //!   histogram pipeline emits ready-made `MatrixSample`s.
-//! * `sum/avg/min/max/count [by | without (..)] (...)` — aggregator
-//!   over any series-typed inner.
+//! * `sum/avg/min/max/count/group/stddev/stdvar [by | without (..)] (...)`,
+//!   `quantile(φ, ...)` and `count_values("label", ...)` — aggregators over
+//!   any series-typed inner.
+//! * `topk/bottomk(k, ...) [by | without (..)]` — the `k` series per group
+//!   with the largest or smallest value at each step; `k` a number, or
+//!   arithmetic on numbers.
 //! * `lhs OP rhs` where OP ∈ {`+`, `-`, `*`, `/`} — binary ops
 //!   between two series sets or between a series set and a number
 //!   literal. Honors `on(..)` and `ignoring(..)` matching modifiers.
@@ -34,10 +38,11 @@ use super::per_source::{self, MemberSeries, SourceGroups, Tap, Window};
 use promql_parser::parser::{self, Expr};
 
 use crate::promql::streaming::{
-    aggregate, braces, collect_to_matrix, distinct_label_sets, interval_binop, matrix_grouped_op,
-    matrix_matrix_op, matrix_scalar_op, matrix_set_op, AggOp, AtPoints, BinOp, CounterGridRate,
-    CounterPairwiseRate, GaugeDeriv, GaugeIdelta, GaugeOverTime, GaugeStepGrid, GroupBy, Join,
-    LabeledSeries, MatchSpec, OneSide, OverTime, SeriesSet, SetOp,
+    aggregate, braces, collect_to_matrix, count_values, distinct_label_sets, interval_binop,
+    matrix_grouped_op, matrix_matrix_op, matrix_scalar_op, matrix_set_op, select_k, AggOp,
+    AtPoints, BinOp, CounterGridRate, CounterPairwiseRate, GaugeDeriv, GaugeIdelta, GaugeOverTime,
+    GaugeStepGrid, GroupBy, Join, LabeledSeries, MatchSpec, OneSide, OverTime, Pick, Reducer,
+    SeriesSet, SetOp,
 };
 use crate::promql::Selection;
 use crate::promql::{nothing_read, MatrixSample, MetricKind, QueryError, QueryResult};
@@ -984,23 +989,46 @@ fn build_aggregate<'a, 'expr>(
 where
     'expr: 'a,
 {
-    let op = match agg.op.to_string().as_str() {
-        "sum" => AggOp::Sum,
-        "avg" => AggOp::Avg,
-        "min" => AggOp::Min,
-        "max" => AggOp::Max,
-        "count" => AggOp::Count,
+    let group_by: GroupBy<'_> = match &agg.modifier {
+        None => GroupBy::Include(&[]),
+        Some(parser::LabelModifier::Include(ls)) => GroupBy::Include(ls.labels.as_slice()),
+        Some(parser::LabelModifier::Exclude(ls)) => GroupBy::Exclude(ls.labels.as_slice()),
+    };
+
+    let op_name = agg.op.to_string();
+    let pick = match op_name.as_str() {
+        "topk" => Some(Pick::Top),
+        "bottomk" => Some(Pick::Bottom),
+        _ => None,
+    };
+    if let Some(pick) = pick {
+        return build_select_k(ctx, agg, &op_name, pick, group_by);
+    }
+
+    let op: Reducer = match op_name.as_str() {
+        "sum" => AggOp::Sum.into(),
+        "avg" => AggOp::Avg.into(),
+        "min" => AggOp::Min.into(),
+        "max" => AggOp::Max.into(),
+        "count" => AggOp::Count.into(),
+        "group" => Reducer::Group,
+        "stddev" => Reducer::StdDev,
+        "stdvar" => Reducer::StdVar,
+        "quantile" => {
+            Reducer::Quantile(number_param(ctx, agg.param.as_deref()).ok_or_else(|| {
+                QueryError::Unsupported(
+                    "quantile's φ must be a number, or arithmetic on numbers, as in \
+                     quantile(0.5, ...)"
+                        .to_string(),
+                )
+            })?)
+        }
+        "count_values" => return build_count_values(ctx, agg, group_by),
         other => {
             return Err(QueryError::Unsupported(format!(
                 "aggregation operator not supported: {other}"
             )))
         }
-    };
-
-    let group_by: GroupBy<'_> = match &agg.modifier {
-        None => GroupBy::Include(&[]),
-        Some(parser::LabelModifier::Include(ls)) => GroupBy::Include(ls.labels.as_slice()),
-        Some(parser::LabelModifier::Exclude(ls)) => GroupBy::Exclude(ls.labels.as_slice()),
     };
 
     let mut inner: &Expr = &agg.expr;
@@ -1009,8 +1037,9 @@ where
     }
     // Over process groups the scan combines each group's members (S9)
     // before the aggregation (`scan_rates`).
-    let batched = match inner {
-        Expr::Call(call) => batch_rates(ctx, call, Some((op, group_by))),
+    // The batch path computes sum, avg, min, max and count only.
+    let batched = match (inner, op) {
+        (Expr::Call(call), Reducer::Agg(op)) => batch_rates(ctx, call, Some((op, group_by))),
         _ => None,
     };
     if let Some((series, name)) = batched {
@@ -1042,6 +1071,142 @@ where
         metric_name: None,
         metric_name_for_error,
     })
+}
+
+/// `count_values("label", v)`: the number of series holding each value, per
+/// group and step ([`count_values`]).
+fn build_count_values<'a, 'expr>(
+    ctx: &'a Ctx<'a>,
+    agg: &'expr parser::AggregateExpr,
+    group_by: GroupBy<'_>,
+) -> Result<Built<'a>, QueryError>
+where
+    'expr: 'a,
+{
+    let mut param = agg.param.as_deref();
+    while let Some(Expr::Paren(p)) = param {
+        param = Some(&p.expr);
+    }
+    let Some(Expr::StringLiteral(label)) = param else {
+        return Err(QueryError::Unsupported(
+            "count_values takes a string literal as its label name, as in \
+             count_values(\"value\", ...)"
+                .to_string(),
+        ));
+    };
+    let label = label.val.as_str();
+    let valid = label
+        .chars()
+        .enumerate()
+        .all(|(i, c)| c == '_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit()));
+    if label.is_empty() || !valid {
+        return Err(QueryError::Unsupported(format!(
+            "count_values: invalid label name {label:?}"
+        )));
+    }
+    let Built::Series {
+        series,
+        metric_name_for_error,
+        ..
+    } = build(ctx, &agg.expr)?
+    else {
+        return Err(QueryError::Unsupported(
+            "aggregation requires a series-typed inner expression".to_string(),
+        ));
+    };
+    Ok(Built::Series {
+        series: count_values(
+            series,
+            label,
+            group_by,
+            Join::for_mode(ctx.rate_mode, ctx.raw_hold_ns),
+        ),
+        metric_name: None,
+        metric_name_for_error,
+    })
+}
+
+/// `topk(k, v)` or `bottomk(k, v)`: the `k` series of each group with the
+/// largest or smallest value, chosen at each step ([`select_k`]). The output
+/// series keep their labels and the inner expression's `__name__`.
+fn build_select_k<'a, 'expr>(
+    ctx: &'a Ctx<'a>,
+    agg: &'expr parser::AggregateExpr,
+    op_name: &str,
+    pick: Pick,
+    group_by: GroupBy<'_>,
+) -> Result<Built<'a>, QueryError>
+where
+    'expr: 'a,
+{
+    let k = number_param(ctx, agg.param.as_deref()).ok_or_else(|| {
+        QueryError::Unsupported(format!(
+            "{op_name}'s k must be a number, or arithmetic on numbers, as in \
+             {op_name}(5, ...)"
+        ))
+    })?;
+    if k.is_nan() {
+        return Err(QueryError::Unsupported(format!("{op_name}'s k is NaN")));
+    }
+    // As Prometheus converts it: truncated toward zero, and below 1 selects
+    // nothing. The cast saturates, so a k past `usize::MAX` keeps every
+    // series.
+    let k = if k < 1.0 { 0 } else { k as usize };
+    match build(ctx, &agg.expr)? {
+        Built::Series {
+            series,
+            metric_name,
+            metric_name_for_error,
+        } => Ok(Built::Series {
+            series: select_k(
+                series,
+                k,
+                pick,
+                group_by,
+                Join::for_mode(ctx.rate_mode, ctx.raw_hold_ns),
+            ),
+            metric_name,
+            metric_name_for_error,
+        }),
+        _ => Err(QueryError::Unsupported(format!(
+            "{op_name} over this expression is not supported; its argument must be a \
+             series-valued expression other than histogram_quantile"
+        ))),
+    }
+}
+
+/// The value of an aggregation's parameter when it is a number literal or
+/// arithmetic on number literals (`5`, `-1`, `2 * 3`); `None` for any other
+/// expression, such as `scalar(v)`.
+fn number_param(ctx: &Ctx<'_>, param: Option<&Expr>) -> Option<f64> {
+    fn literal(expr: &Expr) -> Option<f64> {
+        match expr {
+            Expr::NumberLiteral(n) => Some(n.val),
+            Expr::Paren(p) => literal(&p.expr),
+            Expr::Unary(u) => literal(&u.expr).map(|v| -v),
+            _ => None,
+        }
+    }
+    fn only_literals(expr: &Expr) -> bool {
+        match expr {
+            Expr::NumberLiteral(_) => true,
+            Expr::Paren(p) => only_literals(&p.expr),
+            Expr::Unary(u) => only_literals(&u.expr),
+            Expr::Binary(b) => only_literals(&b.lhs) && only_literals(&b.rhs),
+            _ => false,
+        }
+    }
+    let param = param?;
+    if let Some(v) = literal(param) {
+        return Some(v);
+    }
+    if !only_literals(param) {
+        return None;
+    }
+    match build(ctx, param) {
+        Ok(Built::Scalar(v)) => Some(v),
+        _ => None,
+    }
 }
 
 /// `and`, `or` and `unless` between two series sets; see [`matrix_set_op`].

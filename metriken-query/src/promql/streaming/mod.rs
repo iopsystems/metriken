@@ -20,7 +20,9 @@
 //! * Gauge producers: `GaugeStepGrid` (bare selector),
 //!   `GaugeAvgOverTime`, `GaugeIdelta`, `GaugeDeriv`.
 //! * Aggregations: `MergeReduce` reducer driven by [`AggOp`]
-//!   (sum/avg/min/max/count) with [`GroupBy`] (by/without).
+//!   (sum/avg/min/max/count, and [`Reducer`]'s group/stddev/stdvar/quantile)
+//!   with [`GroupBy`] (by/without); `count_values`; `topk` and
+//!   `bottomk` select series per timestamp (`topk::select_k`).
 //! * Binary ops: `ScalarBroadcast` (matrix×scalar), `matrix_matrix_op`
 //!   (matrix×matrix with on/ignoring) and `matrix_grouped_op`
 //!   (`group_left`/`group_right`).
@@ -49,12 +51,13 @@ pub(crate) mod histogram;
 pub(crate) mod order;
 pub(crate) mod per_source;
 mod rate;
+mod topk;
 
 #[cfg(test)]
 mod tests;
 
 pub(crate) use aggregate::derive_group_labels;
-pub(crate) use aggregate::{aggregate, AggOp, GroupBy};
+pub(crate) use aggregate::{aggregate, count_values, AggOp, GroupBy, Reducer};
 pub(crate) use binary::{
     braces, distinct_label_sets, interval_binop, matrix_grouped_op, matrix_matrix_op,
     matrix_scalar_op, matrix_set_op, scalar_point, BinOp, MatchSpec, OneSide, SetOp,
@@ -64,6 +67,7 @@ pub(crate) use rate::{
     counter_increase, increase_point, range_start, CounterGridRate, CounterPairwiseRate,
     SPACING_PROBE,
 };
+pub(crate) use topk::{select_k, Pick};
 
 #[cfg(test)]
 pub(crate) use aggregate::sum_by;

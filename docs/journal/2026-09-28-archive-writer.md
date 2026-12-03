@@ -6,7 +6,14 @@ three to ten times shorter; the median tick at 100 ms is 12–28% worse
 under an unpaced replay, accepted. rezolus's adoption is under way
 (rezolus `docs/journal/2026-09-28-dendro-writer-adoption.md`). Phase 4 of
 [the high-cardinality stack](2026-09-28-high-cardinality-stack.md), and step 3
-of rezolus 6.0 (iopsystems/rezolus#1224).
+of rezolus 6.0 (iopsystems/rezolus#1224). Status 2026-12-03: rezolus
+adopted the writer (dendro is the default for `record` and `hindsight`, per
+the high-cardinality entry), and the writer now lives in
+`metriken-storage/src/writer.rs` (moved into `metriken-storage` by #250;
+`metriken-archive` left the workspace in #253). Still open: a seal bound in row time rather
+than wall time, resuming an existing archive, a measured occupant-stream
+size charge (it is a flat 64 bytes per occupant), and the paced replay at
+100 ms.
 
 ## Goal
 

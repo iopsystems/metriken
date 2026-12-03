@@ -169,7 +169,9 @@ pub(crate) use metriken_storage::{buffer_pool, histogram_stream, labels, memory,
 
 #[cfg(feature = "archive")]
 pub use archive::eval_timestamps_for;
-pub use display::{DisplayOptions, DisplayResult, DisplaySeries, EnvPoint, Reducer};
+pub use display::{
+    bucket_width, nice_bucket_secs, DisplayOptions, DisplayResult, DisplaySeries, EnvPoint, Reducer,
+};
 pub use memory_store::{MemoryStore, MemoryStoreBuilder};
 /// metriken-storage's label set: the labels `ParquetBuilder`'s `*_labeled`
 /// methods take, and the filter the `*_labels_matching` methods take, one
@@ -433,9 +435,10 @@ pub trait MetricsSource: Send + Sync {
     /// and a min/max envelope that keeps short spikes visible.
     ///
     /// Every series is cut into buckets of one width, aligned to multiples
-    /// of it: the smallest of 1, 2, 5, 10, 15, 20 or 30 s, 1, 2, 5, 10, 15 or
-    /// 30 min, 1, 2, 3, 6 or 12 h, or a whole number of days, at least
-    /// `(end_s - start_s) / opts.budget`. When `(end_s - start_s) /
+    /// of it: [`bucket_width`]'s width for the query; when
+    /// `(end_s - start_s) / opts.budget` exceeds `step_s`, a whole multiple
+    /// of `step_s` at least that (see [`bucket_width`] for rounding and
+    /// fallbacks). When `(end_s - start_s) /
     /// opts.budget` is at most `step_s`, the width is at most `step_s`, so a
     /// series on the step grid is returned point by point. A bucket holding
     /// one point gives that point at its own time. `opts.budget == 0`, or
