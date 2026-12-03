@@ -6826,3 +6826,227 @@ fn an_aggregation_over_a_bare_counter_names_the_fix() {
         }
     }
 }
+
+// -- group / stddev / stdvar / quantile / count_values --
+
+/// Each returned series as `(labels without __name__, [(t, v)])`.
+type Reduced = Vec<(Vec<(String, String)>, Vec<(f64, f64)>)>;
+
+/// Each returned series as `(labels without __name__, [(t, v)])`, sorted.
+fn reduced(source: Memory, query: &str, end: f64) -> Reduced {
+    let engine = QueryEngine::new(Arc::new(source));
+    let result = engine
+        .query_range(query, 1000.0, end, 1.0)
+        .unwrap_or_else(|e| panic!("{query}: {e:?}"));
+    let QueryResult::Matrix { result, .. } = result else {
+        panic!("{query}: not a matrix");
+    };
+    let mut out: Vec<_> = result
+        .into_iter()
+        .map(|s| {
+            assert!(
+                !s.metric.contains_key("__name__"),
+                "{query}: {:?}",
+                s.metric
+            );
+            let mut labels: Vec<(String, String)> = s.metric.into_iter().collect();
+            labels.sort();
+            (labels, s.values)
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn ranking(query: &str) -> Reduced {
+    reduced(create_ranking_source(), query, 1003.0)
+}
+
+fn lbl(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+fn at_steps(values: [f64; 4]) -> Vec<(f64, f64)> {
+    (0..4).map(|i| (1000.0 + i as f64, values[i])).collect()
+}
+
+/// `group` is 1 for each group with a value, and drops `__name__`.
+#[test]
+fn group_is_one_per_group() {
+    assert_eq!(ranking("group(busy)"), vec![(vec![], at_steps([1.0; 4]))]);
+    assert_eq!(
+        ranking("group by (g) (busy)"),
+        vec![
+            (lbl(&[("g", "x")]), at_steps([1.0; 4])),
+            (lbl(&[("g", "y")]), at_steps([1.0; 4])),
+        ]
+    );
+}
+
+/// `stdvar` and `stddev` are the population variance and standard deviation
+/// across the series at each step.
+#[test]
+fn stddev_and_stdvar_across_series() {
+    // {1,5,3} {5,1,3} {9,1,4} {2,8,3}
+    let var = [8.0 / 3.0, 8.0 / 3.0, 98.0 / 9.0, 62.0 / 9.0];
+    let close = |got: Vec<(f64, f64)>, want: [f64; 4]| {
+        assert_eq!(got.len(), 4);
+        for (i, (t, v)) in got.into_iter().enumerate() {
+            assert_eq!(t, 1000.0 + i as f64);
+            assert!((v - want[i]).abs() < 1e-12, "step {i}: {v} != {}", want[i]);
+        }
+    };
+    let mut r = ranking("stdvar(busy)");
+    assert_eq!(r.len(), 1);
+    close(r.remove(0).1, var);
+    let mut r = ranking("stddev(busy)");
+    close(r.remove(0).1, var.map(f64::sqrt));
+    // By group: x is {a, b}, y is {c} alone.
+    assert_eq!(
+        ranking("stdvar by (g) (busy)"),
+        vec![
+            (lbl(&[("g", "x")]), at_steps([4.0, 4.0, 16.0, 9.0])),
+            (lbl(&[("g", "y")]), at_steps([0.0; 4])),
+        ]
+    );
+    assert_eq!(
+        ranking("stddev without (id) (busy)"),
+        vec![
+            (lbl(&[("g", "x")]), at_steps([2.0, 2.0, 4.0, 3.0])),
+            (lbl(&[("g", "y")]), at_steps([0.0; 4])),
+        ]
+    );
+}
+
+/// Three float gauges `f` holding `values[i]` at t=1000.
+fn float_gauges(values: [f64; 3]) -> Memory {
+    let mut source = Memory::new(1000);
+    for (i, v) in values.into_iter().enumerate() {
+        source.add_gauge(
+            "f",
+            Gauge {
+                labels: make_labels(&[("id", &i.to_string())]),
+                timestamps: vec![1_000_000_000_000],
+                values: crate::types::GaugeValues::Float(vec![v]),
+                windows: None,
+            },
+        );
+    }
+    source
+}
+
+/// The variance is taken as `stdvar_over_time` takes it (Welford's method
+/// with compensated sums): equal values give exactly 0, where the mean of
+/// squares less the squared mean gives -1.7e-18 for three 0.1s, and a large
+/// offset does not swamp the spread.
+#[test]
+fn stdvar_is_computed_with_compensated_sums() {
+    let one = |values, q: &str| -> f64 {
+        let r = reduced(float_gauges(values), q, 1000.0);
+        assert_eq!(r.len(), 1, "{q}");
+        assert_eq!(r[0].1.len(), 1, "{q}");
+        r[0].1[0].1
+    };
+    assert_eq!(one([0.1; 3], "stdvar(f)"), 0.0);
+    assert_eq!(one([0.1; 3], "stddev(f)"), 0.0);
+    let v = one([1e9 + 0.1, 1e9 + 0.2, 1e9 + 0.3], "stdvar(f)");
+    assert!((v - 0.02 / 3.0).abs() < 1e-6, "{v}");
+}
+
+/// `quantile(φ, v)` interpolates between the series' values at each step,
+/// as `quantile_over_time` does over time.
+#[test]
+fn quantile_across_series() {
+    assert_eq!(
+        ranking("quantile(0.5, busy)"),
+        vec![(vec![], at_steps([3.0, 3.0, 4.0, 3.0]))]
+    );
+    // Rank 0.25 × 2 = 0.5, halfway between the two smallest.
+    assert_eq!(
+        ranking("quantile(0.25, busy)"),
+        vec![(vec![], at_steps([2.0, 2.0, 2.5, 2.5]))]
+    );
+    assert_eq!(
+        ranking("quantile by (g) (0.5, busy)"),
+        vec![
+            (lbl(&[("g", "x")]), at_steps([3.0, 3.0, 5.0, 5.0])),
+            (lbl(&[("g", "y")]), at_steps([3.0, 3.0, 4.0, 3.0])),
+        ]
+    );
+    // Outside [0, 1] gives ±Inf, as in Prometheus.
+    assert_eq!(
+        ranking("quantile(2, busy)"),
+        vec![(vec![], at_steps([f64::INFINITY; 4]))]
+    );
+    let engine = QueryEngine::new(Arc::new(create_ranking_source()));
+    match engine.query_range("quantile(scalar(busy), busy)", 1000.0, 1003.0, 1.0) {
+        Err(QueryError::Unsupported(msg)) => assert!(msg.contains("must be a number"), "{msg}"),
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
+}
+
+/// Gauge `state` at t = 1000, 1001:
+///
+/// | id | g | 1000 | 1001 |
+/// |----|---|------|------|
+/// | a  | x |    1 |    1 |
+/// | b  | x |    1 |  2.5 |
+/// | c  | y |  2.5 |  2.5 |
+fn create_state_source() -> Memory {
+    let mut source = Memory::new(1000);
+    for (id, g, values) in [
+        ("a", "x", [1.0, 1.0]),
+        ("b", "x", [1.0, 2.5]),
+        ("c", "y", [2.5, 2.5]),
+    ] {
+        source.add_gauge(
+            "state",
+            Gauge {
+                labels: make_labels(&[("id", id), ("g", g)]),
+                timestamps: vec![1_000_000_000_000, 1_001_000_000_000],
+                values: crate::types::GaugeValues::Float(values.to_vec()),
+                windows: None,
+            },
+        );
+    }
+    source
+}
+
+/// `count_values("v", ..)` gives one series per distinct value, labelled
+/// with it, counting the series that hold it at each step.
+#[test]
+fn count_values_counts_each_value() {
+    assert_eq!(
+        reduced(create_state_source(), r#"count_values("v", state)"#, 1001.0),
+        vec![
+            (lbl(&[("v", "1")]), vec![(1000.0, 2.0), (1001.0, 1.0)]),
+            (lbl(&[("v", "2.5")]), vec![(1000.0, 1.0), (1001.0, 2.0)]),
+        ]
+    );
+    assert_eq!(
+        reduced(
+            create_state_source(),
+            r#"count_values by (g) ("v", state)"#,
+            1001.0
+        ),
+        vec![
+            (
+                lbl(&[("g", "x"), ("v", "1")]),
+                vec![(1000.0, 2.0), (1001.0, 1.0)]
+            ),
+            (lbl(&[("g", "x"), ("v", "2.5")]), vec![(1001.0, 1.0)]),
+            (
+                lbl(&[("g", "y"), ("v", "2.5")]),
+                vec![(1000.0, 1.0), (1001.0, 1.0)]
+            ),
+        ]
+    );
+    let engine = QueryEngine::new(Arc::new(create_state_source()));
+    match engine.query_range(r#"count_values("1x", state)"#, 1000.0, 1001.0, 1.0) {
+        Err(QueryError::Unsupported(msg)) => assert!(msg.contains("invalid label name"), "{msg}"),
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
+}

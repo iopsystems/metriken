@@ -15,8 +15,9 @@
 //! * `histogram_quantile(q, metric)` — single-quantile histogram
 //!   extraction. Output is `Built::Materialized` since the streaming
 //!   histogram pipeline emits ready-made `MatrixSample`s.
-//! * `sum/avg/min/max/count [by | without (..)] (...)` — aggregator
-//!   over any series-typed inner.
+//! * `sum/avg/min/max/count/group/stddev/stdvar [by | without (..)] (...)`,
+//!   `quantile(φ, ...)` and `count_values("label", ...)` — aggregators over
+//!   any series-typed inner.
 //! * `topk/bottomk(k, ...) [by | without (..)]` — the `k` series per group
 //!   with the largest or smallest value at each step; `k` a number, or
 //!   arithmetic on numbers.
@@ -37,10 +38,10 @@ use super::per_source::{self, MemberSeries, SourceGroups, Tap, Window};
 use promql_parser::parser::{self, Expr};
 
 use crate::promql::streaming::{
-    aggregate, braces, collect_to_matrix, distinct_label_sets, interval_binop, matrix_grouped_op,
-    matrix_matrix_op, matrix_scalar_op, select_k, AggOp, AtPoints, BinOp, CounterGridRate,
-    CounterPairwiseRate, GaugeDeriv, GaugeIdelta, GaugeOverTime, GaugeStepGrid, GroupBy, Join,
-    LabeledSeries, MatchSpec, OneSide, OverTime, Pick, SeriesSet,
+    aggregate, braces, collect_to_matrix, count_values, distinct_label_sets, interval_binop,
+    matrix_grouped_op, matrix_matrix_op, matrix_scalar_op, select_k, AggOp, AtPoints, BinOp,
+    CounterGridRate, CounterPairwiseRate, GaugeDeriv, GaugeIdelta, GaugeOverTime, GaugeStepGrid,
+    GroupBy, Join, LabeledSeries, MatchSpec, OneSide, OverTime, Pick, Reducer, SeriesSet,
 };
 use crate::promql::Selection;
 use crate::promql::{nothing_read, MatrixSample, MetricKind, QueryError, QueryResult};
@@ -1003,12 +1004,25 @@ where
         return build_select_k(ctx, agg, &op_name, pick, group_by);
     }
 
-    let op = match op_name.as_str() {
-        "sum" => AggOp::Sum,
-        "avg" => AggOp::Avg,
-        "min" => AggOp::Min,
-        "max" => AggOp::Max,
-        "count" => AggOp::Count,
+    let op: Reducer = match op_name.as_str() {
+        "sum" => AggOp::Sum.into(),
+        "avg" => AggOp::Avg.into(),
+        "min" => AggOp::Min.into(),
+        "max" => AggOp::Max.into(),
+        "count" => AggOp::Count.into(),
+        "group" => Reducer::Group,
+        "stddev" => Reducer::StdDev,
+        "stdvar" => Reducer::StdVar,
+        "quantile" => {
+            Reducer::Quantile(number_param(ctx, agg.param.as_deref()).ok_or_else(|| {
+                QueryError::Unsupported(
+                    "quantile's φ must be a number, or arithmetic on numbers, as in \
+                     quantile(0.5, ...)"
+                        .to_string(),
+                )
+            })?)
+        }
+        "count_values" => return build_count_values(ctx, agg, group_by),
         other => {
             return Err(QueryError::Unsupported(format!(
                 "aggregation operator not supported: {other}"
@@ -1022,8 +1036,9 @@ where
     }
     // Over process groups the scan combines each group's members (S9)
     // before the aggregation (`scan_rates`).
-    let batched = match inner {
-        Expr::Call(call) => batch_rates(ctx, call, Some((op, group_by))),
+    // The batch path computes sum, avg, min, max and count only.
+    let batched = match (inner, op) {
+        (Expr::Call(call), Reducer::Agg(op)) => batch_rates(ctx, call, Some((op, group_by))),
         _ => None,
     };
     if let Some((series, name)) = batched {
@@ -1052,6 +1067,59 @@ where
     );
     Ok(Built::Series {
         series,
+        metric_name: None,
+        metric_name_for_error,
+    })
+}
+
+/// `count_values("label", v)`: the number of series holding each value, per
+/// group and step ([`count_values`]).
+fn build_count_values<'a, 'expr>(
+    ctx: &'a Ctx<'a>,
+    agg: &'expr parser::AggregateExpr,
+    group_by: GroupBy<'_>,
+) -> Result<Built<'a>, QueryError>
+where
+    'expr: 'a,
+{
+    let mut param = agg.param.as_deref();
+    while let Some(Expr::Paren(p)) = param {
+        param = Some(&p.expr);
+    }
+    let Some(Expr::StringLiteral(label)) = param else {
+        return Err(QueryError::Unsupported(
+            "count_values takes a string literal as its label name, as in \
+             count_values(\"value\", ...)"
+                .to_string(),
+        ));
+    };
+    let label = label.val.as_str();
+    let valid = label
+        .chars()
+        .enumerate()
+        .all(|(i, c)| c == '_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit()));
+    if label.is_empty() || !valid {
+        return Err(QueryError::Unsupported(format!(
+            "count_values: invalid label name {label:?}"
+        )));
+    }
+    let Built::Series {
+        series,
+        metric_name_for_error,
+        ..
+    } = build(ctx, &agg.expr)?
+    else {
+        return Err(QueryError::Unsupported(
+            "aggregation requires a series-typed inner expression".to_string(),
+        ));
+    };
+    Ok(Built::Series {
+        series: count_values(
+            series,
+            label,
+            group_by,
+            Join::for_mode(ctx.rate_mode, ctx.raw_hold_ns),
+        ),
         metric_name: None,
         metric_name_for_error,
     })

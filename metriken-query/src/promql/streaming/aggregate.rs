@@ -1,4 +1,5 @@
-//! `sum/avg/min/max/count [by | without (..)]` as streaming aggregators.
+//! `sum/avg/min/max/count/group/stddev/stdvar/quantile [by | without (..)]`
+//! as streaming aggregators, and `count_values`.
 //!
 //! Children are bucketed by their reduced label set up front; for each
 //! group we build a [`MergeReduce`] iterator that pulls one point at a
@@ -32,7 +33,7 @@ use std::rc::Rc;
 
 use crate::labels::{is_matched_label, Labels};
 
-use super::{Held, Join, LabeledSeries, Point, SeriesSet};
+use super::{Held, Join, LabeledSeries, OverTime, Point, SeriesSet};
 
 /// Reduction operator. Mirrors the PromQL aggregate operations the
 /// streaming dispatcher recognises.
@@ -43,6 +44,40 @@ pub enum AggOp {
     Min,
     Max,
     Count,
+}
+
+/// A reducing aggregation the per-series path computes. The batch rate
+/// path (`crate::batch_rate`) computes the [`AggOp`]s only.
+#[derive(Copy, Clone, Debug)]
+pub enum Reducer {
+    Agg(AggOp),
+    /// `group`: 1 for every group with a value.
+    Group,
+    /// `stddev`: the population standard deviation.
+    StdDev,
+    /// `stdvar`: the population variance.
+    StdVar,
+    /// `quantile(φ, ..)`.
+    Quantile(f64),
+}
+
+impl From<AggOp> for Reducer {
+    fn from(op: AggOp) -> Self {
+        Reducer::Agg(op)
+    }
+}
+
+impl Reducer {
+    /// The `*_over_time` reduction that computes this one over a set of
+    /// values, for the reducers that need every value.
+    fn over_values(self) -> Option<OverTime> {
+        match self {
+            Reducer::StdDev => Some(OverTime::StdDev),
+            Reducer::StdVar => Some(OverTime::StdVar),
+            Reducer::Quantile(q) => Some(OverTime::Quantile(q)),
+            Reducer::Agg(_) | Reducer::Group => None,
+        }
+    }
 }
 
 /// How to derive a group key from each input series's labels.
@@ -70,10 +105,11 @@ pub fn sum_by<'a>(input: SeriesSet<'a>, by_labels: &[String]) -> SeriesSet<'a> {
 /// all member iterators per timestamp using `op`.
 pub fn aggregate<'a>(
     input: SeriesSet<'a>,
-    op: AggOp,
+    op: impl Into<Reducer>,
     group_by: GroupBy<'_>,
     join: Join,
 ) -> SeriesSet<'a> {
+    let op = op.into();
     let mut groups: HashMap<Labels, Vec<Box<dyn Iterator<Item = Point> + 'a>>> = HashMap::new();
     for ls in input {
         let group_labels = derive_group_labels(&ls.labels, group_by);
@@ -112,6 +148,69 @@ pub fn aggregate<'a>(
             )
         })
         .collect()
+}
+
+/// `count_values("label", v)`: at each timestamp, one series per group and
+/// distinct value, labelled with the group's labels plus `label` set to the
+/// value, whose point is the number of the group's series holding that
+/// value. A value is written as Prometheus writes it: the shortest decimal
+/// that reads back as the same number, with no exponent, and `NaN`, `+Inf`
+/// or `-Inf`.
+///
+/// The output's label sets depend on the values, so they are known only
+/// once every input point has been read: the result is computed in full
+/// here, holding one point per output series and timestamp. Timing points
+/// are left out.
+pub(crate) fn count_values<'a>(
+    input: SeriesSet<'a>,
+    label: &str,
+    group_by: GroupBy<'_>,
+    join: Join,
+) -> SeriesSet<'a> {
+    let mut groups: HashMap<Labels, Vec<Box<dyn Iterator<Item = Point> + 'a>>> = HashMap::new();
+    for ls in input {
+        let group_labels = derive_group_labels(&ls.labels, group_by);
+        groups.entry(group_labels).or_default().push(ls.iter);
+    }
+    // Each output series belongs to one group, whose timestamps ascend, so
+    // its points are pushed in time order.
+    let mut out: HashMap<Labels, Vec<Point>> = HashMap::new();
+    for (group_labels, children) in groups {
+        let mut merge = MergeReduce::joined(children, Reducer::Group, join);
+        let mut counts: std::collections::BTreeMap<String, u32> = Default::default();
+        while let Some(t) = merge.next_ts() {
+            counts.clear();
+            merge.take_at(t, |p| {
+                *counts.entry(prometheus_float(p.v)).or_default() += 1
+            });
+            for (value, n) in &counts {
+                let mut labels = group_labels.clone();
+                labels.inner.insert(label.to_string(), value.clone());
+                out.entry(labels)
+                    .or_default()
+                    .push(Point::at(t, f64::from(*n)));
+            }
+        }
+    }
+    out.into_iter()
+        .map(|(labels, points)| LabeledSeries::new(labels, points.into_iter()))
+        .collect()
+}
+
+/// `v` as Go's `strconv.FormatFloat(v, 'f', -1, 64)` writes it, which is
+/// how Prometheus's `count_values` labels a value.
+fn prometheus_float(v: f64) -> String {
+    if v.is_nan() {
+        "NaN".to_string()
+    } else if v == f64::INFINITY {
+        "+Inf".to_string()
+    } else if v == f64::NEG_INFINITY {
+        "-Inf".to_string()
+    } else {
+        // Rust's `Display` for `f64` is the shortest round-tripping decimal,
+        // without an exponent, as `'f'` with precision -1 is.
+        v.to_string()
+    }
 }
 
 /// Several groups' merges, advanced together through time.
@@ -223,7 +322,7 @@ pub(crate) fn derive_group_labels(labels: &Labels, group_by: GroupBy<'_>) -> Lab
 /// contributes its latest point while held ([`Held`]).
 pub struct MergeReduce<'a> {
     children: Children<'a>,
-    op: AggOp,
+    op: Reducer,
 }
 
 enum Children<'a> {
@@ -233,13 +332,16 @@ enum Children<'a> {
 
 impl<'a> MergeReduce<'a> {
     #[cfg(test)]
-    pub fn new(children: Vec<Box<dyn Iterator<Item = Point> + 'a>>, op: AggOp) -> Self {
-        Self::joined(children, op, Join::Exact)
+    pub fn new(
+        children: Vec<Box<dyn Iterator<Item = Point> + 'a>>,
+        op: impl Into<Reducer>,
+    ) -> Self {
+        Self::joined(children, op.into(), Join::Exact)
     }
 
     pub(crate) fn joined(
         children: Vec<Box<dyn Iterator<Item = Point> + 'a>>,
-        op: AggOp,
+        op: Reducer,
         join: Join,
     ) -> Self {
         let children = match join {
@@ -259,6 +361,31 @@ impl<'a> MergeReduce<'a> {
         }
     }
 
+    /// Pass `f` each child's point at `t`, taking the points stamped `t`;
+    /// whether a child has a timing point at `t` ([`Join::Latest`] only).
+    fn take_at(&mut self, t: u64, mut f: impl FnMut(Point)) -> bool {
+        let mut timing = false;
+        match &mut self.children {
+            Children::Exact(cs) => {
+                for c in cs.iter_mut() {
+                    if let Some(p) = c.next_if(|p| p.t == t) {
+                        f(p);
+                    }
+                }
+            }
+            Children::Latest(cs) => {
+                for c in cs.iter_mut() {
+                    c.advance_to(t);
+                    if let Some(p) = c.at(t) {
+                        f(p);
+                    }
+                    timing |= c.timing_at(t);
+                }
+            }
+        }
+        timing
+    }
+
     /// Drop every child: the group is read no more.
     fn clear(&mut self) {
         match &mut self.children {
@@ -274,26 +401,11 @@ impl<'a> Iterator for MergeReduce<'a> {
     fn next(&mut self) -> Option<Point> {
         loop {
             let t = self.next_ts()?;
-            let mut acc = Reduction::default();
-            let mut timing = false;
-            match &mut self.children {
-                Children::Exact(cs) => {
-                    for c in cs.iter_mut() {
-                        if matches!(c.peek(), Some(&p) if p.t == t) {
-                            acc.add(c.next().expect("peek returned Some, next must too"));
-                        }
-                    }
-                }
-                Children::Latest(cs) => {
-                    for c in cs.iter_mut() {
-                        c.advance_to(t);
-                        if let Some(p) = c.at(t) {
-                            acc.add(p);
-                        }
-                        timing |= c.timing_at(t);
-                    }
-                }
-            }
+            let mut acc = Reduction {
+                values: self.op.over_values().map(|_| Vec::new()),
+                ..Reduction::default()
+            };
+            let timing = self.take_at(t, |p| acc.add(p));
             // Without a value, a child's timing point at `t` is passed on,
             // for a join of this result to hold from.
             match acc.finish(self.op, t) {
@@ -323,6 +435,9 @@ struct Reduction {
     shared_edges: Option<super::RateEdges>,
     edges_unanimous: bool,
     seen_any: bool,
+    /// Every value, for a reducer that needs them all
+    /// ([`Reducer::over_values`]); `None` for the others.
+    values: Option<Vec<f64>>,
 }
 
 impl Default for Reduction {
@@ -339,6 +454,7 @@ impl Default for Reduction {
             shared_edges: None,
             edges_unanimous: true,
             seen_any: false,
+            values: None,
         }
     }
 }
@@ -346,6 +462,9 @@ impl Default for Reduction {
 impl Reduction {
     fn add(&mut self, p: Point) {
         let v = p.v;
+        if let Some(values) = &mut self.values {
+            values.push(v);
+        }
         self.sum += v;
         self.count += 1;
         if v < self.min {
@@ -371,24 +490,34 @@ impl Reduction {
         self.hi_sum += hi;
     }
 
-    fn finish(self, op: AggOp, t: u64) -> Option<Point> {
+    fn finish(self, op: Reducer, t: u64) -> Option<Point> {
         let count = self.count;
         if count == 0 {
             return None;
         }
 
         let v = match op {
-            AggOp::Sum => self.sum,
-            AggOp::Avg => self.sum / count as f64,
-            AggOp::Min => self.min,
-            AggOp::Max => self.max,
-            AggOp::Count => count as f64,
+            Reducer::Agg(AggOp::Sum) => self.sum,
+            Reducer::Agg(AggOp::Avg) => self.sum / count as f64,
+            Reducer::Agg(AggOp::Min) => self.min,
+            Reducer::Agg(AggOp::Max) => self.max,
+            Reducer::Agg(AggOp::Count) => count as f64,
+            Reducer::Group => 1.0,
+            // Prometheus's compensated sums and Welford variance, as
+            // `stddev_over_time` and `quantile_over_time` take them.
+            Reducer::StdDev | Reducer::StdVar | Reducer::Quantile(_) => {
+                op.over_values().expect("a reducer over values").reduce(
+                    self.values
+                        .as_deref()
+                        .expect("values kept for this reducer"),
+                )
+            }
         };
         // sum/avg propagate the band by interval arithmetic ([Σlo, Σhi], /n),
         // and the nominal stays inside it (each child band contains its own
         // nominal). min/max are declined: which series is the extremum is
-        // uncertain, so the nominal can fall outside the true interval. count is
-        // exact.
+        // uncertain, so the nominal can fall outside the true interval, and so
+        // are quantile, stddev and stdvar. count and group are exact.
         //
         // An aggregate over ANY interpolated contributor is itself
         // interpolated, and drops its band with it: summing the members that do
@@ -398,9 +527,11 @@ impl Reduction {
         // operators or it means nothing downstream.
         let bounds = if self.any_bounded && !self.any_interpolated {
             match op {
-                AggOp::Sum => Some((self.lo_sum, self.hi_sum)),
-                AggOp::Avg => Some((self.lo_sum / count as f64, self.hi_sum / count as f64)),
-                AggOp::Min | AggOp::Max | AggOp::Count => None,
+                Reducer::Agg(AggOp::Sum) => Some((self.lo_sum, self.hi_sum)),
+                Reducer::Agg(AggOp::Avg) => {
+                    Some((self.lo_sum / count as f64, self.hi_sum / count as f64))
+                }
+                _ => None,
             }
         } else {
             None
@@ -693,7 +824,7 @@ mod timing_tests {
             Box::new([Point::timing_at(10), Point::at(11, 1.0), Point::at(30, 1.0)].into_iter());
         let b: Box<dyn Iterator<Item = Point>> = Box::new([Point::at(30, 2.0)].into_iter());
         let out: Vec<Point> =
-            MergeReduce::joined(vec![a, b], AggOp::Sum, Join::Latest(20)).collect();
+            MergeReduce::joined(vec![a, b], AggOp::Sum.into(), Join::Latest(20)).collect();
         assert!(out[0].timing && out[0].t == 10, "{out:?}");
         assert_eq!((out[1].t, out[1].v), (11, 1.0));
     }
