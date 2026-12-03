@@ -211,6 +211,17 @@ Requires dendro 0.8.1, metriken-exposition 0.28.0 and metriken-storage
 - **Changed:** a recording discarded because nothing was recorded removes
   its `-lock` file with the archive.
 
+### metriken-charts (unreleased)
+
+- **Added:** `time_range`, `[start, end]` in the seconds of the chart's
+  time axis. A chart whose spec has one draws its time axis over that
+  window instead of over its data's extent, and its zoom percentages, the
+  narrowest zoom and the zoomed y-rescale use the window too. A page sets it
+  when the data may not cover the window it queried, so charts of one window
+  share an axis and the stretches without data are blank at their position.
+  A spec without one draws as before, except that a one-sample entity
+  heatmap draws a 1 s column instead of filling to the plot's right edge.
+
 ### metriken-charts 0.1.7
 
 - **Fixed:** a percentile chart on a log y-axis where every value is 0 showed
