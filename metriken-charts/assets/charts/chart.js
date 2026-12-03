@@ -889,6 +889,9 @@ export class Chart {
         const format = this.spec.opts.format || {};
         const option = this.echart.getOption();
         const isLog = option?.yAxis?.[0]?.type === 'log';
+        // A percentile chart on a log axis sets its own min and draws values of
+        // 0 or less there (scatter.js, util/log_axis.js).
+        const logMin = isLog ? (this._logAxisMin ?? null) : null;
 
         // When percentile series are pinned, rescale Y to pinned subset only.
         const hasPins = this.pinnedSet && this.pinnedSet.size > 0;
@@ -898,7 +901,7 @@ export class Chart {
         if (this.chartsState.isDefaultZoom() && !(hasPins && labels)) {
             const bounds = defaultYAxisBounds(isLog, format);
             this.echart.setOption({
-                yAxis: { min: bounds.min, max: this._oobAxisMax ?? bounds.max }
+                yAxis: { min: logMin ?? bounds.min, max: this._oobAxisMax ?? bounds.max }
             });
             return;
         }
@@ -947,7 +950,10 @@ export class Chart {
                 const tMs = timeData[i] * 1000;
                 if (tMs < visibleMinMs) continue;
                 if (tMs > visibleMaxMs) break;
-                const y = valueData[i];
+                let y = valueData[i];
+                // On a log axis a value of 0 or less is drawn at the chart's
+                // floor, or not at all when it has none.
+                if (isLog && y <= 0) y = logMin ?? NaN;
                 if (Number.isFinite(y) && !(oobFrom != null && y > oobFrom)) {
                     if (y < yMin) yMin = y;
                     if (y > yMax) yMax = y;

@@ -165,6 +165,17 @@ Requires dendro 0.8.1, metriken-exposition 0.28.0 and metriken-storage
 - **Changed:** a recording discarded because nothing was recorded removes
   its `-lock` file with the archive.
 
+### metriken-charts (unreleased)
+
+- **Fixed:** a percentile chart on a log y-axis where every value is 0
+  showed an empty axis of 1 to 10; it now shows "all values are zero". On a
+  chart that also holds positive values, a value of 0 was left out of the
+  plot (or, with ECharts 5.4 as rezolus bundled before metriken-charts,
+  collapsed the whole axis to 1 to 10). The axis now starts at the power of
+  ten at or below the smallest positive value, and a 0 is drawn there as a
+  clamped point whose tooltip shows 0. Applies to the zoomed-out band view
+  and the native-resolution dots. Linear-axis charts are unchanged.
+
 ### metriken-charts 0.1.6
 
 - **Changed:** a chart tooltip lists its rows by value, largest first,
