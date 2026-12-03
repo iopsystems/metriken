@@ -245,13 +245,18 @@ fn join_depth(expr: &Expr) -> u64 {
         }
         Expr::Unary(u) => join_depth(&u.expr),
         Expr::Paren(p) => join_depth(&p.expr),
-        Expr::Call(call) => call
-            .args
-            .args
-            .iter()
-            .map(|a| join_depth(a))
-            .max()
-            .unwrap_or(0),
+        // `scalar` and `absent` join their argument's series as an
+        // aggregation does.
+        Expr::Call(call) => {
+            u64::from(matches!(call.func.name, "scalar" | "absent"))
+                + call
+                    .args
+                    .args
+                    .iter()
+                    .map(|a| join_depth(a))
+                    .max()
+                    .unwrap_or(0)
+        }
         Expr::Subquery(s) => join_depth(&s.expr),
         _ => 0,
     }
@@ -1417,9 +1422,7 @@ where
             }),
             metric_name_for_error: None,
         }),
-        (Built::Scalar(a), Built::Scalar(b)) => {
-            Ok(Built::Scalar(op.apply(a, b).unwrap_or(f64::NAN)))
-        }
+        (Built::Scalar(a), Built::Scalar(b)) => Ok(Built::Scalar(scalar_apply(op, a, b))),
         (
             Built::Series {
                 series,
@@ -2257,17 +2260,30 @@ fn eval_times(ctx: &Ctx<'_>) -> Vec<u64> {
     times
 }
 
-/// The value at `t` of a [`Built::ScalarAt`]'s `points`: in grid mode the
-/// point at `t`, in raw mode the latest point at or before `t`, no more
-/// than `hold_ns` before it.
-fn scalar_at(points: &[Point], t: u64, rate_mode: RateMode, hold_ns: u64) -> Option<f64> {
+/// The point of `points` (in time order) that is the series' value at `t`:
+/// in grid mode the point at `t`; in raw mode the latest point at or before
+/// `t` while `t` is no further past it than the gap from the point before
+/// it, and at most `hold_ns` (a series' first point is held `hold_ns`), as a
+/// join holds it ([`super::Held`]). A timing point is never the value.
+fn held_at(points: &[Point], t: u64, rate_mode: RateMode, hold_ns: u64) -> Option<Point> {
     let i = points.partition_point(|p| p.t <= t).checked_sub(1)?;
     let p = points[i];
     let found = match rate_mode {
         RateMode::Grid => p.t == t,
-        RateMode::Raw => t - p.t <= hold_ns,
+        RateMode::Raw => {
+            let hold = match i.checked_sub(1) {
+                Some(j) => (p.t - points[j].t).min(hold_ns),
+                None => hold_ns,
+            };
+            t - p.t <= hold
+        }
     };
-    found.then_some(p.v)
+    (found && !p.timing).then_some(p)
+}
+
+/// The value at `t` of a [`Built::ScalarAt`]'s `points` ([`held_at`]).
+fn scalar_at(points: &[Point], t: u64, rate_mode: RateMode, hold_ns: u64) -> Option<f64> {
+    held_at(points, t, rate_mode, hold_ns).map(|p| p.v)
 }
 
 /// `op` between two scalars, as Prometheus computes it: a division by zero
@@ -2294,8 +2310,8 @@ fn only_arg(call: &parser::Call) -> Option<&Expr> {
 /// `scalar(v)`: at each evaluation time, the value of `v`'s series when it
 /// has exactly one with a point there, and NaN otherwise (no series, or more
 /// than one). In raw mode the series are joined as an aggregation joins
-/// them ([`Join::Latest`]), and an evaluation time with no point of `v`
-/// within the hold bound before it is NaN.
+/// them ([`Join::Latest`]), and an evaluation time where the joined result
+/// has no held value ([`held_at`]) is NaN.
 fn build_scalar<'a, 'expr>(
     ctx: &'a Ctx<'a>,
     call: &'expr parser::Call,
@@ -2328,32 +2344,28 @@ where
             .collect();
         aggregate(copy, Reducer::Agg(op), GroupBy::Include(&[]), join)
             .into_iter()
-            .flat_map(|ls| ls.iter.filter(|p| !p.timing).collect::<Vec<_>>())
+            .flat_map(|ls| ls.iter.collect::<Vec<_>>())
             .collect()
     };
     let counts: std::collections::HashMap<u64, f64> = joined(AggOp::Count)
         .into_iter()
+        .filter(|p| !p.timing)
         .map(|p| (p.t, p.v))
         .collect();
-    let mut out: std::collections::BTreeMap<u64, Point> = joined(AggOp::Sum)
-        .into_iter()
+    // With its timing points, which a raw hold is measured from.
+    let sums = joined(AggOp::Sum);
+    let mut out: std::collections::BTreeMap<u64, Point> = sums
+        .iter()
+        .filter(|p| !p.timing)
         .map(|p| match counts.get(&p.t) {
-            Some(n) if *n == 1.0 => (p.t, p),
+            Some(n) if *n == 1.0 => (p.t, *p),
             _ => (p.t, Point::at(p.t, f64::NAN)),
         })
         .collect();
-    let empty: Vec<u64> = eval_times(ctx)
-        .into_iter()
-        .filter(|&t| match ctx.rate_mode {
-            RateMode::Grid => !out.contains_key(&t),
-            RateMode::Raw => out
-                .range(t.saturating_sub(ctx.raw_hold_ns)..=t)
-                .next()
-                .is_none(),
-        })
-        .collect();
-    for t in empty {
-        out.insert(t, Point::at(t, f64::NAN));
+    for t in eval_times(ctx) {
+        if held_at(&sums, t, ctx.rate_mode, ctx.raw_hold_ns).is_none() {
+            out.insert(t, Point::at(t, f64::NAN));
+        }
     }
     Ok(Built::ScalarAt(out.into_values().collect()))
 }
@@ -2390,11 +2402,11 @@ where
 }
 
 /// `absent(v)`: 1 at each evaluation time where `v` has no point (in raw
-/// mode, none within the hold bound before it), as one series. Its labels
-/// are, as in Prometheus, the equality matchers of `v` when `v` is a
-/// selector, without `__name__` and without a label matched equal twice;
-/// otherwise it has none. A selector naming a metric the source does not
-/// hold is an error, as it is outside `absent`.
+/// mode, where no series of `v` has a held value, [`held_at`]), as one
+/// series. Its labels are those [`absent_labels`] derives from the matchers
+/// of `v` when `v` is a selector; otherwise it has none. A selector naming
+/// a metric the source does not hold is an error, as it is outside
+/// `absent`.
 fn build_absent<'a, 'expr>(
     ctx: &'a Ctx<'a>,
     call: &'expr parser::Call,
@@ -2421,45 +2433,23 @@ where
     if let Some(name) = &metric_name_for_error {
         held_somewhere(ctx.source, name)?;
     }
-    let mut present: Vec<u64> = series
-        .into_iter()
-        .flat_map(|ls| ls.iter.filter(|p| !p.timing).map(|p| p.t))
-        .collect();
-    present.sort_unstable();
-    present.dedup();
+    // Each series with its timing points, which a raw hold is measured from.
+    let read: Vec<Vec<Point>> = series.into_iter().map(|ls| ls.iter.collect()).collect();
     let points: Vec<Point> = eval_times(ctx)
         .into_iter()
         .filter(|&t| {
-            let after = present.partition_point(|&p| p <= t);
-            let latest = after.checked_sub(1).map(|i| present[i]);
-            !match ctx.rate_mode {
-                RateMode::Grid => latest == Some(t),
-                RateMode::Raw => latest.is_some_and(|p| t - p <= ctx.raw_hold_ns),
-            }
+            !read
+                .iter()
+                .any(|points| held_at(points, t, ctx.rate_mode, ctx.raw_hold_ns).is_some())
         })
         .map(|t| Point::at(t, 1.0))
         .collect();
-    let mut labels = crate::labels::Labels::default();
-    if let Expr::VectorSelector(sel) = arg {
-        if sel.matchers.or_matchers.is_empty() {
-            let mut twice: Vec<&str> = Vec::new();
-            for m in &sel.matchers.matchers {
-                if m.op != promql_parser::label::MatchOp::Equal || m.name == "__name__" {
-                    continue;
-                }
-                if labels
-                    .inner
-                    .insert(m.name.clone(), m.value.clone())
-                    .is_some()
-                {
-                    twice.push(&m.name);
-                }
-            }
-            for name in twice {
-                labels.inner.remove(name);
-            }
+    let labels = match arg {
+        Expr::VectorSelector(sel) if sel.matchers.or_matchers.is_empty() => {
+            absent_labels(&sel.matchers.matchers)
         }
-    }
+        _ => crate::labels::Labels::default(),
+    };
     let series = match points.is_empty() {
         true => Vec::new(),
         false => vec![LabeledSeries::new(labels, points.into_iter())],
@@ -2469,6 +2459,27 @@ where
         metric_name: None,
         metric_name_for_error: None,
     })
+}
+
+/// The labels of `absent(sel)` for the matchers of `sel`, as Prometheus
+/// derives them: in order, the first `=` matcher of a label sets it, and a
+/// second `=` matcher or any other matcher of it removes it; a label set to
+/// `""` is not kept, and `__name__` is skipped.
+fn absent_labels(matchers: &[promql_parser::label::Matcher]) -> crate::labels::Labels {
+    let mut labels = crate::labels::Labels::default();
+    let mut set: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for m in matchers {
+        if m.name == "__name__" {
+            continue;
+        }
+        if m.op == promql_parser::label::MatchOp::Equal && set.insert(&m.name) {
+            labels.inner.insert(m.name.clone(), m.value.clone());
+        } else {
+            labels.inner.remove(&m.name);
+        }
+    }
+    labels.inner.retain(|_, v| !v.is_empty());
+    labels
 }
 
 /// `series OP scalar` (or `scalar OP series` if `scalar_first`) for a scalar
