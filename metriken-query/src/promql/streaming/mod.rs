@@ -57,8 +57,7 @@ pub(crate) use aggregate::derive_group_labels;
 pub(crate) use aggregate::{aggregate, AggOp, GroupBy};
 pub(crate) use binary::{
     braces, distinct_label_sets, interval_binop, matrix_grouped_op, matrix_matrix_op,
-    matrix_scalar_op, matrix_set_op, merge_same_labels, scalar_point, BinOp, MatchSpec, OneSide,
-    SetOp,
+    matrix_scalar_op, matrix_set_op, scalar_point, BinOp, MatchSpec, OneSide, SetOp,
 };
 pub(crate) use gauge::{AtPoints, GaugeDeriv, GaugeIdelta, GaugeOverTime, GaugeStepGrid, OverTime};
 pub(crate) use rate::{

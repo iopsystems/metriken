@@ -35,9 +35,9 @@ use promql_parser::parser::{self, Expr};
 
 use crate::promql::streaming::{
     aggregate, braces, collect_to_matrix, distinct_label_sets, interval_binop, matrix_grouped_op,
-    matrix_matrix_op, matrix_scalar_op, matrix_set_op, merge_same_labels, AggOp, AtPoints, BinOp,
-    CounterGridRate, CounterPairwiseRate, GaugeDeriv, GaugeIdelta, GaugeOverTime, GaugeStepGrid,
-    GroupBy, Join, LabeledSeries, MatchSpec, OneSide, OverTime, SeriesSet, SetOp,
+    matrix_matrix_op, matrix_scalar_op, matrix_set_op, AggOp, AtPoints, BinOp, CounterGridRate,
+    CounterPairwiseRate, GaugeDeriv, GaugeIdelta, GaugeOverTime, GaugeStepGrid, GroupBy, Join,
+    LabeledSeries, MatchSpec, OneSide, OverTime, SeriesSet, SetOp,
 };
 use crate::promql::Selection;
 use crate::promql::{nothing_read, MatrixSample, MetricKind, QueryError, QueryResult};
@@ -1045,9 +1045,10 @@ where
 }
 
 /// `and`, `or` and `unless` between two series sets; see [`matrix_set_op`].
-/// `and` and `unless` give the left side's metric name. `or` gives each
-/// series its own side's name: as the set's name when both sides have the
-/// same one, else as each series' `__name__` label.
+/// The result carries the left side's metric name, except under `or`, where
+/// it keeps one only if the right side has the same name. With two names,
+/// the series of an `or` have none, and a left and a right series with the
+/// same labels are one series.
 fn build_set_op<'a, 'expr>(
     ctx: &'a Ctx<'a>,
     bin: &'expr parser::BinaryExpr,
@@ -1075,66 +1076,26 @@ where
                 metric_name: right_name,
                 ..
             },
-        ) => {
-            let names_differ = op == SetOp::Or && left_name != right_name;
-            let (left, right) = if names_differ {
-                (with_name(left, left_name), with_name(right, right_name))
-            } else {
-                (left, right)
-            };
-            Ok(Built::Series {
-                series: matrix_set_op(
-                    left,
-                    right,
-                    op,
-                    spec,
-                    Join::for_mode(ctx.rate_mode, ctx.raw_hold_ns),
-                ),
-                metric_name: if names_differ { None } else { left_name },
-                metric_name_for_error: None,
-            })
-        }
+        ) => Ok(Built::Series {
+            series: matrix_set_op(
+                left,
+                right,
+                op,
+                spec,
+                Join::for_mode(ctx.rate_mode, ctx.raw_hold_ns),
+            ),
+            metric_name: match op {
+                SetOp::Or if left_name != right_name => None,
+                _ => left_name,
+            },
+            metric_name_for_error: None,
+        }),
         (Built::Scalar(_), _) | (_, Built::Scalar(_)) => Err(QueryError::Unsupported(
             "set operator not allowed in binary scalar expression".to_string(),
         )),
         _ => Err(QueryError::Unsupported(
             "set operator against a histogram_quantile result not supported".to_string(),
         )),
-    }
-}
-
-/// `series` with `name`, if any, as each series' `__name__` label.
-fn with_name<'a>(series: SeriesSet<'a>, name: Option<&str>) -> SeriesSet<'a> {
-    let Some(name) = name else {
-        return series;
-    };
-    series
-        .into_iter()
-        .map(|mut ls| {
-            ls.labels
-                .inner
-                .insert("__name__".to_string(), name.to_string());
-            ls
-        })
-        .collect()
-}
-
-/// `series` without a `__name__` label; [`with_name`] gives one to the
-/// series of an `or` whose sides have different names. Series that differed
-/// only by it are merged into one ([`merge_same_labels`]).
-fn without_name(series: SeriesSet<'_>) -> SeriesSet<'_> {
-    let mut named = false;
-    let series: SeriesSet<'_> = series
-        .into_iter()
-        .map(|mut ls| {
-            named |= ls.labels.inner.remove("__name__").is_some();
-            ls
-        })
-        .collect();
-    if named {
-        merge_same_labels(series)
-    } else {
-        series
     }
 }
 
@@ -1188,13 +1149,6 @@ where
     // own, without one. Between vectors the name is the many side's under
     // `group_right`, as the labels are, and the left side's otherwise.
     let keep_name = |name: Option<&'a str>| if op.is_filter() { name } else { None };
-    let keep_labels = |series: SeriesSet<'a>| {
-        if op.is_filter() {
-            series
-        } else {
-            without_name(series)
-        }
-    };
     let raw = matches!(ctx.rate_mode, RateMode::Raw);
     match (lhs, rhs) {
         (
@@ -1205,7 +1159,7 @@ where
             },
             Built::Scalar(s),
         ) => Ok(Built::Series {
-            series: keep_labels(matrix_scalar_op(series, op, s, false, raw)),
+            series: matrix_scalar_op(series, op, s, false, raw),
             metric_name: keep_name(metric_name),
             metric_name_for_error: None,
         }),
@@ -1217,7 +1171,7 @@ where
                 ..
             },
         ) => Ok(Built::Series {
-            series: keep_labels(matrix_scalar_op(series, op, s, true, raw)),
+            series: matrix_scalar_op(series, op, s, true, raw),
             metric_name: keep_name(metric_name),
             metric_name_for_error: None,
         }),
@@ -1233,7 +1187,7 @@ where
                 ..
             },
         ) => Ok(Built::Series {
-            series: keep_labels(match grouped {
+            series: match grouped {
                 None => matrix_matrix_op(
                     left_series,
                     right_series,
@@ -1253,7 +1207,7 @@ where
                     Join::for_mode(ctx.rate_mode, ctx.raw_hold_ns),
                     ctx.start_ns,
                 )?,
-            }),
+            },
             metric_name: keep_name(match grouped {
                 Some((OneSide::Left, _)) => right_name,
                 _ => left_name,
@@ -1546,7 +1500,7 @@ where
         Vec::new()
     } else {
         match build(&inner, &sq.expr)? {
-            Built::Series { series, .. } => without_name(series)
+            Built::Series { series, .. } => series
                 .into_iter()
                 .map(|ls| {
                     let (mut ts, mut vs, mut fs) = (Vec::new(), Vec::new(), Vec::new());

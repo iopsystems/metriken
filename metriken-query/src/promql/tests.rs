@@ -6827,7 +6827,7 @@ fn or_merges_a_right_series_into_the_left_series_with_its_labels() {
 }
 
 #[test]
-fn or_of_two_metric_names_keeps_each_series_name() {
+fn or_of_two_metric_names_gives_no_name() {
     let grid = QueryOptions::with_rate_mode(RateMode::Grid);
     let names = |query: &str| -> Vec<Option<String>> {
         set_matrix(create_set_source(), query, &grid)
@@ -6841,19 +6841,11 @@ fn or_of_two_metric_names_keeps_each_series_name() {
             .collect()
     };
     let named = |n: &str| Some(n.to_string());
-    assert_eq!(
-        names("a or b"),
-        vec![named("a"), named("a"), named("b"), named("b")]
-    );
+    assert_eq!(names("a or b"), vec![None; 4]);
+    assert_eq!(names("a or a"), vec![named("a"), named("a")]);
     // `and` and `unless` keep the left name.
     assert_eq!(names("a and on(host) b"), vec![named("a")]);
-    // Arithmetic drops the name, as it does for one metric.
-    assert_eq!(names("(a or b) * 2"), vec![None; 4]);
-    // A comparison keeps it.
-    assert_eq!(
-        names("(a or b) > 0"),
-        vec![named("a"), named("a"), named("b"), named("b")]
-    );
+    assert_eq!(names("a unless on(host) b"), vec![named("a"), named("a")]);
 }
 
 /// In raw mode each series has points at its own sample times, so a right
@@ -6960,27 +6952,30 @@ fn create_merge_source() -> Memory {
     source
 }
 
-/// Arithmetic and `*_over_time` drop the names an `or` of two metrics gave
-/// its series; series left with the same labels are one series.
+/// An `or` of two metrics with the same labels is one series, so a join or a
+/// subquery over it has one series per label set.
 #[test]
-fn dropping_the_names_of_an_or_merges_the_series_they_told_apart() {
+fn or_of_two_metrics_with_the_same_labels_is_one_series() {
     let grid = QueryOptions::with_rate_mode(RateMode::Grid);
     let host = labels_of(&[("host", "x")]);
     // `f` is held to 1003.
-    let times = |t: &[u64]| t.iter().map(|t| *t as f64).collect::<Vec<_>>();
-    let ft = times(&[1000, 1001, 1002, 1003, 1006, 1007, 1008, 1009]);
-    let got = set_matrix(create_merge_source(), "(f or e) * 2", &grid);
-    assert_eq!(got.len(), 1, "{got:?}");
-    assert_eq!(got[0].0, host);
-    assert_eq!(
-        got[0].1.iter().map(|p| p.0).collect::<Vec<_>>(),
-        ft,
-        "{got:?}"
-    );
-    // A join of the merged series against one with its labels.
-    let got = set_matrix(create_merge_source(), "((f or e) * 2) + g", &grid);
-    assert_eq!(got.len(), 1, "{got:?}");
-    assert_eq!(got[0].1[0], (1000.0, 102.0));
+    let ft: Vec<f64> = [1000, 1001, 1002, 1003, 1006, 1007, 1008, 1009]
+        .iter()
+        .map(|t| *t as f64)
+        .collect();
+    for query in ["f or e", "(f or e) * 2", "(f or e) + g", "g + (f or e)"] {
+        let got = set_matrix(create_merge_source(), query, &grid);
+        assert_eq!(got.len(), 1, "{query}: {got:?}");
+        assert_eq!(got[0].0, host, "{query}");
+        assert_eq!(
+            got[0].1.iter().map(|p| p.0).collect::<Vec<_>>(),
+            ft,
+            "{query}"
+        );
+    }
+    let got = set_matrix(create_merge_source(), "(f or e) + g", &grid);
+    assert_eq!(got[0].1[0], (1000.0, 101.0));
+    assert_eq!(got[0].1[4], (1006.0, 102.0));
     let got = set_matrix(
         create_merge_source(),
         "max_over_time((f or e)[1s:1s])",
@@ -7000,4 +6995,51 @@ fn a_raw_or_merge_holds_the_points_it_fills_in() {
     let want = points("v + w");
     assert!(!want.is_empty());
     assert_eq!(points("((v > 5) or v) + w"), want);
+}
+
+/// In raw mode, a merged `or` series of two metrics whose sample times
+/// interleave holds a value for at most its own series' gap: `(w > 5)` drops
+/// w's 0s, and the merged series is not held across those drops.
+#[test]
+fn a_raw_or_merge_of_interleaved_series_does_not_hold_past_a_drop() {
+    const S: u64 = 1_000_000_000;
+    let source = || {
+        let mut source = Memory::new(1000);
+        let mut add = |name: &str, times: Vec<u64>, v: Vec<i64>| {
+            source.add_gauge(
+                name,
+                Gauge {
+                    labels: make_labels(&[("host", "x")]),
+                    timestamps: times,
+                    values: v.into(),
+                    windows: None,
+                },
+            );
+        };
+        add("sv", vec![1000 * S, 1009 * S], vec![0, 0]);
+        add(
+            "w",
+            (1000..=1009).map(|s| s * S + S / 4).collect(),
+            (0..10).map(|i| if i % 2 == 0 { 9 } else { 0 }).collect(),
+        );
+        add(
+            "z",
+            (1000..=1009).map(|s| s * S + 3 * S / 4).collect(),
+            vec![1; 10],
+        );
+        source
+    };
+    let raw = QueryOptions::with_rate_mode(RateMode::Raw);
+    let times = |q: &str| -> Vec<f64> {
+        set_matrix(source(), q, &raw)
+            .into_iter()
+            .flat_map(|(_, points)| points.into_iter().map(|(t, _)| t))
+            .collect()
+    };
+    let alone = times("(w > 5) + z");
+    let merged = times("((sv > 100) or (w > 5)) + z");
+    assert!(!alone.is_empty());
+    for t in &merged {
+        assert!(alone.contains(t), "{t} not in {alone:?}: {merged:?}");
+    }
 }

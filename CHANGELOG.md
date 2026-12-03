@@ -28,12 +28,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not apply. `and` keeps a left point where a matching right series has a
   value at that step, and `unless` where none does; both keep the left
   series' labels and name. `or` returns the left series, plus each right
-  series' points at steps where no matching left series has a value. Each
-  series keeps its own labels and name, and a right series with the same
-  labels as a left one is merged into it. Arithmetic and `*_over_time` drop
-  the names, and merge the series that differed only by name. In raw mode a
-  series has a value wherever its last point is held, as for an arithmetic
-  operand.
+  series' points at steps where no matching left series has a value, each
+  with its own labels; a right series with the same labels as a left one is
+  merged into it. Unlike Prometheus, an `or` of two metric names gives
+  series with no `__name__`, so `f or e` over two metrics with the same
+  labels is one series. In raw mode a series has a value wherever its last
+  point is held, as for an arithmetic operand; a merged series whose two
+  sources were sampled at interleaved times holds each value for at most
+  the gap to the point before it from either source.
 
 ### metriken-query 0.52.2
 
