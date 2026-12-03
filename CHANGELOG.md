@@ -211,7 +211,7 @@ Requires dendro 0.8.1, metriken-exposition 0.28.0 and metriken-storage
 - **Changed:** a recording discarded because nothing was recorded removes
   its `-lock` file with the archive.
 
-### metriken-charts (unreleased)
+### metriken-charts 0.1.8
 
 - **Added:** `time_range`, `[start, end]` in the seconds of the chart's
   time axis. A chart whose spec has one draws its time axis over that
