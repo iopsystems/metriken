@@ -353,8 +353,9 @@ fn reduce_boxplot(
 /// Smallest human-friendly bucket width (seconds) ≥ `raw`. Every rung divides
 /// evenly into a minute / hour / day, so epoch-aligned multiples land on round
 /// wall-clock boundaries — keeping decimated snap points on the same instants
-/// the time axis ticks at.
-fn nice_bucket_secs(raw: f64) -> f64 {
+/// the time axis ticks at. It ignores the query step; [`bucket_width`] picks
+/// the rung that is also a whole multiple of the step.
+pub fn nice_bucket_secs(raw: f64) -> f64 {
     const NICE: &[f64] = &[
         1.0, 2.0, 5.0, 10.0, 15.0, 20.0, 30.0, // sub-minute
         60.0, 120.0, 300.0, 600.0, 900.0, 1800.0, // 1m,2m,5m,10m,15m,30m
@@ -438,28 +439,67 @@ fn quantile_sorted(sorted: &[f64], q: f64) -> f64 {
 }
 
 /// The bucket width, in seconds, of a display query over `[start_s,
-/// end_s]` at `step_s` with `budget` points per series: the smallest of
-/// [`nice_bucket_secs`]'s widths at least `(end_s - start_s) / budget`, or
-/// `step_s` when that is smaller and `(end_s - start_s) / budget <= step_s`.
-/// Each point on the step grid is then alone in its bucket whenever the
-/// grid fits the budget. `None`, one bucket per point, when `budget` is 0 or
-/// the range is empty.
+/// end_s]` at `step_s` with `budget` points per series.
+///
+/// The width is the smallest [`nice_bucket_secs`] width that is at least
+/// `(end_s - start_s) / budget` and a whole multiple of `step_s`. When no
+/// nice width is a multiple of the step (a 7 s step, say), it is the smallest
+/// multiple of `step_s` at least `(end_s - start_s) / budget`. When
+/// `(end_s - start_s) / budget <= step_s` it is the smallest nice width at
+/// least that, or `step_s` if that is smaller, so each point on the step grid
+/// is alone in its bucket whenever the grid fits the budget. A
+/// whole-multiple width puts the same number of grid points in every bucket,
+/// so the min/max envelope does not widen periodically. `None`, one bucket per
+/// point, when `budget` is 0 or the range is empty.
+///
+/// The multiple test is made in whole nanoseconds, with `step_s` rounded to an
+/// integer first, because 3 x 0.7 s is 2.0999999999999996 s as f64. A
+/// non-positive or sub-nanosecond `step_s` leaves the width at the smallest
+/// nice width at least the raw one.
 ///
 /// Every series of the query shares the width, so buckets line up across
-/// series. A series has at most `budget + 1` buckets, or `budget + 2` when
-/// grid mode moves the start back to a multiple of the step and the width
-/// is not a multiple of the step.
-pub(crate) fn bucket_width(start_s: f64, end_s: f64, step_s: f64, budget: usize) -> Option<f64> {
+/// series. Bucket boundaries are multiples of the width from the epoch, so
+/// when the width is a multiple of the step, a series has at most
+/// `budget + 1` buckets, grid mode's start snapped back to a multiple of the
+/// step included: the snapped start is the last grid point at or before the
+/// start, and every bucket boundary is a grid point.
+pub fn bucket_width(start_s: f64, end_s: f64, step_s: f64, budget: usize) -> Option<f64> {
     let span = end_s - start_s;
     if budget == 0 || span <= 0.0 {
         return None;
     }
     let raw = span / budget as f64;
-    let nice = nice_bucket_secs(raw);
-    if step_s > 0.0 && raw <= step_s {
-        return Some(nice.min(step_s));
+    let step_ns = (step_s * 1e9).round();
+    if !(step_ns >= 1.0 && step_ns < u64::MAX as f64) {
+        return Some(nice_bucket_secs(raw));
     }
-    Some(nice)
+    if raw <= step_s {
+        // A width up to the step holds at most one grid point per bucket, so
+        // it need not be a multiple of the step. Points denser than the step
+        // (raw rate mode) are bucketed finer than the step this way.
+        return Some(nice_bucket_secs(raw).min(step_s));
+    }
+    let step_ns = step_ns as u64;
+    let is_multiple = |w: f64| {
+        let w_ns = (w * 1e9).round();
+        w_ns < u64::MAX as f64 && (w_ns as u64).is_multiple_of(step_ns)
+    };
+    let mut candidate = raw;
+    loop {
+        let nice = nice_bucket_secs(candidate);
+        if is_multiple(nice) {
+            return Some(nice);
+        }
+        // Past the day rung `nice_bucket_secs` rounds raw up to whole days;
+        // stop looking for a nice multiple there.
+        if nice >= 86400.0 {
+            break;
+        }
+        // The next rung up: any value just above this one.
+        candidate = nice * (1.0 + f64::EPSILON * 4.0);
+    }
+    let raw_ns = (raw * 1e9).round() as u64;
+    Some(raw_ns.div_ceil(step_ns) as f64 * step_ns as f64 / 1e9)
 }
 
 /// The bucket holding time `t` for buckets of `width` aligned to its
@@ -640,6 +680,95 @@ pub(crate) fn display_from_result(
 
 #[cfg(test)]
 mod tests {
+
+    /// A 15 s step gives 15, 30 and 60 s as the range grows, never a width
+    /// that is not a multiple of 15 s.
+    #[test]
+    fn bucket_width_is_a_multiple_of_a_15s_step() {
+        for (span, budget, want) in [
+            (300.0, 20, 15.0),
+            (3600.0, 200, 30.0),
+            (3600.0, 100, 60.0),
+            (3600.0, 60, 60.0),
+            (3600.0, 50, 120.0),
+        ] {
+            assert_eq!(bucket_width(0.0, span, 15.0, budget), Some(want), "{span}");
+        }
+        // The old width for raw 16 s was 20 s.
+        assert_eq!(bucket_width(0.0, 1600.0, 15.0, 100), Some(30.0));
+    }
+
+    /// With no nice width a multiple of the step, the width is the smallest
+    /// multiple of the step at least the raw width.
+    #[test]
+    fn bucket_width_falls_back_to_a_multiple_of_the_step() {
+        // raw 50 s: smallest multiple of 7 s is 56 s.
+        assert_eq!(bucket_width(0.0, 5000.0, 7.0, 100), Some(56.0));
+        // raw exactly a multiple.
+        assert_eq!(bucket_width(0.0, 4900.0, 7.0, 100), Some(49.0));
+    }
+
+    /// The multiple test is in integer nanoseconds: 3 x 0.7 s is not exactly
+    /// 2.1 s as f64.
+    #[test]
+    fn bucket_width_multiple_test_uses_integer_nanoseconds() {
+        let w = bucket_width(0.0, 210.0, 0.7, 100).unwrap();
+        let w_ns = (w * 1e9).round() as u64;
+        assert_eq!(w_ns, 2_100_000_000);
+        assert_eq!(w_ns % 700_000_000, 0);
+        let w = bucket_width(0.0, 1000.0, 0.7, 100).unwrap();
+        assert_eq!((w * 1e9).round() as u64 % 700_000_000, 0);
+    }
+
+    /// Steps that divide every nice width keep the widths they had.
+    #[test]
+    fn bucket_width_is_unchanged_for_steps_dividing_the_nice_widths() {
+        for step in [1.0, 0.5, 0.1] {
+            for budget in [1usize, 7, 50, 60, 500, 3600] {
+                for span in [0.5, 3.0, 59.0, 600.0, 3599.0, 86_400.0, 400_000.0] {
+                    let raw = span / budget as f64;
+                    let old = if raw <= step {
+                        nice_bucket_secs(raw).min(step)
+                    } else {
+                        nice_bucket_secs(raw)
+                    };
+                    assert_eq!(
+                        bucket_width(0.0, span, step, budget),
+                        Some(old),
+                        "step {step} span {span} budget {budget}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Every bucket of a 15 s grid with an offset start holds width/step
+    /// grid points.
+    #[test]
+    fn every_bucket_holds_whole_width_over_step_grid_points() {
+        let step = 15.0;
+        let start = 1_790_144_092.0;
+        let end = start + 7200.0;
+        let width = bucket_width(start, end, step, 400).unwrap();
+        assert_eq!(width % step, 0.0);
+        let first = (start / step).floor() * step;
+        let mut counts: std::collections::BTreeMap<i64, usize> = Default::default();
+        let mut t = first;
+        while t <= end {
+            *counts.entry(bucket_of(t, width)).or_default() += 1;
+            t += step;
+        }
+        let per = (width / step) as usize;
+        let n = counts.len();
+        for (k, (b, c)) in counts.iter().enumerate() {
+            if k != 0 && k != n - 1 {
+                assert_eq!(*c, per, "bucket {b}");
+            } else {
+                assert!(*c <= per);
+            }
+        }
+        assert!(n <= 401);
+    }
     use super::*;
 
     const IQR: [f64; 2] = [0.25, 0.75];

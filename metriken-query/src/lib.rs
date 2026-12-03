@@ -169,7 +169,9 @@ pub(crate) use metriken_storage::{buffer_pool, histogram_stream, labels, memory,
 
 #[cfg(feature = "archive")]
 pub use archive::eval_timestamps_for;
-pub use display::{DisplayOptions, DisplayResult, DisplaySeries, EnvPoint, Reducer};
+pub use display::{
+    bucket_width, nice_bucket_secs, DisplayOptions, DisplayResult, DisplaySeries, EnvPoint, Reducer,
+};
 pub use memory_store::{MemoryStore, MemoryStoreBuilder};
 /// metriken-storage's label set: the labels `ParquetBuilder`'s `*_labeled`
 /// methods take, and the filter the `*_labels_matching` methods take, one
