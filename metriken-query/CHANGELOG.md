@@ -9,16 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `=~` and `!~` label matchers compared the pattern literally, split on `|`,
-  so `{name=~"/system.slice/.*"}` matched nothing and
+- In metriken-query 0.33.6 and earlier, `=~` and `!~` label matchers
+  compared the pattern literally, split on `|`, so
+  `{name=~"/system.slice/.*"}` matched nothing and
   `{name!~"/system.slice/.*"}` excluded nothing, with no error. They are now
   regular expressions anchored at both ends, as in Prometheus, in selectors
   and in the histogram functions' selectors. A series without the label still
   fails `=~` and passes `!~`. `=` and `!=` compare the whole value; an `=`
   value containing `|` was read as alternatives. In the histogram functions'
-  selectors a pattern that does not compile matches nothing; elsewhere it is
-  a parse error, as before. Carried from metriken-query 0.44.0 (#362).
-- A filter built by hand for `Labels::matches` reads `~pattern` and
+  selectors the quoted value is taken without unescaping (write `\.`, not
+  `\\.`), a `,` inside a pattern splits it, and a pattern that does not
+  compile matches nothing for `=~` and every series for `!~`; elsewhere an
+  invalid pattern is a parse error, as before. Carried from metriken-query
+  0.44.0 (#362).
+
+### Changed
+
+- Breaking for a filter built by hand: `Labels::matches` reads `~pattern` and
   `!pattern` as anchored regular expressions, where each was split on `|` and
   compared literally; escape a literal with `regex::escape`. A plain value is
   compared whole after one leading `=` is removed, where a value containing
