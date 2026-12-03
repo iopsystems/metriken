@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
-### metriken-query (unreleased)
+### metriken-query 0.33.7
 
 - **Fixed:** in metriken-query 0.33.6 and earlier, `=~` and `!~` label
   matchers compared the pattern literally, split on `|`, so
