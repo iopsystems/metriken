@@ -2310,8 +2310,9 @@ fn only_arg(call: &parser::Call) -> Option<&Expr> {
 /// `scalar(v)`: at each evaluation time, the value of `v`'s series when it
 /// has exactly one with a point there, and NaN otherwise (no series, or more
 /// than one). In raw mode the series are joined as an aggregation joins
-/// them ([`Join::Latest`]), and an evaluation time where the joined result
-/// has no held value ([`held_at`]) is NaN.
+/// them ([`Join::Latest`]); it is NaN at each of the joined result's timing
+/// points, and at each evaluation time where the result has no held value
+/// ([`held_at`]).
 fn build_scalar<'a, 'expr>(
     ctx: &'a Ctx<'a>,
     call: &'expr parser::Call,
@@ -2362,6 +2363,11 @@ where
             _ => (p.t, Point::at(p.t, f64::NAN)),
         })
         .collect();
+    // Where the joined result has only a timing point (raw mode), it has no
+    // value: NaN there, so a lookup after it does not hold the point before.
+    for p in sums.iter().filter(|p| p.timing) {
+        out.entry(p.t).or_insert(Point::at(p.t, f64::NAN));
+    }
     for t in eval_times(ctx) {
         if held_at(&sums, t, ctx.rate_mode, ctx.raw_hold_ns).is_none() {
             out.insert(t, Point::at(t, f64::NAN));

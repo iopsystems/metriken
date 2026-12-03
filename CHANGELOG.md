@@ -66,9 +66,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `histogram_quantile` operand they are not supported yet and return an
   error.
 - **Added:** the PromQL functions `scalar(v)`, `vector(s)`, `time()` and
-  `absent(v)`. Before, each failed with `function ... requires a
-  matrix-selector argument`, and on a `.rez` a query with no selector failed
-  first with `query references no metric present in this .rez`. `scalar(v)`
+  `absent(v)`. Before, `time()` failed with `function time requires
+  arguments` and the others with `function ... requires a matrix-selector
+  argument`, and on a `.rez` a query with no selector failed first with
+  `query references no metric present in this .rez`. `scalar(v)`
   is the value of `v` at each step where it has exactly one series, and NaN
   where it has none or several, so `x / scalar(sum(x))` is each series'
   share of the total. `vector(s)` is one series without labels holding `s`
