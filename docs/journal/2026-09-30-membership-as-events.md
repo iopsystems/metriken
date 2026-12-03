@@ -1,6 +1,8 @@
 # Membership as events: slot groups on the stream in the archive's long form
 
-**Status:** BUILT, GO (2026-10-01) — awaiting release. Phase 5d of
+**Status:** BUILT, GO (2026-10-01); released in metriken-exposition 0.21.4
+and metriken-archive 0.3.2 (#225; status 2026-12-03); the archive side has
+since moved into metriken-storage. Phase 5d of
 [the high-cardinality stack](2026-09-28-high-cardinality-stack.md), after
 [members that come and go](2026-09-29-members-that-come-and-go.md).
 

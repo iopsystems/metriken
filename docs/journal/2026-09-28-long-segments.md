@@ -1,6 +1,11 @@
 # Long segments: one row per observation, keyed by occupant
 
 **Status:** built on `feat/long-segments`, for metriken-query 0.31.0.
+Status 2026-12-03: merged as #165 and released in metriken-query 0.31.0
+(#166); per-column
+occupant lists in metriken-storage 0.2.1 and compaction support in 0.2.2.
+The reader is now in `metriken-storage`. Still open: writing an occupant
+list's complement when it is shorter.
 
 ## Goal
 

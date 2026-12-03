@@ -1,6 +1,10 @@
 # metriken-dashboard and metriken-viewer: one viewer for every metriken producer
 
-**Status:** OPEN. Design 2026-10-12; nothing built. This is path step 7 of
+**Status:** OPEN. Design 2026-10-12; nothing built (status 2026-12-03:
+neither `metriken-dashboard` nor `metriken-viewer` exists;
+`metriken-charts` (#350, #354) now holds the chart modules this design
+placed in `metriken-viewer`'s assets, and the design has not been updated
+for it). This is path step 7 of
 [one recording stack](2026-10-08-one-recording-stack.md) (piece 5). "Step N
 below" means this entry's own order of work. The owner decided step 7's
 scope on 2026-10-12, before work begins; the questions, their options and
