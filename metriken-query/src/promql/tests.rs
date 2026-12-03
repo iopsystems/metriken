@@ -7870,13 +7870,101 @@ fn absent_is_one_where_the_vector_has_no_point() {
         Err(QueryError::MetricNotFound(name)) => assert_eq!(name, "nope"),
         other => panic!("absent(nope): {other:?}"),
     }
-    // In raw mode d's points are its samples, and a step is absent when it
-    // is more than the hold bound (two steps here) past the last one before
-    // it: 1005, after the sample at 1002.
+    // In raw mode d's points are its samples, and a step is absent when no
+    // sample is held there: a sample is held for the gap from the one before
+    // it (1 s), as in a join, so 1004 and 1005, after the sample at 1002.
     assert_eq!(
         scalar_query_in("absent(d)", RateMode::Raw),
-        vec![(vec![], vec![(1005, 1.0)])]
+        vec![(vec![], vec![(1004, 1.0), (1005, 1.0)])]
     );
+}
+
+/// `query`'s one series over `start` to 1009 at 1 s in raw mode, or none.
+fn raw_from(query: &str, start: f64) -> Vec<(f64, f64)> {
+    let engine = QueryEngine::new(Arc::new(create_scalar_source()));
+    let QueryResult::Matrix { result, .. } = engine
+        .query_range_opts(
+            query,
+            start,
+            1009.0,
+            1.0,
+            &QueryOptions::with_rate_mode(RateMode::Raw),
+        )
+        .unwrap_or_else(|e| panic!("{query}: {e}"))
+    else {
+        panic!("{query}: not a matrix");
+    };
+    assert!(result.len() <= 1, "{query}: {result:?}");
+    result.into_iter().flat_map(|s| s.values).collect()
+}
+
+#[test]
+fn raw_scalar_and_absent_hold_points_as_a_join_does() {
+    // b{host="z"} has samples at 1000 to 1002, each held 1 s. absent's
+    // answer at a time does not depend on where the range starts: from
+    // 1002.5 the read goes back to the sample at 1002, which is held there.
+    let from_early = raw_from(r#"absent(b{host="z"})"#, 1001.5);
+    let from_late = raw_from(r#"absent(b{host="z"})"#, 1002.5);
+    assert_eq!(from_late[0], (1003.5, 1.0));
+    assert_eq!(from_early, from_late);
+    // As the join of an aggregation: z's last sample is not held at 1004.
+    let joined = raw_from(r#"vector(1) * on() group_left sum(b{host="z"})"#, 1000.5);
+    let scalar = raw_from(r#"vector(1) * scalar(sum(b{host="z"}))"#, 1000.5);
+    let finite: Vec<(f64, f64)> = scalar.into_iter().filter(|(_, v)| v.is_finite()).collect();
+    // The join has points at the times of both sides, the scalar form at
+    // vector(1)'s (the half-seconds).
+    let joined: Vec<(f64, f64)> = joined
+        .into_iter()
+        .filter(|(t, _)| t.fract() == 0.5)
+        .collect();
+    assert_eq!(finite, joined);
+    assert_eq!(finite, vec![(1000.5, 20.0), (1001.5, 20.0), (1002.5, 20.0)]);
+    // A scalar is looked up between its points: vector(1) is at the
+    // half-seconds and sum(a) at the whole ones.
+    let got = raw_from("vector(1) * scalar(sum(a))", 1000.5);
+    assert_eq!(got.len(), 9);
+    assert!(got.iter().all(|&(_, v)| v == 3.0), "{got:?}");
+    // Two scalars are combined at the times either has, each held as in a
+    // join: at 1001.0, time()'s value from 1000.5.
+    let got = raw_from("scalar(sum(a)) + time()", 1000.5);
+    assert_eq!(got.len(), 18, "{got:?}");
+    assert!(got.contains(&(1001.0, 1003.5)), "{got:?}");
+    assert!(got.contains(&(1001.5, 1004.5)), "{got:?}");
+}
+
+#[test]
+fn absent_labels_are_derived_as_prometheus_derives_them() {
+    let labels = |query: &str| -> Vec<(String, String)> {
+        let got = scalar_query(query);
+        assert_eq!(got.len(), 1, "{query}: {got:?}");
+        got[0].0.clone()
+    };
+    let host_w = vec![("host".to_string(), "w".to_string())];
+    // A label matched equal to "" is not kept.
+    assert_eq!(labels(r#"absent(a{host="w", job=""})"#), host_w);
+    // A label matched equal twice is removed.
+    assert!(labels(r#"absent(a{host="w", host="v"})"#).is_empty());
+    // A matcher of another kind first leaves a later = to set the label.
+    assert_eq!(labels(r#"absent(a{host!="v", host="w"})"#), host_w);
+    // Parentheses around the selector are unwrapped.
+    assert_eq!(labels(r#"absent((a{host="w"}))"#), host_w);
+}
+
+#[test]
+fn a_division_by_zero_between_scalars_is_infinite() {
+    assert_eq!(
+        one_series("time() / 0"),
+        each_step(1000, 1009, f64::INFINITY)
+    );
+    assert_eq!(
+        one_series("(0 - scalar(sum(a))) / 0"),
+        each_step(1000, 1009, f64::NEG_INFINITY)
+    );
+    let engine = QueryEngine::new(Arc::new(create_scalar_source()));
+    match engine.query("1 / 0", Some(1005.0)).unwrap() {
+        QueryResult::Scalar { result, .. } => assert_eq!(result.1, f64::INFINITY),
+        other => panic!("1 / 0: {other:?}"),
+    }
 }
 
 #[test]

@@ -66,25 +66,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `histogram_quantile` operand they are not supported yet and return an
   error.
 - **Added:** the PromQL functions `scalar(v)`, `vector(s)`, `time()` and
-  `absent(v)`. Before, `scalar` and `absent` failed with `function ...
-  requires a matrix-selector argument`, and `vector` and `time` with `query
-  references no metric present in this .rez`. `scalar(v)` is the value of
-  `v` at each step where it has exactly one series, and NaN where it has
-  none or several, so `x / scalar(sum(x))` is each series' share of the
-  total. `vector(s)` is one series without labels holding `s` at every step,
-  so `x or vector(0)` draws an absent series as 0. `time()` is each step's
-  evaluation time in seconds. `absent(v)` is 1 at the steps where `v` has no
-  point, labelled, as in Prometheus, with the equality matchers of `v` when
-  `v` is a selector. A range query of `scalar(...)` or `time()` gives one
-  series without labels, and an instant query a scalar. In raw mode
-  `scalar` and `absent` treat a step as covered when a point of `v` is
-  within the join's hold bound before it. With a `histogram_quantile`
+  `absent(v)`. Before, each failed with `function ... requires a
+  matrix-selector argument`, and on a `.rez` a query with no selector failed
+  first with `query references no metric present in this .rez`. `scalar(v)`
+  is the value of `v` at each step where it has exactly one series, and NaN
+  where it has none or several, so `x / scalar(sum(x))` is each series'
+  share of the total. `vector(s)` is one series without labels holding `s`
+  at every step, so `sum(x) or vector(0)` draws a missing total as 0.
+  `time()` is each step's evaluation time in seconds. `absent(v)` is 1 at
+  the steps where `v` has no point; when `v` is a selector its labels are
+  derived from the selector's `=` matchers as Prometheus derives them. A
+  range query of `scalar(...)` or `time()` gives one series without labels,
+  and an instant query a scalar. In raw mode `scalar` and `absent` hold each
+  point of `v` as an arithmetic join does. With a `histogram_quantile`
   argument they are not supported yet and return an error.
 - **Changed:** a `.rez` query with no selector (`vector(1)`, `time()`,
   `1 + 2`) is evaluated over the range and step asked for, and an instant
   one at the archive's end. A selector naming a metric the archive does not
   hold is still refused with `query references no metric present in this
   .rez`, inside `absent(...)` too.
+- **Fixed:** a division by zero between two number literals (`1 / 0`) gave
+  NaN; it is now ±Inf (NaN for `0 / 0`), as in Prometheus.
 
 ### metriken-query 0.52.2
 
