@@ -107,6 +107,32 @@ const LIVE_WAL_PREDICATE: &str = "recording_id = ?1 AND sampler = ?2 \
             WHERE recording_id = ?1 AND sampler = ?2), \
            0)";
 
+/// [`dendro::archive::sniff`] with this module's error type.
+fn sniff(path: &Path) -> Result<dendro::archive::Sniff, String> {
+    dendro::archive::sniff(path).map_err(|e| e.to_string())
+}
+
+/// Whether the header carries dendro's stamp, at any schema version.
+fn is_stamped(sniff: dendro::archive::Sniff) -> bool {
+    matches!(sniff, dendro::archive::Sniff::Stamped { .. })
+}
+
+/// Refuse a dendro archive by name, from its header alone. Format detection
+/// can call a dendro v4 or v5 archive (a SQLite file) a v3 `.rez`, and
+/// without this the first query fails with `no such table: recordings`,
+/// which says nothing about why. A dendro v6 file is not SQLite at all, and
+/// SQLite would refuse it as "file is not a database". So this runs before
+/// SQLite touches the file: dendro stamps its header and a `.rez` does not.
+fn refuse_dendro(sniff: dendro::archive::Sniff, what: &str) -> Result<(), String> {
+    if is_stamped(sniff) {
+        return Err(format!(
+            "{what} is a dendro archive, not a .rez; this command reads .rez archives \
+             only"
+        ));
+    }
+    Ok(())
+}
+
 /// An open handle on a `.rez` v3 file.
 pub struct RezDb {
     conn: Connection,
@@ -120,43 +146,22 @@ impl RezDb {
     /// opening a `.rez` that is not there is an error, not an empty new
     /// recording.
     pub fn open(path: &Path) -> Result<Self, String> {
+        refuse_dendro(sniff(path)?, &path.display().to_string())?;
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
             .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
         let db = RezDb { conn };
-        db.refuse_dendro(&path.display().to_string())?;
         db.set_pragma("cache_size", READER_CACHE_SIZE_KIB)?;
         Ok(db)
     }
 
-    /// Refuse a dendro archive by name. Both are SQLite files, so format
-    /// detection calls a dendro archive a v3 `.rez`, and without this the
-    /// first query fails with `no such table: recordings`, which says nothing
-    /// about why. dendro stamps its `application_id` into the header; a
-    /// `.rez` leaves it zero.
-    fn refuse_dendro(&self, what: &str) -> Result<(), String> {
-        let id: i64 = self
-            .conn
-            .pragma_query_value(None, "application_id", |row| row.get(0))
-            .map_err(|e| format!("failed to read {what}'s application_id: {e}"))?;
-        if id == i64::from(dendro::archive::APPLICATION_ID) {
-            return Err(format!(
-                "{what} is a dendro archive, not a .rez; this command reads .rez archives \
-                 only"
-            ));
-        }
-        Ok(())
-    }
-
-    /// Whether `path` is a dendro archive rather than a `.rez`. Both are
-    /// SQLite files, told apart by the `application_id` dendro stamps into
-    /// the header.
+    /// Whether `path` is a dendro archive rather than a `.rez`, from
+    /// [`dendro::archive::sniff`] alone: SQLite never opens the file. Any
+    /// dendro stamp counts, whatever its version. A dendro v6 file is not a
+    /// SQLite database, so asking SQLite for its `application_id` fails
+    /// with "file is not a database" where this answers `true` (once the
+    /// dendro build reading it recognizes v6).
     pub fn is_dendro(path: &Path) -> Result<bool, String> {
-        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
-        let id: i64 = conn
-            .pragma_query_value(None, "application_id", |row| row.get(0))
-            .map_err(|e| format!("failed to read {}'s application_id: {e}", path.display()))?;
-        Ok(id == i64::from(dendro::archive::APPLICATION_ID))
+        Ok(is_stamped(sniff(path)?))
     }
 
     /// Open a `.rez` that exists only as bytes — an upload in a browser,
@@ -189,6 +194,7 @@ impl RezDb {
         // that into a wrong answer rather than an error.
         const FILE_FORMAT_WAL: u8 = 2;
 
+        refuse_dendro(dendro::archive::sniff_bytes(&bytes), "the uploaded file")?;
         let mut bytes = bytes;
         if bytes.len() < 20 || !bytes.starts_with(HEADER) {
             return Err("not a v3 (SQLite) .rez archive".to_string());
@@ -209,7 +215,6 @@ impl RezDb {
         conn.deserialize_read_exact(rusqlite::MAIN_DB, &mut bytes.as_slice(), len, true)
             .map_err(|e| format!("failed to read the .rez archive: {e}"))?;
         let db = RezDb { conn };
-        db.refuse_dendro("the uploaded file")?;
         db.set_pragma("cache_size", READER_CACHE_SIZE_KIB)?;
 
         // A `.rez` always has a `recordings` table. Its absence has one
@@ -1253,6 +1258,54 @@ mod tests {
             clock_anchor_wall_ns: 1_700_000_000_000_000_000,
         })
         .unwrap()
+    }
+
+    /// A file whose first 100 bytes carry dendro's stamp at schema `version`
+    /// and whose page-size field (bytes 16..18) is 3, which no SQLite
+    /// database has, so SQLite refuses the file as "not a database". It
+    /// stands in for a dendro v6 file, which no dendro release writes yet.
+    fn stamped_non_sqlite(version: u32) -> Vec<u8> {
+        let mut bytes = vec![0xa5u8; 4096];
+        bytes[..16].copy_from_slice(b"SQLite format 3\0");
+        bytes[16..18].copy_from_slice(&3u16.to_be_bytes());
+        bytes[60..64].copy_from_slice(&version.to_be_bytes());
+        bytes[68..72].copy_from_slice(&dendro::archive::APPLICATION_ID.to_be_bytes());
+        bytes
+    }
+
+    /// Detection reads the stamp without SQLite: a stamped file SQLite
+    /// cannot open is called dendro and refused as one, by path and by
+    /// bytes, rather than failing with SQLite's error.
+    #[test]
+    fn a_stamped_file_sqlite_cannot_open_is_dendro() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v6.dendro");
+        std::fs::write(&path, stamped_non_sqlite(6)).unwrap();
+
+        // The control: asking SQLite for the stamp, as detection used to,
+        // fails on this file.
+        let pragma = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .and_then(|c| c.pragma_query_value(None, "application_id", |r| r.get::<_, i64>(0)));
+        let err = pragma.expect_err("SQLite must refuse the crafted header");
+        assert!(err.to_string().contains("not a database"), "{err}");
+
+        assert!(RezDb::is_dendro(&path).unwrap());
+        let err = RezDb::open(&path).err().expect("a dendro file is refused");
+        assert!(err.contains("is a dendro archive"), "{err}");
+        let err = RezDb::open_bytes(stamped_non_sqlite(6))
+            .err()
+            .expect("dendro bytes are refused");
+        assert!(err.contains("is a dendro archive"), "{err}");
+    }
+
+    /// A `.rez` carries no stamp, and is not called dendro.
+    #[test]
+    fn a_rez_is_not_dendro() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.rez");
+        drop(RezDb::create(&path).unwrap());
+        assert!(!RezDb::is_dendro(&path).unwrap());
+        RezDb::open(&path).unwrap();
     }
 
     /// The blob is the caller's and stays the caller's: the container stores
