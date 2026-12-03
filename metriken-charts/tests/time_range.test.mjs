@@ -146,3 +146,11 @@ test('a chart with a time_range zooms to five samples', () => {
     assert.ok(Math.abs(visible - 10) < 0.01, `visible ${visible} s, minSpan ${dz.minSpan}`);
     assert.ok(Math.abs(dz.minSpan - (5 / 3600) * 100) < 1e-9, `minSpan ${dz.minSpan}`);
 });
+
+// A refetch over a longer window that returns the same data redraws the axis.
+test('an update that changes only time_range moves the axis', () => {
+    const chart = configured(configureLineChart, lineSpec({ time_range: WINDOW }));
+    const later = [T0, T0 + 900];
+    chart.update({ spec: lineSpec({ time_range: later }), interval: 1 });
+    assert.deepEqual(xExtent(chart.echart), [later[0] * 1000, later[1] * 1000]);
+});

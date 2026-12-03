@@ -455,7 +455,13 @@ export class Chart {
         // configured, so a spec that gains or drops its total query
         // reconfigures even over the same data.
         const totalChanged = oldSpec.promql_query_total !== this.spec.promql_query_total;
-        if (this.echart && (dataChanged || timeDataChanged || multiSeriesChanged || formatChanged || themeChanged || seriesNamesChanged || familyBandChanged || totalChanged)) {
+        // A refetch over a longer window can return the same data (a
+        // recording that has stopped, inside a run that has not), changing
+        // only the axis `time_range` pins.
+        const oldRange = timeRangeMs(oldSpec);
+        const newRange = timeRangeMs(this.spec);
+        const timeRangeChanged = oldRange?.[0] !== newRange?.[0] || oldRange?.[1] !== newRange?.[1];
+        if (this.echart && (dataChanged || timeDataChanged || multiSeriesChanged || formatChanged || themeChanged || seriesNamesChanged || familyBandChanged || totalChanged || timeRangeChanged)) {
             this._themeVersion = themeVersion;
             this.configureChartByType();
             this._applyEventMarkers({ reconfigured: true });
