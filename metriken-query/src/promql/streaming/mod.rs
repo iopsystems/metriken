@@ -20,7 +20,8 @@
 //! * Gauge producers: `GaugeStepGrid` (bare selector),
 //!   `GaugeAvgOverTime`, `GaugeIdelta`, `GaugeDeriv`.
 //! * Aggregations: `MergeReduce` reducer driven by [`AggOp`]
-//!   (sum/avg/min/max/count) with [`GroupBy`] (by/without).
+//!   (sum/avg/min/max/count) with [`GroupBy`] (by/without); `topk` and
+//!   `bottomk` select series per timestamp (`topk::select_k`).
 //! * Binary ops: `ScalarBroadcast` (matrix×scalar), `matrix_matrix_op`
 //!   (matrix×matrix with on/ignoring) and `matrix_grouped_op`
 //!   (`group_left`/`group_right`).
@@ -49,6 +50,7 @@ pub(crate) mod histogram;
 pub(crate) mod order;
 pub(crate) mod per_source;
 mod rate;
+mod topk;
 
 #[cfg(test)]
 mod tests;
@@ -64,6 +66,7 @@ pub(crate) use rate::{
     counter_increase, increase_point, range_start, CounterGridRate, CounterPairwiseRate,
     SPACING_PROBE,
 };
+pub(crate) use topk::{select_k, Pick};
 
 #[cfg(test)]
 pub(crate) use aggregate::sum_by;
