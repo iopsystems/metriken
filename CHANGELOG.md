@@ -49,6 +49,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   number or arithmetic on numbers. `count_values` labels each value as
   Prometheus writes it (`2.5`, `+Inf`, `NaN`). Before, each failed with
   `aggregation operator not supported`.
+- **Added:** the set operators `and`, `or` and `unless`, with `on(...)` and
+  `ignoring(...)` matching. They were refused as unsupported. As in
+  Prometheus they are many-to-many, and `group_left` and `group_right` do
+  not apply. `and` keeps a left point where a matching right series has a
+  value at that step, and `unless` where none does; both keep the left
+  series' labels and name. `or` returns the left series, plus each right
+  series' points at steps where no matching left series has a value, each
+  with its own labels; a right series with the same labels as a left one is
+  merged into it. Unlike Prometheus, `foo or bar` gives series with no
+  `__name__`, and a `foo` and a `bar` series with the same labels are one
+  series. In raw mode a series has a value wherever its last point is held,
+  as for an arithmetic operand. A merged `or` series has its points at the
+  sample times of both sources, as the result of a raw arithmetic join
+  does: at each, the left series' held value, else the right's. With a
+  `histogram_quantile` operand they are not supported yet and return an
+  error.
 
 ### metriken-query 0.52.2
 

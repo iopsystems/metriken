@@ -39,9 +39,10 @@ use promql_parser::parser::{self, Expr};
 
 use crate::promql::streaming::{
     aggregate, braces, collect_to_matrix, count_values, distinct_label_sets, interval_binop,
-    matrix_grouped_op, matrix_matrix_op, matrix_scalar_op, select_k, AggOp, AtPoints, BinOp,
-    CounterGridRate, CounterPairwiseRate, GaugeDeriv, GaugeIdelta, GaugeOverTime, GaugeStepGrid,
-    GroupBy, Join, LabeledSeries, MatchSpec, OneSide, OverTime, Pick, Reducer, SeriesSet,
+    matrix_grouped_op, matrix_matrix_op, matrix_scalar_op, matrix_set_op, select_k, AggOp,
+    AtPoints, BinOp, CounterGridRate, CounterPairwiseRate, GaugeDeriv, GaugeIdelta, GaugeOverTime,
+    GaugeStepGrid, GroupBy, Join, LabeledSeries, MatchSpec, OneSide, OverTime, Pick, Reducer,
+    SeriesSet, SetOp,
 };
 use crate::promql::Selection;
 use crate::promql::{nothing_read, MatrixSample, MetricKind, QueryError, QueryResult};
@@ -1208,6 +1209,60 @@ fn number_param(ctx: &Ctx<'_>, param: Option<&Expr>) -> Option<f64> {
     }
 }
 
+/// `and`, `or` and `unless` between two series sets; see [`matrix_set_op`].
+/// The result carries the left side's metric name, except under `or` when
+/// the two sides' names differ (one may be none), where it carries none.
+/// Under `or` a left and a right series with the same labels are one series.
+fn build_set_op<'a, 'expr>(
+    ctx: &'a Ctx<'a>,
+    bin: &'expr parser::BinaryExpr,
+    op: SetOp,
+) -> Result<Built<'a>, QueryError>
+where
+    'expr: 'a,
+{
+    let spec = match bin.modifier.as_ref().and_then(|m| m.matching.as_ref()) {
+        None => MatchSpec::Default,
+        Some(parser::LabelModifier::Include(ls)) => MatchSpec::Include(ls.labels.as_slice()),
+        Some(parser::LabelModifier::Exclude(ls)) => MatchSpec::Exclude(ls.labels.as_slice()),
+    };
+    let lhs = build(ctx, &bin.lhs)?;
+    let rhs = build(ctx, &bin.rhs)?;
+    match (lhs, rhs) {
+        (
+            Built::Series {
+                series: left,
+                metric_name: left_name,
+                ..
+            },
+            Built::Series {
+                series: right,
+                metric_name: right_name,
+                ..
+            },
+        ) => Ok(Built::Series {
+            series: matrix_set_op(
+                left,
+                right,
+                op,
+                spec,
+                Join::for_mode(ctx.rate_mode, ctx.raw_hold_ns),
+            ),
+            metric_name: match op {
+                SetOp::Or if left_name != right_name => None,
+                _ => left_name,
+            },
+            metric_name_for_error: None,
+        }),
+        (Built::Scalar(_), _) | (_, Built::Scalar(_)) => Err(QueryError::Unsupported(
+            "set operator not allowed in binary scalar expression".to_string(),
+        )),
+        _ => Err(QueryError::Unsupported(
+            "set operator against a histogram_quantile result not supported".to_string(),
+        )),
+    }
+}
+
 fn build_binary<'a, 'expr>(
     ctx: &'a Ctx<'a>,
     bin: &'expr parser::BinaryExpr,
@@ -1215,6 +1270,9 @@ fn build_binary<'a, 'expr>(
 where
     'expr: 'a,
 {
+    if let Some(set_op) = SetOp::from_token(&bin.op) {
+        return build_set_op(ctx, bin, set_op);
+    }
     let return_bool = bin.modifier.as_ref().is_some_and(|m| m.return_bool);
     let Some(op) = BinOp::from_token(&bin.op, return_bool) else {
         return Err(QueryError::Unsupported(format!(
@@ -1232,7 +1290,7 @@ where
             Some((OneSide::Left, include.labels.as_slice()))
         }
         // The parser gives this only to `and`, `or` and `unless`, which
-        // `BinOp::from_token` has refused above.
+        // `build_set_op` took above.
         Some(parser::VectorMatchCardinality::ManyToMany) => {
             return Err(QueryError::Unsupported(
                 "many-to-many matching (and, or, unless) not supported".to_string(),

@@ -32,9 +32,10 @@
 //! every value within the operands' bands or for none, and `[0, 1]` when
 //! the bands leave it undecided.
 //!
-//! What's NOT covered here: the set operators `and`, `or` and `unless`.
+//! The set operators `and`, `or` and `unless` are many-to-many and work
+//! point by point: see [`matrix_set_op`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use promql_parser::parser::token::TokenType;
@@ -70,6 +71,26 @@ pub enum BinOp {
         cmp: Cmp,
         bool: bool,
     },
+}
+
+/// A set operator.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SetOp {
+    And,
+    Or,
+    Unless,
+}
+
+impl SetOp {
+    /// The set operator of token `t`, if it is one.
+    pub fn from_token(t: &TokenType) -> Option<Self> {
+        match t.to_string().as_str() {
+            "and" => Some(Self::And),
+            "or" => Some(Self::Or),
+            "unless" => Some(Self::Unless),
+            _ => None,
+        }
+    }
 }
 
 /// A comparison operator.
@@ -859,6 +880,276 @@ pub fn matrix_matrix_op<'a>(
         out.push(LabeledSeries::new(left.labels, iter));
     }
     Ok(out)
+}
+
+/// The series of one match key on one side, read into memory, for deciding
+/// which points of the other side's series of that key are kept.
+#[derive(Default)]
+struct KeyPoints {
+    /// The timestamps at which some series has a value (timing points
+    /// excluded).
+    times: HashSet<u64>,
+    /// Each series' points, for [`Join::Latest`].
+    series: Vec<Rc<Vec<Point>>>,
+}
+
+/// Whether the series of one key have a value at a timestamp: under
+/// [`Join::Exact`] a point at that timestamp, under [`Join::Latest`] a point
+/// held to it ([`Held`]). Timestamps are asked in increasing order.
+enum Presence<'a> {
+    Exact(Rc<KeyPoints>),
+    Held(Vec<Held<'a>>),
+}
+
+impl<'a> Presence<'a> {
+    fn new(points: Rc<KeyPoints>, join: Join) -> Self {
+        match join {
+            Join::Exact => Presence::Exact(points),
+            Join::Latest(hold) => Presence::Held(
+                points
+                    .series
+                    .iter()
+                    .map(|s| {
+                        let s = Rc::clone(s);
+                        let iter: PointIter<'a> = Box::new((0..s.len()).map(move |i| s[i]));
+                        Held::new(iter, hold)
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    fn has_value_at(&mut self, t: u64) -> bool {
+        match self {
+            Presence::Exact(points) => points.times.contains(&t),
+            Presence::Held(series) => series.iter_mut().any(|h| {
+                h.advance_to(t);
+                h.at(t).is_some()
+            }),
+        }
+    }
+}
+
+/// A series filtered by the other side's series of its key: a point is kept
+/// when `present.has_value_at(t) == keep_when_present`, and `present` of
+/// `None` has a value nowhere. In raw mode (`timing_on_drop`) a dropped
+/// point leaves a timing point, so a join of the result does not hold the
+/// point before across it, and a timing point of the series passes on.
+struct SetFilter<'a> {
+    upstream: PointIter<'a>,
+    present: Option<Presence<'a>>,
+    keep_when_present: bool,
+    timing_on_drop: bool,
+}
+
+impl Iterator for SetFilter<'_> {
+    type Item = Point;
+
+    fn next(&mut self) -> Option<Point> {
+        for p in self.upstream.by_ref() {
+            if p.timing {
+                if self.timing_on_drop {
+                    return Some(p);
+                }
+                continue;
+            }
+            let found = self.present.as_mut().is_some_and(|s| s.has_value_at(p.t));
+            if found == self.keep_when_present {
+                return Some(p);
+            }
+            if self.timing_on_drop {
+                return Some(Point::timing_at(p.t));
+            }
+        }
+        None
+    }
+}
+
+/// Two series as one, under [`Join::Exact`]: their points in timestamp
+/// order, and at a timestamp both have a point, `a`'s unless it is a timing
+/// point and `b`'s is not.
+struct MergeByTime<'a> {
+    a: std::iter::Peekable<PointIter<'a>>,
+    b: std::iter::Peekable<PointIter<'a>>,
+}
+
+impl Iterator for MergeByTime<'_> {
+    type Item = Point;
+
+    fn next(&mut self) -> Option<Point> {
+        match (self.a.peek(), self.b.peek()) {
+            (Some(x), Some(y)) if y.t < x.t => self.b.next(),
+            (Some(x), Some(y)) if y.t == x.t => {
+                if x.timing && !y.timing {
+                    self.a.next();
+                    self.b.next()
+                } else {
+                    self.b.next();
+                    self.a.next()
+                }
+            }
+            (Some(_), _) => self.a.next(),
+            (None, _) => self.b.next(),
+        }
+    }
+}
+
+/// Two series as one, under [`Join::Latest`]: a point at every timestamp
+/// either has, with `a`'s held value there ([`Held`]), else `b`'s, else a
+/// timing point if either has one there. This is the timeline a raw join
+/// gives, so a join of the result holds each point for the gap to the
+/// point before it, as it holds a point of an arithmetic result. An `a`
+/// value repeated at a `b` time is held from that time, so it can outlast
+/// `a`'s own hold.
+struct LatestMerge<'a> {
+    a: Held<'a>,
+    b: Held<'a>,
+}
+
+impl Iterator for LatestMerge<'_> {
+    type Item = Point;
+
+    fn next(&mut self) -> Option<Point> {
+        loop {
+            let t = match (self.a.peek_t(), self.b.peek_t()) {
+                (None, None) => return None,
+                (a, b) => a.into_iter().chain(b).min()?,
+            };
+            self.a.advance_to(t);
+            self.b.advance_to(t);
+            if let Some(p) = self.a.at(t).or_else(|| self.b.at(t)) {
+                return Some(Point { t, ..p });
+            }
+            if self.a.timing_at(t) || self.b.timing_at(t) {
+                return Some(Point::timing_at(t));
+            }
+        }
+    }
+}
+
+/// `a` and `b` as one series, under `join`.
+fn merge<'a>(a: PointIter<'a>, b: PointIter<'a>, join: Join) -> PointIter<'a> {
+    match join {
+        Join::Exact => Box::new(MergeByTime {
+            a: a.peekable(),
+            b: b.peekable(),
+        }),
+        Join::Latest(hold) => Box::new(LatestMerge {
+            a: Held::new(a, hold),
+            b: Held::new(b, hold),
+        }),
+    }
+}
+
+/// The series of `set` whose key `wanted` selects, read into memory per key;
+/// every series is returned, those read with their points.
+#[allow(clippy::type_complexity)]
+fn points_by_key<'a>(
+    set: Keyed<'a>,
+    wanted: impl Fn(&BTreeMap<String, String>) -> bool,
+) -> (Keyed<'a>, HashMap<BTreeMap<String, String>, Rc<KeyPoints>>) {
+    let mut by_key: HashMap<BTreeMap<String, String>, KeyPoints> = HashMap::new();
+    let mut out = Vec::with_capacity(set.len());
+    for (key, ls) in set {
+        if !wanted(&key) {
+            out.push((key, ls));
+            continue;
+        }
+        let points: Rc<Vec<Point>> = Rc::new(ls.iter.collect());
+        let entry = by_key.entry(key.clone()).or_default();
+        entry
+            .times
+            .extend(points.iter().filter(|p| !p.timing).map(|p| p.t));
+        entry.series.push(Rc::clone(&points));
+        let iter = (0..points.len()).map(move |i| points[i]);
+        out.push((key, LabeledSeries::new(ls.labels, iter)));
+    }
+    (
+        out,
+        by_key.into_iter().map(|(k, v)| (k, Rc::new(v))).collect(),
+    )
+}
+
+/// `left OP right` for the set operators, matching series by the
+/// `spec`-derived key. The match is many-to-many: a left series is checked
+/// against every right series of its key, point by point.
+///
+/// * `and` keeps a left point where some right series of its key has a value
+///   at that timestamp.
+/// * `unless` keeps it where none does.
+/// * `or` gives every left series, and the points of each right series at
+///   timestamps where no left series of its key has a value. A right series
+///   with the same labels as a left series is merged into it.
+///
+/// `and` and `unless` give the left series' labels; `or` gives each series
+/// its own. Under [`Join::Exact`] a series has a value at the timestamps of
+/// its points; under [`Join::Latest`] at those its points are held to
+/// ([`Held`]), and a point left out leaves a timing point.
+///
+/// For `and` and `unless` the right series of keys a left series has are
+/// read into memory, and the left series are streamed. For `or` the left
+/// series of keys a right series has are read into memory, and the right
+/// series are streamed.
+pub fn matrix_set_op<'a>(
+    left_set: SeriesSet<'a>,
+    right_set: SeriesSet<'a>,
+    op: SetOp,
+    spec: MatchSpec<'_>,
+    join: Join,
+) -> SeriesSet<'a> {
+    let timing_on_drop = matches!(join, Join::Latest(_));
+    let left = keyed(left_set, spec);
+    let right = keyed(right_set, spec);
+    let keys = |set: &Keyed<'a>| -> HashSet<BTreeMap<String, String>> {
+        set.iter().map(|(k, _)| k.clone()).collect()
+    };
+    let filter =
+        |ls: LabeledSeries<'a>, present: Option<&Rc<KeyPoints>>, keep_when_present: bool| {
+            LabeledSeries::new(
+                ls.labels,
+                SetFilter {
+                    upstream: ls.iter,
+                    present: present.map(|p| Presence::new(Rc::clone(p), join)),
+                    keep_when_present,
+                    timing_on_drop,
+                },
+            )
+        };
+    match op {
+        SetOp::And | SetOp::Unless => {
+            let left_keys = keys(&left);
+            let (right, present) = points_by_key(right, |k| left_keys.contains(k));
+            drop(right);
+            left.into_iter()
+                .map(|(key, ls)| filter(ls, present.get(&key), op == SetOp::And))
+                .collect()
+        }
+        SetOp::Or => {
+            let right_keys = keys(&right);
+            let (left, present) = points_by_key(left, |k| right_keys.contains(k));
+            let mut out: SeriesSet<'a> = left.into_iter().map(|(_, ls)| ls).collect();
+            let by_labels: HashMap<Labels, usize> = out
+                .iter()
+                .enumerate()
+                .map(|(i, ls)| (ls.labels.clone(), i))
+                .collect();
+            for (key, ls) in right {
+                let ls = if present.contains_key(&key) {
+                    filter(ls, present.get(&key), false)
+                } else {
+                    ls
+                };
+                match by_labels.get(&ls.labels) {
+                    Some(&i) => {
+                        let a = std::mem::replace(&mut out[i].iter, Box::new(std::iter::empty()));
+                        out[i].iter = merge(a, ls.iter, join);
+                    }
+                    None => out.push(ls),
+                }
+            }
+            out
+        }
+    }
 }
 
 /// Which side of a grouped binary op has one series per match group:
