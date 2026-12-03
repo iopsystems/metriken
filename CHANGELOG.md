@@ -219,8 +219,8 @@ Requires dendro 0.8.1, metriken-exposition 0.28.0 and metriken-storage
   narrowest zoom and the zoomed y-rescale use the window too. A page sets it
   when the data may not cover the window it queried, so charts of one window
   share an axis and the stretches without data are blank at their position.
-  A spec without one draws as before, except that an entity heatmap's last
-  column now spans one sample spacing instead of running to the plot's edge.
+  A spec without one draws as before, except that a one-sample entity
+  heatmap draws a 1 s column instead of filling to the plot's right edge.
 
 ### metriken-charts 0.1.7
 

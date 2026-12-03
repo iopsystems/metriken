@@ -477,8 +477,8 @@ const createRenderItemFunc = (timeData, factor, nullColor) => {
         const timeIndex = api.value(2);
         const value = api.value(4);
         // A cell spans to the next drawn timestamp; the last spans the first
-        // sample spacing (1 s for one sample), as in histogram_heatmap.js, so
-        // a time axis pinned past the data stays blank.
+        // raw sample spacing (1 s for one sample), so a time axis pinned past
+        // the data stays blank.
         const nextS = timeIndex + factor <= last
             ? timeData[timeIndex + factor]
             : timeData[last] + step;
