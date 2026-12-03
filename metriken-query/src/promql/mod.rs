@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use promql_parser::label::Matcher;
+use promql_parser::label::{MatchOp as PromMatchOp, Matcher};
 use promql_parser::parser::{self, Expr};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::labels::Labels;
+use crate::labels::{Labels, MatchOp};
 use crate::{DataSource, QueryOptions};
 
 mod columns;
@@ -408,6 +408,19 @@ fn find_close_paren(s: &str) -> Option<usize> {
     None
 }
 
+/// The pattern a filter carries for a regex matcher written as `written`,
+/// which promql-parser compiled to `compiled`: `written`, unless
+/// promql-parser had to escape it, as it escapes Go's literal `{` (`a{b}`)
+/// for the regex crate. Then the compiled source, which is anchored
+/// already; anchoring it again changes nothing.
+fn pattern(written: &str, compiled: &regex::Regex) -> String {
+    if compiled.as_str() == format!("^(?:{written})$") {
+        written.to_string()
+    } else {
+        compiled.as_str().to_string()
+    }
+}
+
 /// Extract label filter from parsed PromQL matchers, skipping `__name__`.
 pub(crate) fn extract_filter_labels(matchers: &[Matcher]) -> Labels {
     let mut filter_labels = Labels::default();
@@ -415,20 +428,13 @@ pub(crate) fn extract_filter_labels(matchers: &[Matcher]) -> Labels {
         if matcher.name == "__name__" {
             continue;
         }
-        let op = matcher.op.to_string();
-        if op == "=" {
-            filter_labels
-                .inner
-                .insert(matcher.name.clone(), matcher.value.clone());
-        } else if op == "=~" {
-            filter_labels
-                .inner
-                .insert(matcher.name.clone(), format!("~{}", matcher.value));
-        } else if op == "!=" || op == "!~" {
-            filter_labels
-                .inner
-                .insert(matcher.name.clone(), format!("!{}", matcher.value));
-        }
+        let value = match &matcher.op {
+            PromMatchOp::Equal => MatchOp::Equal.encode(&matcher.value),
+            PromMatchOp::NotEqual => MatchOp::NotEqual.encode(&matcher.value),
+            PromMatchOp::Re(regex) => MatchOp::Regex.encode(&pattern(&matcher.value, regex)),
+            PromMatchOp::NotRe(regex) => MatchOp::NotRegex.encode(&pattern(&matcher.value, regex)),
+        };
+        filter_labels.inner.insert(matcher.name.clone(), value);
     }
     filter_labels
 }
@@ -535,32 +541,21 @@ impl QueryEngine {
                     continue;
                 }
 
-                let (key, value, negate) = if let Some(pos) = part.find("!=") {
-                    (&part[..pos], part[pos + 2..].trim().trim_matches('"'), true)
+                let (key, value, op) = if let Some(pos) = part.find("!=") {
+                    (&part[..pos], &part[pos + 2..], MatchOp::NotEqual)
                 } else if let Some(pos) = part.find("!~") {
-                    (&part[..pos], part[pos + 2..].trim().trim_matches('"'), true)
+                    (&part[..pos], &part[pos + 2..], MatchOp::NotRegex)
                 } else if let Some(pos) = part.find("=~") {
-                    (
-                        &part[..pos],
-                        part[pos + 2..].trim().trim_matches('"'),
-                        false,
-                    )
+                    (&part[..pos], &part[pos + 2..], MatchOp::Regex)
                 } else if let Some(pos) = part.find('=') {
-                    (
-                        &part[..pos],
-                        part[pos + 1..].trim().trim_matches('"'),
-                        false,
-                    )
+                    (&part[..pos], &part[pos + 1..], MatchOp::Equal)
                 } else {
                     continue;
                 };
-
-                let key = key.trim().to_string();
-                if negate {
-                    labels.inner.insert(key, format!("!{value}"));
-                } else {
-                    labels.inner.insert(key, value.to_string());
-                }
+                let value = value.trim().trim_matches('"');
+                labels
+                    .inner
+                    .insert(key.trim().to_string(), op.encode(value));
             }
             Ok((metric_name, labels))
         } else {

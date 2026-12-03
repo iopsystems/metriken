@@ -5,6 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Breaking for a filter built by hand: `Labels::matches` reads `~pattern` and
+  `!pattern` as anchored regular expressions, where each was split on `|` and
+  compared literally; escape a literal with `regex::escape`. A plain value is
+  compared whole after one leading `=` is removed, where a value containing
+  `|` was read as alternatives. A caller that built `id="3|17"` to mean
+  either value, or passed names holding `\x2d` through `=~` unescaped, must
+  change with this release (#437).
+
+### Fixed
+
+- In metriken-query 0.33.6 and earlier, `=~` and `!~` label matchers
+  compared the pattern literally, split on `|`, so
+  `{name=~"/system.slice/.*"}` matched nothing and
+  `{name!~"/system.slice/.*"}` excluded nothing, with no error. They are now
+  regular expressions anchored at both ends, as in Prometheus, in selectors
+  and in the histogram functions' selectors. A series without the label still
+  fails `=~` and passes `!~`. `=` and `!=` compare the whole value, where an
+  `=` or `!=` value containing `|` was read as alternatives. In the
+  histogram functions' selectors the quoted value is taken without
+  unescaping (write `\.`, not `\\.`), a `,` inside a pattern splits it,
+  and a pattern that does not compile matches nothing for `=~` and every
+  series for `!~`; elsewhere an invalid pattern is a parse error, as before.
+  Carried from metriken-query 0.44.0 (#362).
+
 ## [0.33.6] - 2026-10-01
 
 ### Fixed
