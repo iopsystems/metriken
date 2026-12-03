@@ -7609,9 +7609,12 @@ fn create_scalar_source() -> Memory {
     source
 }
 
+/// A series of a result: its sorted labels and its points.
+type LabelsAndPoints = (Vec<(String, String)>, Vec<(u64, f64)>);
+
 /// `query` over 1000 to 1009 at 1 s in `mode`: each series' labels
 /// (without `__name__`) and points, sorted by labels.
-fn scalar_query_in(query: &str, mode: RateMode) -> Vec<(Vec<(String, String)>, Vec<(u64, f64)>)> {
+fn scalar_query_in(query: &str, mode: RateMode) -> Vec<LabelsAndPoints> {
     let engine = QueryEngine::new(Arc::new(create_scalar_source()));
     let QueryResult::Matrix { result, .. } = engine
         .query_range_opts(
@@ -7642,7 +7645,7 @@ fn scalar_query_in(query: &str, mode: RateMode) -> Vec<(Vec<(String, String)>, V
     out
 }
 
-fn scalar_query(query: &str) -> Vec<(Vec<(String, String)>, Vec<(u64, f64)>)> {
+fn scalar_query(query: &str) -> Vec<LabelsAndPoints> {
     scalar_query_in(query, RateMode::Grid)
 }
 
