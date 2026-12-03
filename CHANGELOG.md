@@ -43,10 +43,12 @@ Requires metriken-storage 0.14.2.
   table on its first query and once per catalog question (occupant
   streams, an identity index, `has_row_in`); the `reopen` argument is no
   longer called. A reader opened by path holds its connection from the
-  open until it is dropped; on Windows a rename over the file fails while
-  it is held. A file renamed over the path after the open is not read: queries
-  answer from the file opened, where they used to fail. Catalog reads of
-  tables queried in parallel take one lock; that cost is not measured.
+  open until it is dropped, so `dendro::archive::ArchiveMut::open` of the
+  file is refused as in use while a reader is held, queried or not
+  (before, only after a query). A file renamed over the path after the
+  open is not read: queries answer from the file opened, where they used
+  to fail. Catalog reads of tables queried in parallel take one lock; that
+  cost is not measured.
 - **Added:** `catalog::evicted_error` and `catalog::is_evicted`. The
   reader asks a catalog read again, up to three times in all, when it
   fails with an eviction (rows removed by retention after the read's view
