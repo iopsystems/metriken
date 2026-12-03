@@ -1,0 +1,131 @@
+import { afterEach, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+
+// A chart whose spec carries `time_range` draws its time axis over that
+// window, however little of it the data covers; without one the axis spans
+// the data. The extent is read from the vendored ECharts, which computes it
+// from the option the chart modules build.
+globalThis.document = globalThis.document || {
+    createElement() {},
+    documentElement: { getAttribute: () => null },
+    addEventListener() {},
+    removeEventListener() {},
+};
+globalThis.getComputedStyle = globalThis.getComputedStyle || (() => ({ getPropertyValue: () => '' }));
+globalThis.window = globalThis.window || { location: { search: '' } };
+
+const echarts = createRequire(import.meta.url)('../assets/charts/echarts.min.js');
+echarts.setPlatformAPI({ measureText: (text) => ({ width: text.length * 7 }) });
+const { timeRangeMs, withTimeRange } = await import('../assets/charts/base.js');
+const { Chart, ChartsState, axisExtentMs } = await import('../assets/charts/chart.js');
+const { configureLineChart } = await import('../assets/charts/line.js');
+const { configureMultiSeriesChart } = await import('../assets/charts/multi.js');
+const { configureScatterChart } = await import('../assets/charts/scatter.js');
+const { configureHeatmap } = await import('../assets/charts/heatmap.js');
+
+const T0 = 1_700_000_000;
+const rendered = [];
+afterEach(() => {
+    while (rendered.length) rendered.pop().dispose();
+});
+
+function configured(configure, spec) {
+    const echart = echarts.init(null, null, { renderer: 'svg', ssr: true, width: 600, height: 300 });
+    rendered.push(echart);
+    const chart = new Chart({ spec, chartsState: new ChartsState(), interval: 1 });
+    chart.echart = echart;
+    chart.domNode = {
+        classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+        style: {},
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        appendChild: () => {},
+        addEventListener() {},
+    };
+    configure(chart);
+    return chart;
+}
+
+const xExtent = (echart) => echart.getModel().getComponent('xAxis').axis.scale.getExtent();
+
+// Sixty one-second rows starting 300 s into a 600 s window.
+const times = Array.from({ length: 60 }, (_, i) => T0 + 300 + i);
+const values = times.map(() => 1);
+const WINDOW = [T0, T0 + 600];
+const format = { unit_system: 'count' };
+
+const lineSpec = (extra = {}) => ({
+    opts: { id: 'c', title: 't', type: 'line', style: 'line', format },
+    data: [times, values],
+    ...extra,
+});
+
+for (const [name, configure, style] of [
+    ['line', configureLineChart, 'line'],
+    ['multi-series', configureMultiSeriesChart, 'multi'],
+    ['percentile', configureScatterChart, 'scatter'],
+]) {
+    test(`a ${name} chart with a time_range draws the whole window`, () => {
+        const chart = configured(configure, {
+            ...lineSpec({ time_range: WINDOW }),
+            opts: { id: 'c', title: 't', type: 'line', style, format },
+            series_names: ['a'],
+        });
+        assert.deepEqual(xExtent(chart.echart), [WINDOW[0] * 1000, WINDOW[1] * 1000]);
+    });
+
+    test(`a ${name} chart without a time_range spans its data`, () => {
+        const chart = configured(configure, {
+            ...lineSpec(),
+            opts: { id: 'c', title: 't', type: 'line', style, format },
+            series_names: ['a'],
+        });
+        assert.deepEqual(xExtent(chart.echart), [times[0] * 1000, times[times.length - 1] * 1000]);
+    });
+}
+
+// The heatmap draws its colour legend into the DOM after it sets the option;
+// node has no DOM, so the legend draws into stubs.
+const element = () => ({
+    style: {},
+    classList: { add() {}, remove() {} },
+    getContext: () => ({ fillRect() {}, drawImage() {}, clearRect() {} }),
+    appendChild() {},
+    remove() {},
+    querySelector: () => null,
+    setAttribute() {},
+});
+
+test('a heatmap with a time_range draws the whole window', (t) => {
+    t.mock.method(globalThis.document, 'createElement', element);
+    const chart = configured(configureHeatmap, {
+        opts: { id: 'h', title: 't', type: 'gauge', style: 'heatmap', format },
+        time_data: times,
+        data: times.map((_, i) => [i, 0, 1]),
+        min_value: 0,
+        max_value: 1,
+        time_range: WINDOW,
+    });
+    assert.deepEqual(xExtent(chart.echart), [WINDOW[0] * 1000, WINDOW[1] * 1000]);
+});
+
+test('a time_range that is not a finite, non-empty range is ignored', () => {
+    for (const time_range of [undefined, null, [], [1], [2, 1], [1, 1], [NaN, 2], ['a', 'b'], 'x']) {
+        assert.equal(timeRangeMs({ time_range }), null, JSON.stringify(time_range));
+    }
+    assert.deepEqual(timeRangeMs({ time_range: [1, 2] }), [1000, 2000]);
+});
+
+test('withTimeRange pins only time axes', () => {
+    const option = { xAxis: [{ type: 'time', min: 'dataMin' }, { type: 'category' }] };
+    const pinned = withTimeRange(option, { time_range: [1, 2] });
+    assert.deepEqual(pinned.xAxis, [{ type: 'time', min: 1000, max: 2000 }, { type: 'category' }]);
+    assert.equal(withTimeRange(option, {}), option);
+});
+
+test('the zoom extent is the time_range when set, else the data', () => {
+    assert.deepEqual(axisExtentMs({ time_range: WINDOW }, times), [WINDOW[0] * 1000, WINDOW[1] * 1000]);
+    assert.deepEqual(axisExtentMs({}, times), [times[0] * 1000, times[59] * 1000]);
+    assert.equal(axisExtentMs({}, [T0]), null);
+});

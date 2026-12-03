@@ -20,7 +20,7 @@ import {
 import globalColorMapper, { COLORS } from './util/colormap.js';
 import { resolveStyle, resolvedStyle } from './metric_types.js';
 import { buildMarkLine, buildRangeSpans, formatDuration, isRangeEvent } from './event_markers.js';
-import { buildFreezeFooterContent, defaultYAxisBounds, minSpanBounds } from './base.js';
+import { buildFreezeFooterContent, defaultYAxisBounds, minSpanBounds, timeRangeMs } from './base.js';
 import { chartHost } from './host.js';
 
 
@@ -345,6 +345,18 @@ export function specTimeAxis(spec) {
     return Array.isArray(spec.data?.[0]) ? spec.data[0] : null;
 }
 
+/**
+ * The extent of a chart's x-axis in epoch milliseconds: `spec.time_range`
+ * when set (base.js `timeRangeMs`), else the first and last of `timeData`
+ * (seconds). Null when neither gives a range.
+ */
+export function axisExtentMs(spec, timeData) {
+    const range = timeRangeMs(spec);
+    if (range) return range;
+    if (!timeData || timeData.length < 2) return null;
+    return [timeData[0] * 1000, timeData[timeData.length - 1] * 1000];
+}
+
 // One chart, drawn with echarts. The page creates the element, then calls
 // mount(element) once, update({ spec, interval }) when the spec changes, and
 // destroy() when the element goes away. ui/chart_view.js wraps this for
@@ -619,11 +631,12 @@ export class Chart {
         // The narrowest zoom: five samples at the recording's interval, or
         // at the chart's own point spacing when the interval is unknown. A
         // zoom refetches finer data, so the points drawn are not the limit.
-        if (timeData && timeData.length >= 2) {
+        const extent = axisExtentMs(this.spec, timeData);
+        if (extent && (this.interval > 0 || (timeData && timeData.length >= 2))) {
             const sampleInterval = this.interval > 0
                 ? this.interval
                 : timeData[1] - timeData[0]; // in seconds
-            const totalDuration = timeData[timeData.length - 1] - timeData[0];
+            const totalDuration = (extent[1] - extent[0]) / 1000;
             const minVisibleDuration = sampleInterval * 5;
             // Convert to percentage of total duration
             this.minZoomPercent = Math.max(0.1, (minVisibleDuration / totalDuration) * 100);
@@ -706,9 +719,9 @@ export class Chart {
                 if (!td && Array.isArray(this.spec.data)) {
                     td = this.spec.data[0];
                 }
-                if (td && td.length >= 2) {
-                    const axisMin = td[0] * 1000;
-                    const axisMax = td[td.length - 1] * 1000;
+                const extent = axisExtentMs(this.spec, td);
+                if (extent) {
+                    const [axisMin, axisMax] = extent;
                     const total = axisMax - axisMin;
                     if (total > 0) {
                         start = Math.max(0, Math.min(100, ((startValue - axisMin) / total) * 100));
@@ -915,16 +928,16 @@ export class Chart {
         );
         const zoom = this.chartsState.zoomLevel;
 
+        const [totalMinMs, totalMaxMs] = axisExtentMs(this.spec, refTimeData)
+            ?? [refTimeData[0] * 1000, refTimeData[refTimeData.length - 1] * 1000];
         let visibleMinMs, visibleMaxMs;
         if (!zoom) {
-            visibleMinMs = refTimeData[0] * 1000;
-            visibleMaxMs = refTimeData[refTimeData.length - 1] * 1000;
+            visibleMinMs = totalMinMs;
+            visibleMaxMs = totalMaxMs;
         } else if (zoom.startValue !== undefined && zoom.endValue !== undefined) {
             visibleMinMs = zoom.startValue;
             visibleMaxMs = zoom.endValue;
         } else {
-            const totalMinMs = refTimeData[0] * 1000;
-            const totalMaxMs = refTimeData[refTimeData.length - 1] * 1000;
             const totalRange = totalMaxMs - totalMinMs;
             visibleMinMs = totalMinMs + (zoom.start / 100) * totalRange;
             visibleMaxMs = totalMinMs + (zoom.end / 100) * totalRange;

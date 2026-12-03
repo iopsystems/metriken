@@ -474,6 +474,36 @@ function sameSeriesShape(chart, option) {
 }
 
 /**
+ * The window a chart draws, in epoch milliseconds, from `spec.time_range`:
+ * `[start, end]` in the seconds of the chart's time axis. Null when the spec
+ * has none or it is not a finite, non-empty range; the axis then spans the
+ * data.
+ *
+ * A page sets it when the data may not reach the window it queried, as for a
+ * recording that covers part of a run, so that charts of one window share an
+ * axis and missing stretches are blank at their position.
+ */
+export function timeRangeMs(spec) {
+    const r = spec?.time_range;
+    if (!Array.isArray(r) || r.length !== 2) return null;
+    const [start, end] = r.map(Number);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return null;
+    return [start * 1000, end * 1000];
+}
+
+// `option` with every time x-axis pinned to `spec.time_range` rather than
+// to the data's extent, or `option` itself when the spec has none.
+export function withTimeRange(option, spec) {
+    const range = timeRangeMs(spec);
+    if (!range || !option?.xAxis) return option;
+    const pin = (axis) => (axis && axis.type === 'time'
+        ? { ...axis, min: range[0], max: range[1] }
+        : axis);
+    const xAxis = Array.isArray(option.xAxis) ? option.xAxis.map(pin) : pin(option.xAxis);
+    return { ...option, xAxis };
+}
+
+/**
  * Apply a chart option with notMerge and re-enable drag-to-zoom.
  *
  * setOption({notMerge:true}) wipes the dataZoom component and the
@@ -489,6 +519,7 @@ function sameSeriesShape(chart, option) {
  */
 export function applyChartOption(chart, option) {
     chart.domNode.classList.remove('no-data');
+    option = withTimeRange(option, chart.spec);
     // Zoom drill-down refine: while a drill-down refetch is in flight
     // (chartsState._zoomRefine), swap in the refetched window's data via a MERGE
     // update so the echart isn't torn down and rebuilt — the chart sharpens in

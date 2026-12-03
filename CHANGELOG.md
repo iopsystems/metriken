@@ -230,6 +230,13 @@ Requires dendro 0.8.1, metriken-exposition 0.28.0 and metriken-storage
 
 ### metriken-charts 0.1.6
 
+- **Added:** `time_range`, `[start, end]` in the seconds of the chart's
+  time axis. A chart whose spec has one draws its time axis over that
+  window instead of over its data's extent, and its zoom percentages, the
+  narrowest zoom and the zoomed y-rescale use the window too. A page sets it
+  when the data may not cover the window it queried, so charts of one window
+  share an axis and the stretches without data are blank at their position.
+  A spec without one draws as before.
 - **Changed:** a chart tooltip lists its rows by value, largest first,
   within the pinned and unpinned groups. A row clamped to the chart's range
   sorts by its raw value. A line or multi-series row whose value is
