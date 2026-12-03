@@ -165,7 +165,7 @@ Requires dendro 0.8.1, metriken-exposition 0.28.0 and metriken-storage
 - **Changed:** a recording discarded because nothing was recorded removes
   its `-lock` file with the archive.
 
-### metriken-charts (unreleased)
+### metriken-charts 0.1.7
 
 - **Fixed:** a percentile chart on a log y-axis where every value is 0 showed
   an empty axis of 1 to 10; it now shows "all values are zero" (or "no data"
