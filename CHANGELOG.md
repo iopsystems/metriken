@@ -31,6 +31,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (1 s, 0.5 s, 0.1 s) are unchanged.
 - **Added:** `bucket_width` and `nice_bucket_secs`, re-exported from the
   crate root.
+- **Added:** the PromQL aggregations `topk(k, v)` and `bottomk(k, v)`, with
+  `by` and `without`. Each step keeps the `k` series of each group with the
+  largest (smallest) value, so over a range a series is present only at the
+  steps where it was selected, and a chart can show more than `k` series in
+  total. The output series keep their labels and `__name__`. NaN is selected
+  after every number; equal values go to the smaller label set. `k` is a
+  number or arithmetic on numbers, and below 1 selects nothing. Over
+  `histogram_quantile` they are not supported yet and return an error.
+  Before, both failed with `aggregation operator not supported`.
+- **Added:** the PromQL aggregations `group`, `stddev`, `stdvar`,
+  `quantile(φ, v)` and `count_values("label", v)`, with `by` and `without`.
+  `stddev` and `stdvar` are the population figures, computed as
+  `stddev_over_time` computes them (Welford's method with compensated sums),
+  so equal values give exactly 0. `quantile` interpolates as
+  `quantile_over_time` does, and a φ outside [0, 1] gives ±Inf. `φ` is a
+  number or arithmetic on numbers. `count_values` labels each value as
+  Prometheus writes it (`2.5`, `+Inf`, `NaN`). Before, each failed with
+  `aggregation operator not supported`.
 
 ### metriken-query 0.52.2
 

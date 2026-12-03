@@ -6583,3 +6583,470 @@ fn subqueries_over_histograms_nested_and_bounded() {
         .to_string();
     assert!(err.contains("points per series"), "{err}");
 }
+
+// -- topk / bottomk --
+
+/// Gauge `busy` over three series whose order changes between steps, at
+/// t = 1000..1003:
+///
+/// | id | g | 1000 | 1001 | 1002 | 1003 |
+/// |----|---|------|------|------|------|
+/// | a  | x |    1 |    5 |    9 |    2 |
+/// | b  | x |    5 |    1 |    1 |    8 |
+/// | c  | y |    3 |    3 |    4 |    3 |
+fn create_ranking_source() -> Memory {
+    let mut source = Memory::new(1000);
+    for (id, g, values) in [
+        ("a", "x", [1i64, 5, 9, 2]),
+        ("b", "x", [5, 1, 1, 8]),
+        ("c", "y", [3, 3, 4, 3]),
+    ] {
+        source.add_gauge(
+            "busy",
+            Gauge {
+                labels: make_labels(&[("id", id), ("g", g)]),
+                timestamps: (0u64..4).map(|s| (1000 + s) * 1_000_000_000).collect(),
+                values: values.into_iter().collect(),
+                windows: None,
+            },
+        );
+    }
+    source
+}
+
+/// Each returned series as `(id, [(t, v)])`, sorted by id.
+fn ranked(query: &str) -> Vec<(String, Vec<(f64, f64)>)> {
+    let engine = QueryEngine::new(Arc::new(create_ranking_source()));
+    let result = engine
+        .query_range(query, 1000.0, 1003.0, 1.0)
+        .unwrap_or_else(|e| panic!("{query}: {e:?}"));
+    let QueryResult::Matrix { result, .. } = result else {
+        panic!("{query}: not a matrix");
+    };
+    let mut out: Vec<(String, Vec<(f64, f64)>)> = result
+        .into_iter()
+        .map(|s| (s.metric["id"].clone(), s.values))
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// topk picks per step: a series appears only at the steps it was among the
+/// k largest, so the selected set changes over the range.
+#[test]
+fn topk_selects_per_step() {
+    assert_eq!(
+        ranked("topk(1, busy)"),
+        vec![
+            ("a".to_string(), vec![(1001.0, 5.0), (1002.0, 9.0)]),
+            ("b".to_string(), vec![(1000.0, 5.0), (1003.0, 8.0)]),
+        ]
+    );
+    assert_eq!(
+        ranked("topk(2, busy)"),
+        vec![
+            ("a".to_string(), vec![(1001.0, 5.0), (1002.0, 9.0)]),
+            ("b".to_string(), vec![(1000.0, 5.0), (1003.0, 8.0)]),
+            (
+                "c".to_string(),
+                vec![(1000.0, 3.0), (1001.0, 3.0), (1002.0, 4.0), (1003.0, 3.0)]
+            ),
+        ]
+    );
+}
+
+/// bottomk is the same selection from the other end.
+#[test]
+fn bottomk_selects_per_step() {
+    assert_eq!(
+        ranked("bottomk(1, busy)"),
+        vec![
+            ("a".to_string(), vec![(1000.0, 1.0), (1003.0, 2.0)]),
+            ("b".to_string(), vec![(1001.0, 1.0), (1002.0, 1.0)]),
+        ]
+    );
+}
+
+/// With `by`, k series are kept per group; `without` groups the same way
+/// when it names the other labels.
+#[test]
+fn topk_and_bottomk_by_group() {
+    let c_all = (
+        "c".to_string(),
+        vec![(1000.0, 3.0), (1001.0, 3.0), (1002.0, 4.0), (1003.0, 3.0)],
+    );
+    let top = vec![
+        ("a".to_string(), vec![(1001.0, 5.0), (1002.0, 9.0)]),
+        ("b".to_string(), vec![(1000.0, 5.0), (1003.0, 8.0)]),
+        c_all.clone(),
+    ];
+    assert_eq!(ranked("topk by (g) (1, busy)"), top);
+    assert_eq!(ranked("topk without (id) (1, busy)"), top);
+    assert_eq!(
+        ranked("bottomk by (g) (1, busy)"),
+        vec![
+            ("a".to_string(), vec![(1000.0, 1.0), (1003.0, 2.0)]),
+            ("b".to_string(), vec![(1001.0, 1.0), (1002.0, 1.0)]),
+            c_all,
+        ]
+    );
+}
+
+/// A k larger than the number of series keeps every series at every step.
+#[test]
+fn topk_with_k_past_the_series_count_keeps_all() {
+    let all = ranked("busy");
+    assert_eq!(all.len(), 3);
+    assert_eq!(ranked("topk(10, busy)"), all);
+    assert_eq!(ranked("bottomk(10, busy)"), all);
+}
+
+/// k below 1 returns no series, and is not an error.
+#[test]
+fn topk_with_k_below_one_returns_nothing() {
+    for q in [
+        "topk(0, busy)",
+        "bottomk(0, busy)",
+        "topk(-1, busy)",
+        "topk(0.5, busy)",
+    ] {
+        assert_eq!(ranked(q), vec![], "{q}");
+    }
+    // A fractional k is truncated, as Prometheus does.
+    assert_eq!(ranked("topk(1.9, busy)"), ranked("topk(1, busy)"));
+}
+
+/// The output series keep their input labels, `__name__` included.
+#[test]
+fn topk_keeps_labels_and_name() {
+    let engine = QueryEngine::new(Arc::new(create_ranking_source()));
+    for q in ["topk(1, busy)", "bottomk by (g) (1, busy)"] {
+        let QueryResult::Matrix { result, .. } =
+            engine.query_range(q, 1000.0, 1003.0, 1.0).unwrap()
+        else {
+            panic!("not a matrix");
+        };
+        assert!(!result.is_empty());
+        for s in &result {
+            let id = s.metric["id"].as_str();
+            let g = if id == "c" { "y" } else { "x" };
+            let want: std::collections::HashMap<String, String> =
+                [("__name__", "busy"), ("id", id), ("g", g)]
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect();
+            assert_eq!(s.metric, want, "{q}");
+        }
+    }
+}
+
+/// Equal values are broken by label set, the smaller first: `busy * 0` is 0
+/// for every series, and `a` is kept by both operators at every step.
+#[test]
+fn topk_breaks_a_tie_by_label_set() {
+    let a_zero = vec![(
+        "a".to_string(),
+        vec![(1000.0, 0.0), (1001.0, 0.0), (1002.0, 0.0), (1003.0, 0.0)],
+    )];
+    assert_eq!(ranked("topk(1, busy * 0)"), a_zero);
+    assert_eq!(ranked("bottomk(1, busy * 0)"), a_zero);
+}
+
+/// NaN is never selected ahead of a number, by either operator. The float
+/// gauge `f` holds NaN for `a` at both steps; `b` and `c` are numbers.
+#[test]
+fn topk_never_selects_nan_ahead_of_a_number() {
+    let mut source = Memory::new(1000);
+    for (id, values) in [
+        ("a", [f64::NAN, f64::NAN]),
+        ("b", [1.0, 2.0]),
+        ("c", [3.0, 1.0]),
+    ] {
+        source.add_gauge(
+            "f",
+            Gauge {
+                labels: make_labels(&[("id", id)]),
+                timestamps: vec![1_000_000_000_000, 1_001_000_000_000],
+                values: crate::types::GaugeValues::Float(values.to_vec()),
+                windows: None,
+            },
+        );
+    }
+    let engine = QueryEngine::new(Arc::new(source));
+    let ids = |q: &str| -> Vec<(String, usize)> {
+        let QueryResult::Matrix { result, .. } =
+            engine.query_range(q, 1000.0, 1001.0, 1.0).unwrap()
+        else {
+            panic!("not a matrix");
+        };
+        let mut v: Vec<(String, usize)> = result
+            .iter()
+            .map(|s| (s.metric["id"].clone(), s.values.len()))
+            .collect();
+        v.sort();
+        v
+    };
+    let s = |id: &str, n: usize| (id.to_string(), n);
+    // Each of `b` and `c` is the largest at one step and the smallest at
+    // the other; `a` is never picked.
+    assert_eq!(ids("topk(1, f)"), vec![s("b", 1), s("c", 1)]);
+    assert_eq!(ids("bottomk(1, f)"), vec![s("b", 1), s("c", 1)]);
+    // With room for every series the NaN is selected too.
+    assert_eq!(ids("topk(3, f)"), vec![s("a", 2), s("b", 2), s("c", 2)]);
+}
+
+/// k is a number, or arithmetic on numbers; any other scalar expression is
+/// refused.
+#[test]
+fn topk_takes_k_as_a_number() {
+    assert_eq!(ranked("topk(1 + 1, busy)"), ranked("topk(2, busy)"));
+    assert_eq!(ranked("topk((2), busy)"), ranked("topk(2, busy)"));
+    let engine = QueryEngine::new(Arc::new(create_ranking_source()));
+    match engine.query_range("topk(scalar(busy), busy)", 1000.0, 1003.0, 1.0) {
+        Err(QueryError::Unsupported(msg)) => assert!(msg.contains("k must be a number"), "{msg}"),
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
+}
+
+/// An aggregation over a raw counter says to read it through a rate
+/// function, as a bare selector does, rather than reporting the metric
+/// missing.
+#[test]
+fn an_aggregation_over_a_bare_counter_names_the_fix() {
+    let engine = QueryEngine::new(Arc::new(create_rate_source()));
+    for q in ["count(test_counter)", "topk(1, test_counter)"] {
+        match engine.query_range(q, 1000.0, 1004.0, 1.0) {
+            Err(QueryError::Unsupported(msg)) => {
+                assert!(
+                    msg.contains("is a counter") && msg.contains("rate("),
+                    "{q}: {msg}"
+                )
+            }
+            other => panic!("{q}: expected Unsupported, got {other:?}"),
+        }
+    }
+}
+
+// -- group / stddev / stdvar / quantile / count_values --
+
+/// Each returned series as `(labels without __name__, [(t, v)])`.
+type Reduced = Vec<(Vec<(String, String)>, Vec<(f64, f64)>)>;
+
+/// Each returned series as `(labels without __name__, [(t, v)])`, sorted.
+fn reduced(source: Memory, query: &str, end: f64) -> Reduced {
+    let engine = QueryEngine::new(Arc::new(source));
+    let result = engine
+        .query_range(query, 1000.0, end, 1.0)
+        .unwrap_or_else(|e| panic!("{query}: {e:?}"));
+    let QueryResult::Matrix { result, .. } = result else {
+        panic!("{query}: not a matrix");
+    };
+    let mut out: Vec<_> = result
+        .into_iter()
+        .map(|s| {
+            assert!(
+                !s.metric.contains_key("__name__"),
+                "{query}: {:?}",
+                s.metric
+            );
+            let mut labels: Vec<(String, String)> = s.metric.into_iter().collect();
+            labels.sort();
+            (labels, s.values)
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn ranking(query: &str) -> Reduced {
+    reduced(create_ranking_source(), query, 1003.0)
+}
+
+fn lbl(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+fn at_steps(values: [f64; 4]) -> Vec<(f64, f64)> {
+    (0..4).map(|i| (1000.0 + i as f64, values[i])).collect()
+}
+
+/// `group` is 1 for each group with a value, and drops `__name__`.
+#[test]
+fn group_is_one_per_group() {
+    assert_eq!(ranking("group(busy)"), vec![(vec![], at_steps([1.0; 4]))]);
+    assert_eq!(
+        ranking("group by (g) (busy)"),
+        vec![
+            (lbl(&[("g", "x")]), at_steps([1.0; 4])),
+            (lbl(&[("g", "y")]), at_steps([1.0; 4])),
+        ]
+    );
+}
+
+/// `stdvar` and `stddev` are the population variance and standard deviation
+/// across the series at each step.
+#[test]
+fn stddev_and_stdvar_across_series() {
+    // {1,5,3} {5,1,3} {9,1,4} {2,8,3}
+    let var = [8.0 / 3.0, 8.0 / 3.0, 98.0 / 9.0, 62.0 / 9.0];
+    let close = |got: Vec<(f64, f64)>, want: [f64; 4]| {
+        assert_eq!(got.len(), 4);
+        for (i, (t, v)) in got.into_iter().enumerate() {
+            assert_eq!(t, 1000.0 + i as f64);
+            assert!((v - want[i]).abs() < 1e-12, "step {i}: {v} != {}", want[i]);
+        }
+    };
+    let mut r = ranking("stdvar(busy)");
+    assert_eq!(r.len(), 1);
+    close(r.remove(0).1, var);
+    let mut r = ranking("stddev(busy)");
+    close(r.remove(0).1, var.map(f64::sqrt));
+    // By group: x is {a, b}, y is {c} alone.
+    assert_eq!(
+        ranking("stdvar by (g) (busy)"),
+        vec![
+            (lbl(&[("g", "x")]), at_steps([4.0, 4.0, 16.0, 9.0])),
+            (lbl(&[("g", "y")]), at_steps([0.0; 4])),
+        ]
+    );
+    assert_eq!(
+        ranking("stddev without (id) (busy)"),
+        vec![
+            (lbl(&[("g", "x")]), at_steps([2.0, 2.0, 4.0, 3.0])),
+            (lbl(&[("g", "y")]), at_steps([0.0; 4])),
+        ]
+    );
+}
+
+/// Three float gauges `f` holding `values[i]` at t=1000.
+fn float_gauges(values: [f64; 3]) -> Memory {
+    let mut source = Memory::new(1000);
+    for (i, v) in values.into_iter().enumerate() {
+        source.add_gauge(
+            "f",
+            Gauge {
+                labels: make_labels(&[("id", &i.to_string())]),
+                timestamps: vec![1_000_000_000_000],
+                values: crate::types::GaugeValues::Float(vec![v]),
+                windows: None,
+            },
+        );
+    }
+    source
+}
+
+/// The variance is taken as `stdvar_over_time` takes it (Welford's method
+/// with compensated sums): equal values give exactly 0, where the mean of
+/// squares less the squared mean gives -1.7e-18 for three 0.1s, and a large
+/// offset does not swamp the spread.
+#[test]
+fn stdvar_is_computed_with_compensated_sums() {
+    let one = |values, q: &str| -> f64 {
+        let r = reduced(float_gauges(values), q, 1000.0);
+        assert_eq!(r.len(), 1, "{q}");
+        assert_eq!(r[0].1.len(), 1, "{q}");
+        r[0].1[0].1
+    };
+    assert_eq!(one([0.1; 3], "stdvar(f)"), 0.0);
+    assert_eq!(one([0.1; 3], "stddev(f)"), 0.0);
+    let v = one([1e9 + 0.1, 1e9 + 0.2, 1e9 + 0.3], "stdvar(f)");
+    assert!((v - 0.02 / 3.0).abs() < 1e-6, "{v}");
+}
+
+/// `quantile(φ, v)` interpolates between the series' values at each step,
+/// as `quantile_over_time` does over time.
+#[test]
+fn quantile_across_series() {
+    assert_eq!(
+        ranking("quantile(0.5, busy)"),
+        vec![(vec![], at_steps([3.0, 3.0, 4.0, 3.0]))]
+    );
+    // Rank 0.25 × 2 = 0.5, halfway between the two smallest.
+    assert_eq!(
+        ranking("quantile(0.25, busy)"),
+        vec![(vec![], at_steps([2.0, 2.0, 2.5, 2.5]))]
+    );
+    assert_eq!(
+        ranking("quantile by (g) (0.5, busy)"),
+        vec![
+            (lbl(&[("g", "x")]), at_steps([3.0, 3.0, 5.0, 5.0])),
+            (lbl(&[("g", "y")]), at_steps([3.0, 3.0, 4.0, 3.0])),
+        ]
+    );
+    // Outside [0, 1] gives ±Inf, as in Prometheus.
+    assert_eq!(
+        ranking("quantile(2, busy)"),
+        vec![(vec![], at_steps([f64::INFINITY; 4]))]
+    );
+    let engine = QueryEngine::new(Arc::new(create_ranking_source()));
+    match engine.query_range("quantile(scalar(busy), busy)", 1000.0, 1003.0, 1.0) {
+        Err(QueryError::Unsupported(msg)) => assert!(msg.contains("must be a number"), "{msg}"),
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
+}
+
+/// Gauge `state` at t = 1000, 1001:
+///
+/// | id | g | 1000 | 1001 |
+/// |----|---|------|------|
+/// | a  | x |    1 |    1 |
+/// | b  | x |    1 |  2.5 |
+/// | c  | y |  2.5 |  2.5 |
+fn create_state_source() -> Memory {
+    let mut source = Memory::new(1000);
+    for (id, g, values) in [
+        ("a", "x", [1.0, 1.0]),
+        ("b", "x", [1.0, 2.5]),
+        ("c", "y", [2.5, 2.5]),
+    ] {
+        source.add_gauge(
+            "state",
+            Gauge {
+                labels: make_labels(&[("id", id), ("g", g)]),
+                timestamps: vec![1_000_000_000_000, 1_001_000_000_000],
+                values: crate::types::GaugeValues::Float(values.to_vec()),
+                windows: None,
+            },
+        );
+    }
+    source
+}
+
+/// `count_values("v", ..)` gives one series per distinct value, labelled
+/// with it, counting the series that hold it at each step.
+#[test]
+fn count_values_counts_each_value() {
+    assert_eq!(
+        reduced(create_state_source(), r#"count_values("v", state)"#, 1001.0),
+        vec![
+            (lbl(&[("v", "1")]), vec![(1000.0, 2.0), (1001.0, 1.0)]),
+            (lbl(&[("v", "2.5")]), vec![(1000.0, 1.0), (1001.0, 2.0)]),
+        ]
+    );
+    assert_eq!(
+        reduced(
+            create_state_source(),
+            r#"count_values by (g) ("v", state)"#,
+            1001.0
+        ),
+        vec![
+            (
+                lbl(&[("g", "x"), ("v", "1")]),
+                vec![(1000.0, 2.0), (1001.0, 1.0)]
+            ),
+            (lbl(&[("g", "x"), ("v", "2.5")]), vec![(1001.0, 1.0)]),
+            (
+                lbl(&[("g", "y"), ("v", "2.5")]),
+                vec![(1000.0, 1.0), (1001.0, 1.0)]
+            ),
+        ]
+    );
+    let engine = QueryEngine::new(Arc::new(create_state_source()));
+    match engine.query_range(r#"count_values("1x", state)"#, 1000.0, 1001.0, 1.0) {
+        Err(QueryError::Unsupported(msg)) => assert!(msg.contains("invalid label name"), "{msg}"),
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
+}
