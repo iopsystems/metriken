@@ -288,7 +288,11 @@ fn err(e: dendro::Error) -> String {
 /// (`Ok(None)` from `segment_bytes_matching`), which the reader skips, and a
 /// read snapshot keeps evicted rows readable until it ends. dendro's format
 /// v6 reader adds `Error::Evicted` for both cases (FORMAT-v6 §12.3); its arm
-/// goes here.
+/// goes here. The reader retries such a read on the same catalog without
+/// calling a refresh, so when the arm lands, check that a v6 blob read that
+/// failed `Evicted` answers from a refreshed view when asked again (`Ok(None)`
+/// for a segment no longer listed); if it does not, the retry needs to
+/// refresh first.
 fn dendro_evicted(e: &dendro::Error) -> bool {
     let _ = e;
     false

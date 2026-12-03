@@ -415,8 +415,10 @@ enum SegmentSource {
     /// The `Mutex` is what makes sharing legal: `rusqlite::Connection` is
     /// `Send` but not `Sync`, and a `SamplerReader` is read from several
     /// threads on the native probe path. It serializes the catalog reads of
-    /// tables queried in parallel; a segment's bytes are decoded after the
-    /// lock is released.
+    /// tables queried in parallel. A sealed segment fetched for a query is
+    /// decoded after the lock is released; an occupant stream's segments,
+    /// the timestamps `has_row_in` reads and an [`IndexRelabel`]'s caller
+    /// rows are decoded under it.
     Db {
         db: DbHandle,
         recording_id: i64,
@@ -1821,9 +1823,9 @@ impl ArchiveReader {
 
     /// Open the dendro archive at `path` as one reader per read group:
     /// [`from_catalog`](Self::from_catalog), then
-    /// [`flatten_read_groups`](Self::flatten_read_groups). Tables are read
-    /// from `path` again on their first query, and refused once another file
-    /// is at `path`.
+    /// [`flatten_read_groups`](Self::flatten_read_groups). Every table reads
+    /// through the connection opened here, held until the readers are
+    /// dropped; a file renamed over `path` afterwards is not read.
     ///
     /// Only a dendro archive opens. A standalone parquet file, a SQLite file
     /// without dendro's stamp (a v3 `.rez`) and a tar (a v1 or v2
@@ -2006,9 +2008,7 @@ impl ArchiveReader {
     /// whether it is a file or bytes. `index` reads a table that has caller
     /// rows under its name into a relabelling.
     ///
-    /// `reopen` is not called. Until 0.14.2 a file's tables reopened it
-    /// through `reopen`, once per table read and once per catalog question;
-    /// the parameter is kept so callers that pass one still compile.
+    /// `reopen` is ignored.
     pub fn from_catalog(
         db: Box<dyn Catalog>,
         reopen: Option<Reopen>,

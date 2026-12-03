@@ -1,7 +1,7 @@
 //! A dendro archive opened through `ArchiveReader::from_catalog` is opened
 //! once: every table of every source reads through the catalog it was
-//! opened with. Until 0.14.2 a file's tables reopened it through the
-//! `Reopen` hook, once per table read and once per catalog question
+//! opened with. Through 0.14.2 a file's tables reopened it through the
+//! `Reopen` hook, once per table on its first query and once per catalog question
 //! (occupants, an identity index, `has_row_in`). The hook here counts its
 //! calls, so the count is the number of opens beyond the first.
 #![cfg(feature = "write")]

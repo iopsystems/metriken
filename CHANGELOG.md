@@ -30,19 +30,23 @@ Requires metriken-storage 0.14.2.
 
 ### metriken-storage (unreleased)
 
-- **Fixed:** `RezDb::is_dendro`, `RezDb::open` and `RezDb::open_bytes`
-  read dendro's stamp from the file header with `dendro::archive::sniff`
-  before SQLite opens the file. They asked SQLite for the
-  `application_id` pragma, which fails with "file is not a database" on a
-  file that carries the stamp but is not SQLite (dendro's format v6), so
-  `is_dendro` returned an error instead of `true`.
+- **Changed:** `RezDb::is_dendro`, `RezDb::open` and `RezDb::open_bytes`
+  read dendro's stamp with `dendro::archive::sniff` before SQLite opens
+  the file, where they asked SQLite for the `application_id` pragma. They
+  will recognize a dendro format v6 file (which is not SQLite) once
+  metriken-storage builds against a dendro whose `sniff` reports v6. With
+  dendro 0.8.3 a v6 file reads as not dendro: `is_dendro` returns `false`
+  for it, where it returned an error.
 - **Changed:** `ArchiveReader::from_catalog` (and so `open_read_groups`
   and `rez::open_recordings`) reads every table through the catalog the
   archive was opened with. A file's tables used to reopen it once per
-  table read and once per catalog question; the `reopen` argument is no
-  longer called. A reader opened by path holds its connection until it is
-  dropped, and a file renamed over the path after the open is not read:
-  queries answer from the file opened, where they used to fail.
+  table on its first query and once per catalog question (occupant
+  streams, an identity index, `has_row_in`); the `reopen` argument is no
+  longer called. A reader opened by path holds its connection from the
+  open until it is dropped; on Windows a rename over the file fails while
+  it is held. A file renamed over the path after the open is not read: queries
+  answer from the file opened, where they used to fail. Catalog reads of
+  tables queried in parallel take one lock; that cost is not measured.
 - **Added:** `catalog::evicted_error` and `catalog::is_evicted`. The
   reader asks a catalog read again, up to three times in all, when it
   fails with an eviction (rows removed by retention after the read's view

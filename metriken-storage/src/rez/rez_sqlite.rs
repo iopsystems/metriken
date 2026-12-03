@@ -156,10 +156,11 @@ impl RezDb {
 
     /// Whether `path` is a dendro archive rather than a `.rez`, from
     /// [`dendro::archive::sniff`] alone: SQLite never opens the file. Any
-    /// dendro stamp counts, whatever its version. A dendro v6 file is not a
-    /// SQLite database, so asking SQLite for its `application_id` fails
-    /// with "file is not a database" where this answers `true` (once the
-    /// dendro build reading it recognizes v6).
+    /// stamp `sniff` reports counts, whatever its version, including a file
+    /// SQLite cannot open. A dendro format v6 file is not SQLite; dendro
+    /// 0.8.3's `sniff` reports it as not an archive, so this answers `false`
+    /// for it until metriken-storage builds against a dendro whose `sniff`
+    /// reports v6.
     pub fn is_dendro(path: &Path) -> Result<bool, String> {
         Ok(is_stamped(sniff(path)?))
     }
@@ -1262,8 +1263,10 @@ mod tests {
 
     /// A file whose first 100 bytes carry dendro's stamp at schema `version`
     /// and whose page-size field (bytes 16..18) is 3, which no SQLite
-    /// database has, so SQLite refuses the file as "not a database". It
-    /// stands in for a dendro v6 file, which no dendro release writes yet.
+    /// database has, so SQLite refuses the file as "not a database". This
+    /// header is synthetic: a dendro v6 file does not start with the SQLite
+    /// magic (see `a_v6_file_is_not_dendro_to_dendro_0_8`). It checks that
+    /// detection reads the stamp without SQLite.
     fn stamped_non_sqlite(version: u32) -> Vec<u8> {
         let mut bytes = vec![0xa5u8; 4096];
         bytes[..16].copy_from_slice(b"SQLite format 3\0");
@@ -1296,6 +1299,21 @@ mod tests {
             .err()
             .expect("dendro bytes are refused");
         assert!(err.contains("is a dendro archive"), "{err}");
+    }
+
+    /// A file that starts with dendro format v6's magic (FORMAT-v6 §2). dendro
+    /// 0.8.3's `sniff` reports it as not an archive, so `is_dendro` answers
+    /// `false`. This test fails once metriken-storage builds against a dendro
+    /// whose `sniff` reports v6; then assert `true` and that `open` refuses it
+    /// as dendro.
+    #[test]
+    fn a_v6_file_is_not_dendro_to_dendro_0_8() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v6.dendro");
+        let mut bytes = vec![0u8; 4096];
+        bytes[..8].copy_from_slice(b"\x89DND\r\n\x1a\n");
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(!RezDb::is_dendro(&path).unwrap());
     }
 
     /// A `.rez` carries no stamp, and is not called dendro.

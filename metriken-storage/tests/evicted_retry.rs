@@ -53,6 +53,10 @@ struct Faults {
     /// `segment_bytes_matching`: a sealed segment's bytes, read outside a
     /// snapshot when a query fetches the segment.
     segment_bytes: AtomicUsize,
+    /// `sources_with_uuids`: read in the open's first catalog snapshot.
+    sources: AtomicUsize,
+    /// `live_wal_span`: read in the open's per-source catalog snapshot.
+    wal_span: AtomicUsize,
     injected: AtomicUsize,
 }
 
@@ -79,6 +83,8 @@ impl Catalog for Evicting {
         self.inner.sources()
     }
     fn sources_with_uuids(&self) -> Result<Vec<(Source, Option<String>)>, String> {
+        self.faults
+            .take(&self.faults.sources, "sources_with_uuids")?;
         self.inner.sources_with_uuids()
     }
     fn source_identities(&self) -> Result<Vec<Option<String>>, String> {
@@ -124,6 +130,7 @@ impl Catalog for Evicting {
         self.inner.segment_span(source_id, table)
     }
     fn live_wal_span(&self, source_id: i64, table: &str) -> Result<Span, String> {
+        self.faults.take(&self.faults.wal_span, "live_wal_span")?;
         self.inner.live_wal_span(source_id, table)
     }
     fn caller_row_streams(&self, source_id: i64) -> Result<Vec<String>, String> {
@@ -150,17 +157,21 @@ impl Catalog for Evicting {
     }
 }
 
-/// The reader over `path`, through `Evicting` with no faults armed yet.
-fn open(path: &Path, faults: &Arc<Faults>) -> ArchiveReader {
+/// The reader over `path`, through `Evicting` with `faults` as armed.
+fn try_open(path: &Path, faults: &Arc<Faults>) -> Result<ArchiveReader, String> {
     let catalog = Evicting {
         inner: DendroCatalog::open(path).unwrap(),
         faults: Arc::clone(faults),
     };
     let mut recordings =
         ArchiveReader::from_catalog(Box::new(catalog), None, BufferPool::new(64 << 20), None)
-            .unwrap();
+            .map_err(|e| e.to_string())?;
     assert_eq!(recordings.len(), 1);
-    recordings.remove(0).1
+    Ok(recordings.remove(0).1)
+}
+
+fn open(path: &Path, faults: &Arc<Faults>) -> ArchiveReader {
+    try_open(path, faults).unwrap()
 }
 
 /// `QUERY` over the reader's span, as JSON; `Err` when it fails.
@@ -244,5 +255,44 @@ fn a_read_that_keeps_meeting_evictions_gives_up() {
             .map(|v| v["result"].as_array().is_none_or(|a| a.is_empty()))
             .unwrap_or(true);
         assert!(empty, "the table answered: {got:?}");
+    });
+}
+
+/// The open's two catalog snapshots, and a catalog question outside a
+/// table's store (`has_row_in` reading a straddling segment), are retried.
+#[test]
+fn the_open_and_a_catalog_question_are_retried() {
+    while_live(|path| {
+        let faults = Arc::new(Faults::default());
+        faults.sources.store(1, Ordering::Relaxed);
+        faults.wal_span.store(1, Ordering::Relaxed);
+        let reader = open(path, &faults);
+        assert_eq!(faults.injected.load(Ordering::Relaxed), 2, "both met");
+
+        let names = reader.counter_names();
+        let tables = reader.owners_of(&names);
+        assert_eq!(tables.len(), 1);
+        // Rows are sealed five to a segment, so the segment of rows 0..=4
+        // starts before this range and ends after it: it is read.
+        faults.segment_bytes.store(1, Ordering::Relaxed);
+        let found = tables[0].has_row_in(BASE + S + 1, BASE + 2 * S + 1);
+        assert_eq!(
+            faults.injected.load(Ordering::Relaxed),
+            3,
+            "the read met it"
+        );
+        assert_eq!(found, Some(true));
+    });
+}
+
+/// The control for the open: a fault on every attempt fails it.
+#[test]
+fn an_open_that_keeps_meeting_evictions_fails() {
+    while_live(|path| {
+        let faults = Arc::new(Faults::default());
+        faults.sources.store(usize::MAX, Ordering::Relaxed);
+        let err = try_open(path, &faults).err().expect("the open fails");
+        assert!(metriken_storage::catalog::is_evicted(&err), "{err}");
+        assert_eq!(faults.injected.load(Ordering::Relaxed), 3);
     });
 }
