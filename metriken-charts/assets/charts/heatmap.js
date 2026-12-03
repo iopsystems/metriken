@@ -474,7 +474,13 @@ const createRenderItemFunc = (timeData, factor, nullColor) => {
         const y = api.value(1);
         const timeIndex = api.value(2);
         const value = api.value(4);
-        const nextX = timeData[timeIndex + factor] * 1000 || Number.MAX_VALUE;
+        // A cell spans to the next drawn timestamp; the last spans one
+        // sample interval, so a time axis pinned past the data stays blank.
+        const last = timeData.length - 1;
+        const nextS = timeIndex + factor <= last
+            ? timeData[timeIndex + factor]
+            : timeData[last] + (last > 0 ? timeData[last] - timeData[last - 1] : 0);
+        const nextX = nextS * 1000;
         const start = api.coord([x, y]);
         const end = api.coord([nextX, y]);
         const width = end[0] - start[0] + 1; // +1 pixel to avoid hairline cracks.

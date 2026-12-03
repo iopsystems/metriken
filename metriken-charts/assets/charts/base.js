@@ -476,8 +476,8 @@ function sameSeriesShape(chart, option) {
 /**
  * The window a chart draws, in epoch milliseconds, from `spec.time_range`:
  * `[start, end]` in the seconds of the chart's time axis. Null when the spec
- * has none or it is not a finite, non-empty range; the axis then spans the
- * data.
+ * has none or it is not two finite numbers with start before end; the axis
+ * then spans the data.
  *
  * A page sets it when the data may not reach the window it queried, as for a
  * recording that covers part of a run, so that charts of one window share an
@@ -486,8 +486,9 @@ function sameSeriesShape(chart, option) {
 export function timeRangeMs(spec) {
     const r = spec?.time_range;
     if (!Array.isArray(r) || r.length !== 2) return null;
-    const [start, end] = r.map(Number);
-    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return null;
+    const [start, end] = r;
+    if (typeof start !== 'number' || typeof end !== 'number'
+        || !Number.isFinite(start) || !Number.isFinite(end) || end <= start) return null;
     return [start * 1000, end * 1000];
 }
 

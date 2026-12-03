@@ -108,10 +108,14 @@ test('a heatmap with a time_range draws the whole window', (t) => {
         time_range: WINDOW,
     });
     assert.deepEqual(xExtent(chart.echart), [WINDOW[0] * 1000, WINDOW[1] * 1000]);
+    // The last cell spans one sample, not the rest of the window: no cell
+    // path carries a width in the 1e300 range.
+    const svg = chart.echart.renderToSVGString();
+    assert.ok(!/\de\+\d{2,}/.test(svg), 'a heatmap cell has a huge width');
 });
 
 test('a time_range that is not a finite, non-empty range is ignored', () => {
-    for (const time_range of [undefined, null, [], [1], [2, 1], [1, 1], [NaN, 2], ['a', 'b'], 'x']) {
+    for (const time_range of [undefined, null, [], [1], [2, 1], [1, 1], [NaN, 2], ['a', 'b'], 'x', [null, 5], [true, 5], ['', 5], [[], 5], ['1', '2']]) {
         assert.equal(timeRangeMs({ time_range }), null, JSON.stringify(time_range));
     }
     assert.deepEqual(timeRangeMs({ time_range: [1, 2] }), [1000, 2000]);
@@ -153,4 +157,20 @@ test('an update that changes only time_range moves the axis', () => {
     const later = [T0, T0 + 900];
     chart.update({ spec: lineSpec({ time_range: later }), interval: 1 });
     assert.deepEqual(xExtent(chart.echart), [later[0] * 1000, later[1] * 1000]);
+});
+
+// A zoom given in percentages is a fraction of the pinned window, so the
+// rescaled y-axis covers the values in that part of the window.
+test('a percentage zoom rescales y over the time_range', () => {
+    const rising = times.map((_, i) => i);
+    const chart = configured(configureLineChart, {
+        opts: { id: 'c', title: 't', type: 'line', style: 'line', format },
+        data: [times, rising],
+        time_range: WINDOW,
+    });
+    // 50% to 55% of [T0, T0 + 600] is T0 + 300 to T0 + 330: rows 0 to 30.
+    chart.chartsState.setZoom({ start: 50, end: 55 }, { source: 'local' });
+    chart._rescaleYAxis();
+    const y = chart.echart.getOption().yAxis[0];
+    assert.deepEqual([y.min, y.max], [0 - 1.5, 30 + 1.5]);
 });
