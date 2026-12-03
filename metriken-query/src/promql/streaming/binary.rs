@@ -32,9 +32,10 @@
 //! every value within the operands' bands or for none, and `[0, 1]` when
 //! the bands leave it undecided.
 //!
-//! What's NOT covered here: the set operators `and`, `or` and `unless`.
+//! The set operators `and`, `or` and `unless` are many-to-many and work
+//! point by point: see [`matrix_set_op`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use promql_parser::parser::token::TokenType;
@@ -70,6 +71,26 @@ pub enum BinOp {
         cmp: Cmp,
         bool: bool,
     },
+}
+
+/// A set operator.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SetOp {
+    And,
+    Or,
+    Unless,
+}
+
+impl SetOp {
+    /// The set operator of token `t`, if it is one.
+    pub fn from_token(t: &TokenType) -> Option<Self> {
+        match t.to_string().as_str() {
+            "and" => Some(Self::And),
+            "or" => Some(Self::Or),
+            "unless" => Some(Self::Unless),
+            _ => None,
+        }
+    }
 }
 
 /// A comparison operator.
@@ -859,6 +880,142 @@ pub fn matrix_matrix_op<'a>(
         out.push(LabeledSeries::new(left.labels, iter));
     }
     Ok(out)
+}
+
+/// A series' points for the steps they have a value at; a timing point is not
+/// one.
+fn value_times(points: &[Point]) -> impl Iterator<Item = u64> + '_ {
+    points.iter().filter(|p| !p.timing).map(|p| p.t)
+}
+
+/// A series filtered by the timestamps another set has points at: it keeps a
+/// point at `t` when `present` holds `t` exactly if `keep_when_present`. In
+/// raw mode (`timing_on_drop`) a dropped point leaves a timing point, so a
+/// join of the result does not hold the point before across it, and a timing
+/// point of the series passes on.
+struct SetFilter<'a> {
+    upstream: PointIter<'a>,
+    present: Option<Rc<HashSet<u64>>>,
+    keep_when_present: bool,
+    timing_on_drop: bool,
+}
+
+impl Iterator for SetFilter<'_> {
+    type Item = Point;
+
+    fn next(&mut self) -> Option<Point> {
+        for p in self.upstream.by_ref() {
+            if p.timing {
+                if self.timing_on_drop {
+                    return Some(p);
+                }
+                continue;
+            }
+            let found = self.present.as_ref().is_some_and(|set| set.contains(&p.t));
+            if found == self.keep_when_present {
+                return Some(p);
+            }
+            if self.timing_on_drop {
+                return Some(Point::timing_at(p.t));
+            }
+        }
+        None
+    }
+}
+
+/// The steps with a value, per match key, over every series of `set` whose
+/// key `wanted` selects; the series are read, and put back with their points.
+#[allow(clippy::type_complexity)]
+fn times_by_key<'a>(
+    set: Keyed<'a>,
+    wanted: impl Fn(&BTreeMap<String, String>) -> bool,
+) -> (
+    Vec<(BTreeMap<String, String>, LabeledSeries<'a>)>,
+    HashMap<BTreeMap<String, String>, Rc<HashSet<u64>>>,
+) {
+    let mut times: HashMap<BTreeMap<String, String>, HashSet<u64>> = HashMap::new();
+    let mut out = Vec::with_capacity(set.len());
+    for (key, ls) in set {
+        if !wanted(&key) {
+            out.push((key, ls));
+            continue;
+        }
+        let points: Vec<Point> = ls.iter.collect();
+        times
+            .entry(key.clone())
+            .or_default()
+            .extend(value_times(&points));
+        out.push((key, LabeledSeries::new(ls.labels, points.into_iter())));
+    }
+    (
+        out,
+        times.into_iter().map(|(k, v)| (k, Rc::new(v))).collect(),
+    )
+}
+
+/// `left OP right` for the set operators, matching series by the
+/// `spec`-derived key. The result has the left series' labels, and the
+/// match is many-to-many: a left series is checked against every right
+/// series of its key, point by point.
+///
+/// * `and` keeps a left point where some right series of its key has a point
+///   at that step.
+/// * `unless` keeps it where none does.
+/// * `or` gives the left series, and the points of the right series at
+///   steps where no left series of their key has a point.
+///
+/// Points are matched by exact timestamp, under either join. Under raw
+/// timing a point left out leaves a timing point. The series of the other
+/// side that decide a key are read into memory, the whole series; an
+/// `and` or `unless` with no right series of a key does not read the left
+/// series of it.
+pub fn matrix_set_op<'a>(
+    left_set: SeriesSet<'a>,
+    right_set: SeriesSet<'a>,
+    op: SetOp,
+    spec: MatchSpec<'_>,
+    join: Join,
+) -> SeriesSet<'a> {
+    let timing_on_drop = matches!(join, Join::Latest(_));
+    let left = keyed(left_set, spec);
+    let right = keyed(right_set, spec);
+    let filter =
+        |ls: LabeledSeries<'a>, present: Option<Rc<HashSet<u64>>>, keep_when_present: bool| {
+            LabeledSeries::new(
+                ls.labels,
+                SetFilter {
+                    upstream: ls.iter,
+                    present,
+                    keep_when_present,
+                    timing_on_drop,
+                },
+            )
+        };
+    match op {
+        SetOp::And | SetOp::Unless => {
+            let (right, present) = times_by_key(right, |_| true);
+            drop(right);
+            left.into_iter()
+                .map(|(key, ls)| filter(ls, present.get(&key).cloned(), op == SetOp::And))
+                .collect()
+        }
+        SetOp::Or => {
+            let right_keys: HashSet<BTreeMap<String, String>> =
+                right.iter().map(|(k, _)| k.clone()).collect();
+            let left_keys: HashSet<BTreeMap<String, String>> =
+                left.iter().map(|(k, _)| k.clone()).collect();
+            let (left, present) = times_by_key(left, |k| right_keys.contains(k));
+            let mut out: SeriesSet<'a> = left.into_iter().map(|(_, ls)| ls).collect();
+            for (key, ls) in right {
+                if left_keys.contains(&key) {
+                    out.push(filter(ls, present.get(&key).cloned(), false));
+                } else {
+                    out.push(ls);
+                }
+            }
+            out
+        }
+    }
 }
 
 /// Which side of a grouped binary op has one series per match group:

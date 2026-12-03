@@ -20,6 +20,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a per-device histogram summed from a BPF map, which `CounterHistogramGroup`
   (incremented one value at a time) cannot hold.
 
+### metriken-query (unreleased)
+
+- **Added:** the set operators `and`, `or` and `unless`, with `on(...)` and
+  `ignoring(...)` matching. They were refused as unsupported. As in
+  Prometheus they are many-to-many and keep the left series' labels: `and`
+  keeps a left point where a matching right series has a point at that step,
+  `unless` where none does, and `or` adds the right series' points at steps
+  where no matching left series has one. A series that covers part of the
+  range `and on()` one that covers all of it gives points only in that part.
+  Points are matched by timestamp, and `group_left` and `group_right` do not
+  apply.
+
 ### metriken-query 0.52.2
 
 Requires metriken-storage 0.14.2.

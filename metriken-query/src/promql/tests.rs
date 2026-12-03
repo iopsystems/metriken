@@ -6583,3 +6583,192 @@ fn subqueries_over_histograms_nested_and_bounded() {
         .to_string();
     assert!(err.contains("points per series"), "{err}");
 }
+
+/// Gauges for the set operators, sampled each second from 1000 to 1009:
+/// `a` for hosts x and y over the whole range, `b` for host x sampled at 1003
+/// to 1005 and host z at 1000 to 1002, and `c` (no labels) at 1004 to 1006.
+/// A gauge is held one step past its last sample, so `b{x}` has points at
+/// 1003 to 1006, `b{z}` at 1000 to 1003 and `c` at 1004 to 1007.
+fn create_set_source() -> Memory {
+    let mut source = Memory::new(1000);
+    let mut add = |name: &str, labels: &[(&str, &str)], from: u64, to: u64, v: i64| {
+        source.add_gauge(
+            name,
+            Gauge {
+                labels: make_labels(labels),
+                timestamps: (from..=to).map(|s| s * 1_000_000_000).collect(),
+                values: vec![v; (to - from + 1) as usize].into(),
+                windows: None,
+            },
+        );
+    };
+    add("a", &[("host", "x"), ("kind", "p")], 1000, 1009, 1);
+    add("a", &[("host", "y"), ("kind", "p")], 1000, 1009, 2);
+    add("b", &[("host", "x"), ("kind", "q")], 1003, 1005, 10);
+    add("b", &[("host", "z"), ("kind", "q")], 1000, 1002, 20);
+    add("c", &[], 1004, 1006, 30);
+    source
+}
+
+/// `query` over 1000 to 1009 as `(host label, timestamps)` per series,
+/// sorted, with the value of each series' first point.
+fn set_query(query: &str) -> Vec<(String, Vec<u64>, f64)> {
+    let engine = QueryEngine::new(Arc::new(create_set_source()));
+    let QueryResult::Matrix { result, .. } = engine
+        .query_range(query, 1000.0, 1009.0, 1.0)
+        .unwrap_or_else(|e| panic!("{query}: {e}"))
+    else {
+        panic!("{query}: not a matrix");
+    };
+    let mut out: Vec<_> = result
+        .iter()
+        .map(|s| {
+            (
+                s.metric.get("host").cloned().unwrap_or_default(),
+                s.values.iter().map(|(t, _)| *t as u64).collect(),
+                s.values[0].1,
+            )
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn steps(from: u64, to: u64) -> Vec<u64> {
+    (from..=to).collect()
+}
+
+fn series(host: &str, from: u64, to: u64, v: f64) -> (String, Vec<u64>, f64) {
+    (host.to_string(), steps(from, to), v)
+}
+
+#[test]
+fn and_keeps_left_points_where_a_matching_right_series_has_one() {
+    // No modifier: the full label sets (kind differs) never match.
+    assert!(set_query("a and b").is_empty());
+    // on(host): x matches b{x} at 1003 to 1005; y has no match.
+    assert_eq!(
+        set_query("a and on(host) b"),
+        vec![series("x", 1003, 1006, 1.0)]
+    );
+    // ignoring(kind) is the same match here.
+    assert_eq!(
+        set_query("a and ignoring(kind) b"),
+        vec![series("x", 1003, 1006, 1.0)]
+    );
+    // on() matches every series to every other: b's steps are the union of
+    // both hosts' (1000 to 1006), and the left labels survive.
+    assert_eq!(
+        set_query("a and on() b"),
+        vec![series("x", 1000, 1006, 1.0), series("y", 1000, 1006, 2.0)]
+    );
+    // A right series with no label shared with a left one drops everything.
+    assert!(set_query("a and on(host) c").is_empty());
+}
+
+#[test]
+fn and_on_an_empty_set_restricts_to_the_steps_the_other_covers() {
+    // The coverage case: a sub-window series and on() a whole-range one.
+    assert_eq!(
+        set_query("c and on() a"),
+        vec![series("", 1004, 1007, 30.0)]
+    );
+    assert_eq!(
+        set_query("a and on() count(c)"),
+        vec![series("x", 1004, 1007, 1.0), series("y", 1004, 1007, 2.0)]
+    );
+    assert_eq!(
+        set_query("sum(a) and on() c"),
+        vec![series("", 1004, 1007, 3.0)]
+    );
+}
+
+#[test]
+fn unless_keeps_left_points_where_no_matching_right_series_has_one() {
+    // No modifier: nothing matches, so everything is kept.
+    assert_eq!(
+        set_query("a unless b"),
+        vec![series("x", 1000, 1009, 1.0), series("y", 1000, 1009, 2.0)]
+    );
+    // on(host): x loses 1003 to 1006 (a gap in the middle); y is whole.
+    let got = set_query("a unless on(host) b");
+    assert_eq!(got[0].1, [1000, 1001, 1002, 1007, 1008, 1009]);
+    assert_eq!(got[1], series("y", 1000, 1009, 2.0));
+    let got = set_query("a unless ignoring(kind) b");
+    assert_eq!(got[0].1, [1000, 1001, 1002, 1007, 1008, 1009]);
+    // on(): every series loses the steps b has at all (1000 to 1006).
+    assert_eq!(
+        set_query("a unless on() b"),
+        vec![series("x", 1007, 1009, 1.0), series("y", 1007, 1009, 2.0)]
+    );
+    // A right series on no shared label leaves the left whole.
+    assert_eq!(set_query("a unless on(host) c").len(), 2);
+}
+
+#[test]
+fn or_adds_right_points_where_no_left_series_of_the_key_has_one() {
+    // No modifier: no key is shared, so both sides pass whole.
+    assert_eq!(
+        set_query("a or b"),
+        vec![
+            series("x", 1000, 1009, 1.0),
+            series("x", 1003, 1006, 10.0),
+            series("y", 1000, 1009, 2.0),
+            series("z", 1000, 1003, 20.0),
+        ]
+    );
+    // on(host): b{x} is covered by a{x} at every step it has; b{z} has no
+    // host in a, so it stays.
+    assert_eq!(
+        set_query("a or on(host) b"),
+        vec![
+            series("x", 1000, 1009, 1.0),
+            series("y", 1000, 1009, 2.0),
+            series("z", 1000, 1003, 20.0),
+        ]
+    );
+    assert_eq!(set_query("a or ignoring(kind) b").len(), 3);
+    // The left side has points at different steps from the right: the right
+    // contributes only the steps the left lacks.
+    assert_eq!(
+        set_query("c or on() a"),
+        vec![
+            ("".to_string(), steps(1004, 1007), 30.0),
+            (
+                "x".to_string(),
+                vec![1000, 1001, 1002, 1003, 1008, 1009],
+                1.0
+            ),
+            (
+                "y".to_string(),
+                vec![1000, 1001, 1002, 1003, 1008, 1009],
+                2.0
+            ),
+        ]
+    );
+    // Right-only series: `sum(c) or sum(a)` has the sum of a at the steps c
+    // lacks.
+    assert_eq!(
+        set_query("sum(c) or on() sum(a)"),
+        vec![
+            ("".to_string(), steps(1004, 1007), 30.0),
+            (
+                "".to_string(),
+                vec![1000, 1001, 1002, 1003, 1008, 1009],
+                3.0
+            ),
+        ]
+    );
+}
+
+#[test]
+fn set_operators_are_refused_against_a_scalar() {
+    let engine = QueryEngine::new(Arc::new(create_set_source()));
+    for q in ["a and 1", "1 or a", "a unless 2"] {
+        let err = engine
+            .query_range(q, 1000.0, 1009.0, 1.0)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("scalar"), "{q}: {err}");
+    }
+}
