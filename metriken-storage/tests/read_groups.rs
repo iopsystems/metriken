@@ -565,31 +565,31 @@ fn legacy_containers_are_refused() {
     assert_eq!(groups(&dendro).len(), 1);
 }
 
-/// A reader opened by path reads its tables from the path on first query,
-/// and refuses to once another file has been renamed over it. The check
-/// compares inodes, so it runs only where files have them.
+/// A reader opened by path reads every table through the connection it
+/// opened, so once another file is renamed over the path its first query
+/// still answers from the file it opened, never from the replacement.
+/// Unix only: Windows refuses a rename over a file SQLite holds open.
 #[cfg(unix)]
 #[test]
 fn a_file_replaced_after_the_open_is_not_read() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("a.dendro");
     write(&path, &[epoch("E", 0..6)]);
+    let copy = dir.path().join("copy.dendro");
+    std::fs::copy(&path, &copy).unwrap();
+    // A longer recording, so its answer differs from the original's.
     let other = dir.path().join("b.dendro");
-    write(&other, &[epoch("F", 0..6)]);
+    write(&other, &[epoch("F", 0..12)]);
+    let original = answer(&groups(&copy)[0].1);
+    let replacement = answer(&groups(&other)[0].1);
+    assert_ne!(
+        original, replacement,
+        "the control: the two answer differently"
+    );
+
     let opened = ArchiveReader::open_read_groups(&path, pool()).unwrap();
     std::fs::rename(&other, &path).unwrap();
-    let (start, end) = opened[0].1.time_range().unwrap();
-    let got = opened[0]
-        .1
-        .query_range("sum(irate(cpu_cycles[3s]))", start, end, 1.0);
-    assert!(got.is_err(), "the replacement was read: {got:?}");
-    // The control: a reader whose file stays in place answers.
-    let kept = ArchiveReader::open_read_groups(&path, pool()).unwrap();
-    let (start, end) = kept[0].1.time_range().unwrap();
-    kept[0]
-        .1
-        .query_range("sum(irate(cpu_cycles[3s]))", start, end, 1.0)
-        .unwrap();
+    assert_eq!(answer(&opened[0].1), original, "the replacement was read");
 }
 
 /// The timestamps, in seconds after `BASE`, at which `sum(irate(...))` has a

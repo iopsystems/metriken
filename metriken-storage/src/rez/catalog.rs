@@ -59,7 +59,7 @@ impl Container {
         })
     }
 
-    /// Opening `path` as this container again, for a table read later. The
+    /// Opening `path` as this container again. The
     /// file at `path` now is the only one it opens: once another file is at
     /// `path`, such as a filtered copy renamed over it, it returns an error.
     pub fn reopen(self, path: &Path) -> crate::Reopen {

@@ -408,61 +408,36 @@ type ProbedTable = (
 /// catalog, and the catalog answers everything else.
 enum SegmentSource {
     Bytes(Vec<Vec<u8>>),
-    Db {
-        /// Opens the archive again, for a table read after the reader's own
-        /// catalog handle is gone.
-        reopen: Reopen,
-        recording_id: i64,
-        sampler: String,
-    },
-    /// A catalog that exists only in memory, shared by every table of the
-    /// archive it came from.
+    /// The catalog the archive was opened with, shared by every table of
+    /// every recording in it: one open per archive, whether it is a file or
+    /// bytes. Nothing reopens the file after the open.
     ///
-    /// The `Db` arm above reopens the file per lazy read, which a byte-backed
-    /// archive cannot do — there is no path, and re-deserializing the image
-    /// per table would copy the whole archive once per table. So this arm
-    /// shares one connection instead. The `Mutex` is what makes that legal:
-    /// `rusqlite::Connection` is `Send` but not `Sync`, and a `SamplerReader`
-    /// is read from several threads on the native probe path.
-    SharedDb {
-        db: Arc<std::sync::Mutex<Box<dyn Catalog>>>,
+    /// The `Mutex` is what makes sharing legal: `rusqlite::Connection` is
+    /// `Send` but not `Sync`, and a `SamplerReader` is read from several
+    /// threads on the native probe path. It serializes the catalog reads of
+    /// tables queried in parallel; a segment's bytes are decoded after the
+    /// lock is released.
+    Db {
+        db: DbHandle,
         recording_id: i64,
         sampler: String,
     },
 }
 
-/// A connection to the archive a store reads through: the file, opened once
-/// on first use and kept, or the catalog every table of a byte-backed
-/// archive shares.
-enum DbHandle {
-    Reopen {
-        reopen: Reopen,
-        conn: std::sync::Mutex<Option<Box<dyn Catalog>>>,
-    },
-    Shared(Arc<std::sync::Mutex<Box<dyn Catalog>>>),
-}
+/// The catalog every table of an opened archive reads through.
+#[derive(Clone)]
+struct DbHandle(Arc<std::sync::Mutex<Box<dyn Catalog>>>);
 
 impl DbHandle {
     fn with<T>(
         &self,
         f: impl FnOnce(&dyn Catalog) -> Result<T, String>,
     ) -> Result<T, Box<dyn std::error::Error + Send + Sync>> {
-        match self {
-            DbHandle::Reopen { reopen, conn } => {
-                let mut conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-                if conn.is_none() {
-                    *conn = Some(reopen()?);
-                }
-                Ok(f(conn.as_deref().expect("opened above"))?)
-            }
-            DbHandle::Shared(db) => {
-                // A poisoned lock means another thread panicked mid-read. The
-                // catalog is read-only here, so nothing is half-written and
-                // the data is still good.
-                let db = db.lock().unwrap_or_else(|e| e.into_inner());
-                Ok(f(db.as_ref())?)
-            }
-        }
+        // A poisoned lock means another thread panicked mid-read. The
+        // catalog is read-only here, so nothing is half-written and the data
+        // is still good.
+        let db = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(f(db.as_ref())?)
     }
 }
 
@@ -690,8 +665,7 @@ impl SegmentSource {
     fn source_id(&self) -> Option<i64> {
         match self {
             SegmentSource::Bytes(_) => None,
-            SegmentSource::Db { recording_id, .. }
-            | SegmentSource::SharedDb { recording_id, .. } => Some(*recording_id),
+            SegmentSource::Db { recording_id, .. } => Some(*recording_id),
         }
     }
 
@@ -702,26 +676,10 @@ impl SegmentSource {
         let store: Arc<dyn crate::SegmentStore> = match self {
             SegmentSource::Bytes(b) => Arc::new(crate::InMemorySegments::new(b.clone())),
             SegmentSource::Db {
-                reopen,
-                recording_id,
-                sampler,
-            } => Arc::new(DbSegmentStore::build(
-                DbHandle::Reopen {
-                    reopen: Arc::clone(reopen),
-                    conn: std::sync::Mutex::new(None),
-                },
-                *recording_id,
-                sampler,
-            )?),
-            SegmentSource::SharedDb {
                 db,
                 recording_id,
                 sampler,
-            } => Arc::new(DbSegmentStore::build(
-                DbHandle::Shared(Arc::clone(db)),
-                *recording_id,
-                sampler,
-            )?),
+            } => Arc::new(DbSegmentStore::build(db.clone(), *recording_id, sampler)?),
         };
         Ok((!store.is_empty()).then_some(store))
     }
@@ -796,19 +754,11 @@ impl SegmentSource {
         match self {
             SegmentSource::Bytes(_) => None,
             SegmentSource::Db {
-                reopen,
-                recording_id,
-                sampler,
-            } => Some(match reopen() {
-                Ok(db) => f(db.as_ref(), *recording_id, sampler),
-                Err(e) => Err(e.into()),
-            }),
-            SegmentSource::SharedDb {
                 db,
                 recording_id,
                 sampler,
             } => {
-                let db = db.lock().unwrap_or_else(|e| e.into_inner());
+                let db = db.0.lock().unwrap_or_else(|e| e.into_inner());
                 Some(f(db.as_ref(), *recording_id, sampler))
             }
         }
@@ -1873,36 +1823,15 @@ impl ArchiveReader {
         overlay: Option<Arc<crate::overlay::LabelOverlay>>,
     ) -> Result<LabeledRecordings, Box<dyn std::error::Error>> {
         refuse_legacy(&file_head(path)?, &path.display().to_string())?;
-        let reopen_overlay = overlay.clone();
-        let wrap = move |catalog: Box<dyn Catalog>| match &reopen_overlay {
-            Some(overlay) => overlay.catalog(catalog),
-            None => catalog,
-        };
-        // Noted before the catalog opens, so a file swapped in between is
-        // refused on a table's first read.
-        let reopen: Reopen = {
-            let path = path.to_path_buf();
-            let opened = crate::file_id::FileId::of(&path);
-            Arc::new(move || {
-                if opened.is_some() && crate::file_id::FileId::of(&path) != opened {
-                    return Err(format!(
-                        "{} was replaced after it was opened",
-                        path.display()
-                    ));
-                }
-                Ok(wrap(Box::new(crate::DendroCatalog::open(&path)?)))
-            })
-        };
+        // The one open: every table reads through this handle, so a file
+        // later renamed over `path` is never read.
         let catalog = crate::DendroCatalog::open(path)?;
         let catalog = match &overlay {
             Some(overlay) => overlay.catalog(Box::new(catalog)),
             None => Box::new(catalog),
         };
         Ok(Self::flatten_read_groups(Self::from_catalog(
-            catalog,
-            Some(reopen),
-            pool,
-            None,
+            catalog, None, pool, None,
         )?))
     }
 
@@ -2044,23 +1973,23 @@ impl ArchiveReader {
     /// per table answers the name catalog. Everything else waits until a
     /// query asks for that table.
     ///
-    /// `reopen` opens the archive again for a table first read after this
-    /// call returns (a file); `None` makes every table share `db` behind
-    /// a lock (bytes, which cannot be reopened). `index` reads a table that
-    /// has caller rows under its name into a relabelling.
+    /// Every table of every source reads through `db`, shared behind a
+    /// lock, for as long as the readers are held: the archive is opened once,
+    /// whether it is a file or bytes. `index` reads a table that has caller
+    /// rows under its name into a relabelling.
     ///
-    /// `path` is `Some` only when the archive is a file. It decides how a
-    /// table fetches its segments later: from the file, reopened per read, or
-    /// from this one shared in-memory catalog. Everything else — the probe,
-    /// the spans, the WAL tail — is identical, which is the point.
+    /// `reopen` is not called. Until 0.14.2 a file's tables reopened it
+    /// through `reopen`, once per table read and once per catalog question;
+    /// the parameter is kept so callers that pass one still compile.
     pub fn from_catalog(
         db: Box<dyn Catalog>,
         reopen: Option<Reopen>,
         pool: Arc<BufferPool>,
         index: Option<Arc<dyn IndexRelabel>>,
     ) -> Result<LabeledRecordings, Box<dyn std::error::Error>> {
-        let shared = Arc::new(std::sync::Mutex::new(db));
-        let db = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = reopen;
+        let shared = DbHandle(Arc::new(std::sync::Mutex::new(db)));
+        let db = shared.0.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
 
         // One snapshot for both lists, so a source a writer adds meanwhile is
@@ -2147,9 +2076,8 @@ impl ArchiveReader {
                             // the catalog as it is when they are built, as its
                             // queries do. A complete recording lists from what
                             // the open read: when it is evicted or compacted
-                            // after the open (possible while a reader opened
-                            // by path holds no connection), it lists as it was
-                            // until a query builds the table's reader.
+                            // after the open, it lists as it was until a query
+                            // builds the table's reader.
                             rec.complete,
                         )?;
                         // Nothing sealed and nothing live: the table has no rows at
@@ -2242,17 +2170,10 @@ impl ArchiveReader {
                         .contains(&crate::occupants::stream_of(&sampler))
                         .then(|| crate::occupants::stream_of(&sampler)),
                     index: index.clone(),
-                    segments: match &reopen {
-                        Some(reopen) => SegmentSource::Db {
-                            reopen: Arc::clone(reopen),
-                            recording_id: rec.id,
-                            sampler,
-                        },
-                        None => SegmentSource::SharedDb {
-                            db: Arc::clone(&shared),
-                            recording_id: rec.id,
-                            sampler,
-                        },
+                    segments: SegmentSource::Db {
+                        db: shared.clone(),
+                        recording_id: rec.id,
+                        sampler,
                     },
                     pool: Arc::clone(&pool),
                     reader: std::sync::OnceLock::new(),
