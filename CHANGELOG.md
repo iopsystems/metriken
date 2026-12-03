@@ -20,6 +20,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a per-device histogram summed from a BPF map, which `CounterHistogramGroup`
   (incremented one value at a time) cannot hold.
 
+### metriken-query (unreleased)
+
+- **Fixed:** display queries could pick a bucket width that was not a whole
+  multiple of the step, so a 15 s step with a 20 s width put two grid points
+  in every third bucket and widened the min/max envelope periodically. When
+  `(end - start) / budget` exceeds the step, the width is now the smallest
+  multiple of the step at least that, rounded up to the next round width when
+  that is also a multiple of the step. Steps that divide every round width
+  (1 s, 0.5 s, 0.1 s) are unchanged.
+- **Added:** `bucket_width` and `nice_bucket_secs`, re-exported from the
+  crate root.
+
 ### metriken-query 0.52.2
 
 Requires metriken-storage 0.14.2.
