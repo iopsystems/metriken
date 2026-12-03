@@ -429,15 +429,42 @@ enum SegmentSource {
 struct DbHandle(Arc<std::sync::Mutex<Box<dyn Catalog>>>);
 
 impl DbHandle {
+    /// `f` against the catalog, asked again when it fails with an eviction
+    /// ([`retry_evicted`]).
     fn with<T>(
         &self,
-        f: impl FnOnce(&dyn Catalog) -> Result<T, String>,
+        mut f: impl FnMut(&dyn Catalog) -> Result<T, String>,
     ) -> Result<T, Box<dyn std::error::Error + Send + Sync>> {
         // A poisoned lock means another thread panicked mid-read. The
         // catalog is read-only here, so nothing is half-written and the data
         // is still good.
         let db = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(f(db.as_ref())?)
+        Ok(retry_evicted(|| f(db.as_ref()))?)
+    }
+}
+
+/// How many times a read that fails with an eviction is made in all.
+const EVICTED_ATTEMPTS: usize = 3;
+
+/// Run `f`, and run it again while it fails with an eviction
+/// ([`crate::catalog::is_evicted`]), up to [`EVICTED_ATTEMPTS`] runs.
+///
+/// On a live archive, retention can remove rows between the catalog read
+/// that listed them and the read of their bytes. Each run reads the catalog
+/// afresh, so a retry answers from the archive as it is now: a segment
+/// evicted since the listing is no longer listed, or reads as gone, and the
+/// table answers without it. A run that fails otherwise, or the last run,
+/// returns its error.
+fn retry_evicted<T, E: std::fmt::Display>(mut f: impl FnMut() -> Result<T, E>) -> Result<T, E> {
+    let mut attempt = 1;
+    loop {
+        match f() {
+            Err(e) if attempt < EVICTED_ATTEMPTS && crate::catalog::is_evicted(&e.to_string()) => {
+                tracing::debug!("retrying a read that met an eviction: {e}");
+                attempt += 1;
+            }
+            out => return out,
+        }
     }
 }
 
@@ -746,10 +773,11 @@ impl SegmentSource {
     }
 
     /// Run `f` against this table's catalog, with its source id and table
-    /// name. `None` for an in-memory table, which has no catalog.
+    /// name, asked again when it fails with an eviction ([`retry_evicted`]).
+    /// `None` for an in-memory table, which has no catalog.
     fn with_catalog<T>(
         &self,
-        f: impl FnOnce(&dyn Catalog, i64, &str) -> Result<T, Box<dyn std::error::Error>>,
+        mut f: impl FnMut(&dyn Catalog, i64, &str) -> Result<T, Box<dyn std::error::Error>>,
     ) -> Option<Result<T, Box<dyn std::error::Error>>> {
         match self {
             SegmentSource::Bytes(_) => None,
@@ -759,7 +787,7 @@ impl SegmentSource {
                 sampler,
             } => {
                 let db = db.0.lock().unwrap_or_else(|e| e.into_inner());
-                Some(f(db.as_ref(), *recording_id, sampler))
+                Some(retry_evicted(|| f(db.as_ref(), *recording_id, sampler)))
             }
         }
     }
@@ -1994,17 +2022,19 @@ impl ArchiveReader {
 
         // One snapshot for both lists, so a source a writer adds meanwhile is
         // in both or in neither.
-        let (sources, identities) = in_snapshot(&**db, || {
-            let sources = db.sources_with_uuids()?;
-            let identities = db.source_identities()?;
-            if sources.len() != identities.len() {
-                return Err(format!(
-                    "the catalog listed {} sources and {} identities",
-                    sources.len(),
-                    identities.len()
-                ));
-            }
-            Ok((sources, identities))
+        let (sources, identities) = retry_evicted(|| {
+            in_snapshot(&**db, || {
+                let sources = db.sources_with_uuids()?;
+                let identities = db.source_identities()?;
+                if sources.len() != identities.len() {
+                    return Err(format!(
+                        "the catalog listed {} sources and {} identities",
+                        sources.len(),
+                        identities.len()
+                    ));
+                }
+                Ok((sources, identities))
+            })
         })?;
         for (recording, ((rec, uuid), identity)) in sources.into_iter().zip(identities).enumerate()
         {
@@ -2038,103 +2068,106 @@ impl ArchiveReader {
             // read (emptied by the seal) would leave the table with no probe,
             // and the reader would not list it for as long as it is open.
             let (pending, measured_intervals, indexed, occupant_streams, mut row_indexes) =
-                in_snapshot(&**db, || {
-                    let mut pending: Vec<PendingProbe> = Vec::new();
-                    let mut measured_intervals: BTreeMap<String, Option<f64>> = BTreeMap::new();
-                    let mut row_indexes: HashMap<String, RowIndex> = HashMap::new();
-                    // The streams the identity index describes. One catalog query per
-                    // recording; a table named here is read through the index.
-                    let indexed: HashSet<String> =
-                        db.caller_row_streams(rec.id)?.into_iter().collect();
+                retry_evicted(|| {
+                    in_snapshot(&**db, || {
+                        let mut pending: Vec<PendingProbe> = Vec::new();
+                        let mut measured_intervals: BTreeMap<String, Option<f64>> = BTreeMap::new();
+                        let mut row_indexes: HashMap<String, RowIndex> = HashMap::new();
+                        // The streams the identity index describes. One catalog query per
+                        // recording; a table named here is read through the index.
+                        let indexed: HashSet<String> =
+                            db.caller_row_streams(rec.id)?.into_iter().collect();
 
-                    // A long table's occupant stream is its labels, not a table of
-                    // its own: set aside, and named on the table it belongs to.
-                    let (occupant_streams, samplers): (Vec<String>, Vec<String>) = db
-                        .tables(rec.id)?
-                        .into_iter()
-                        .partition(|s| crate::occupants::table_of(s).is_some());
-                    let occupant_streams: HashSet<String> = occupant_streams.into_iter().collect();
-                    for sampler in samplers {
-                        let metas = db.segment_meta(rec.id, &sampler)?;
+                        // A long table's occupant stream is its labels, not a table of
+                        // its own: set aside, and named on the table it belongs to.
+                        let (occupant_streams, samplers): (Vec<String>, Vec<String>) = db
+                            .tables(rec.id)?
+                            .into_iter()
+                            .partition(|s| crate::occupants::table_of(s).is_some());
+                        let occupant_streams: HashSet<String> =
+                            occupant_streams.into_iter().collect();
+                        for sampler in samplers {
+                            let metas = db.segment_meta(rec.id, &sampler)?;
 
-                        // The metric names the table holds: from sealed segments'
-                        // names indexes and footers (see `table_probes`), and the
-                        // live tail's rows that carry a schema. A quiet
-                        // sampler in a live hindsight buffer has only the latter:
-                        // rows in the WAL, no seal yet. Skipping it would make it
-                        // invisible to the reader, which the eager path never did
-                        // because `table_segments` splices the tail in.
-                        let (known, probes) = table_probes(
-                            &**db,
-                            rec.id,
-                            &sampler,
-                            &metas,
-                            occupant_streams.contains(&crate::occupants::stream_of(&sampler)),
-                            // A recording not complete at open (still being
-                            // written, or stopped before it was finalized)
-                            // lists through its tables' readers, which read
-                            // the catalog as it is when they are built, as its
-                            // queries do. A complete recording lists from what
-                            // the open read: when it is evicted or compacted
-                            // after the open, it lists as it was until a query
-                            // builds the table's reader.
-                            rec.complete,
-                        )?;
-                        // Nothing sealed and nothing live: the table has no rows at
-                        // all, so there is nothing to open. Same skip as the eager path.
-                        if probes.is_empty() && known.first.is_none() {
-                            continue;
+                            // The metric names the table holds: from sealed segments'
+                            // names indexes and footers (see `table_probes`), and the
+                            // live tail's rows that carry a schema. A quiet
+                            // sampler in a live hindsight buffer has only the latter:
+                            // rows in the WAL, no seal yet. Skipping it would make it
+                            // invisible to the reader, which the eager path never did
+                            // because `table_segments` splices the tail in.
+                            let (known, probes) = table_probes(
+                                &**db,
+                                rec.id,
+                                &sampler,
+                                &metas,
+                                occupant_streams.contains(&crate::occupants::stream_of(&sampler)),
+                                // A recording not complete at open (still being
+                                // written, or stopped before it was finalized)
+                                // lists through its tables' readers, which read
+                                // the catalog as it is when they are built, as its
+                                // queries do. A complete recording lists from what
+                                // the open read: when it is evicted or compacted
+                                // after the open, it lists as it was until a query
+                                // builds the table's reader.
+                                rec.complete,
+                            )?;
+                            // Nothing sealed and nothing live: the table has no rows at
+                            // all, so there is nothing to open. Same skip as the eager path.
+                            if probes.is_empty() && known.first.is_none() {
+                                continue;
+                            }
+
+                            // Span from the catalog, widened by the live WAL: a hindsight
+                            // buffer's newest rows are unsealed, and a span that stopped at
+                            // the last seal would report the archive as ending before its
+                            // most recent data. No BLOB is read for either.
+                            let (_, sealed) = db.segment_span(rec.id, &sampler)?;
+                            let wal = db.live_wal_span(rec.id, &sampler)?;
+                            let span = match (
+                                sealed.first_ts.into_iter().chain(wal.first_ts).min(),
+                                sealed.last_ts.into_iter().chain(wal.last_ts).max(),
+                            ) {
+                                (Some(b), Some(e)) => Some((b, e)),
+                                _ => None,
+                            };
+                            // The table's cadence, measured: its span over its gaps. It
+                            // is used when the first segment's footer declares no
+                            // `sampling_interval_ms` (a declared one wins; see the
+                            // probe below): the writer's segments and a `.rez`'s
+                            // declare none, which had every archive reporting the 1 s
+                            // default whatever it held. The catalog knows the span and
+                            // the row count already, so this costs no decode. It is the
+                            // staleness hint and the step the viewer opens at, not
+                            // something the data is rounded to.
+                            let rows = sealed.rows + wal.rows;
+                            let measured = span.filter(|_| rows >= 2).map(|(b, e)| {
+                                let gap_ns = e.saturating_sub(b) as f64 / (rows - 1) as f64;
+                                // Rounded to whole milliseconds, which is what a real
+                                // interval is. Purely so the grid the viewer opens at is a
+                                // round number and two recordings of one nominal cadence
+                                // agree on it — 99.996714ms and 100.004ms would otherwise
+                                // be different grids in an A/B. Nothing is rounded TO this.
+                                (gap_ns / 1e6).round().max(1.0) / 1e3
+                            });
+                            measured_intervals.insert(sampler.clone(), measured);
+                            row_indexes.insert(sampler.clone(), RowIndex::new(metas, wal));
+
+                            pending.push(PendingProbe {
+                                sampler,
+                                known,
+                                probes,
+                                span,
+                            });
                         }
-
-                        // Span from the catalog, widened by the live WAL: a hindsight
-                        // buffer's newest rows are unsealed, and a span that stopped at
-                        // the last seal would report the archive as ending before its
-                        // most recent data. No BLOB is read for either.
-                        let (_, sealed) = db.segment_span(rec.id, &sampler)?;
-                        let wal = db.live_wal_span(rec.id, &sampler)?;
-                        let span = match (
-                            sealed.first_ts.into_iter().chain(wal.first_ts).min(),
-                            sealed.last_ts.into_iter().chain(wal.last_ts).max(),
-                        ) {
-                            (Some(b), Some(e)) => Some((b, e)),
-                            _ => None,
-                        };
-                        // The table's cadence, measured: its span over its gaps. It
-                        // is used when the first segment's footer declares no
-                        // `sampling_interval_ms` (a declared one wins; see the
-                        // probe below): the writer's segments and a `.rez`'s
-                        // declare none, which had every archive reporting the 1 s
-                        // default whatever it held. The catalog knows the span and
-                        // the row count already, so this costs no decode. It is the
-                        // staleness hint and the step the viewer opens at, not
-                        // something the data is rounded to.
-                        let rows = sealed.rows + wal.rows;
-                        let measured = span.filter(|_| rows >= 2).map(|(b, e)| {
-                            let gap_ns = e.saturating_sub(b) as f64 / (rows - 1) as f64;
-                            // Rounded to whole milliseconds, which is what a real
-                            // interval is. Purely so the grid the viewer opens at is a
-                            // round number and two recordings of one nominal cadence
-                            // agree on it — 99.996714ms and 100.004ms would otherwise
-                            // be different grids in an A/B. Nothing is rounded TO this.
-                            (gap_ns / 1e6).round().max(1.0) / 1e3
-                        });
-                        measured_intervals.insert(sampler.clone(), measured);
-                        row_indexes.insert(sampler.clone(), RowIndex::new(metas, wal));
-
-                        pending.push(PendingProbe {
-                            sampler,
-                            known,
-                            probes,
-                            span,
-                        });
-                    }
-                    Ok::<_, Box<dyn std::error::Error>>((
-                        pending,
-                        measured_intervals,
-                        indexed,
-                        occupant_streams,
-                        row_indexes,
-                    ))
+                        Ok::<_, Box<dyn std::error::Error>>((
+                            pending,
+                            measured_intervals,
+                            indexed,
+                            occupant_streams,
+                            row_indexes,
+                        ))
+                    })
                 })?;
 
             // Phase two: parse the footers. One probe per table, independent.
