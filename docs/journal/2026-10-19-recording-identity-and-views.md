@@ -4,15 +4,17 @@
 storage keeps everything and records provenance, and the viewer decides
 presentation. dendro's documents table, rezolus's combined view (#1504),
 process groups in metriken-storage (#304) and the S9 per-source union for
-counters and gauges in metriken-query (branch `feat/per-source-union`; "S1 to
-S9 in metriken" below) are done, and built for histograms (2b); the producer identity keys and
+counters and gauges in metriken-query (merged as #306 and #309; "S1 to
+S9 in metriken" below) are done, as is the histogram union (2b, #340,
+released in metriken-query 0.43.0); the producer identity keys and
 `producer_identity!`, the identity layers in metriken-storage (#326),
 metriken-recorder writing them (step 2), and the catalog index's names and
 label listings (step 2), the label overlay, the query scope, conflicts (S4)
 and the template evaluation rule are built and released (metriken-model
 0.2.1, metriken-exposition 0.25.1, metriken-storage 0.6.0, metriken-query
 0.43.0, metriken-recorder 0.6.0, all in #346 on 2026-10-30); the
-recorder key's rename to `endpoint` (Q1) is not built; in rezolus,
+recorder key's rename to `endpoint` (Q1) is built and released (#363,
+metriken-recorder 0.7.0, #365; status 2026-12-03); in rezolus,
 the engine scope in the combined view (step 3.2), the upgrade split and the
 registry templates without `source=` (rezolus #1634, #1635) are built and
 unreleased; cachecannon's and llm-perf's templates no longer select
@@ -1554,7 +1556,9 @@ not needed while each source keeps one cadence; S12 is done.
 #### S1 to S9 in metriken (counters, gauges and histograms, built)
 
 Built on branch `feat/per-source-union` of metriken (metriken-query 0.42.0,
-metriken-storage 0.5.0, unreleased), slice 2a of three:
+metriken-storage 0.5.0, unreleased), slice 2a of three. (Status 2026-12-03:
+merged as #306 and #309, released in metriken-query 0.42.0; histograms in
+#340, metriken-query 0.43.0.)
 
 - 2a: S1, S2, S3, S5 to S9 for counters and gauges (`rate`, `irate`, a
   gauge read, `avg_over_time`, `idelta`, `deriv`), with each producer
@@ -3251,7 +3255,8 @@ written by the new dendro.
      (`recorder.rs:1541-1550`), and rezolus's probe hook stops writing
      `source=rezolus` (`src/recorder/agent_probe.rs:191`; D2). The at-open
      recorder entry carries `endpoint` (Q1, amended 2026-11-01; built as
-     `instance`, below). The recorder layer's entries
+     `instance`, below, and renamed `endpoint` in #363, metriken-recorder
+     0.7.0; status 2026-12-03). The recorder layer's entries
      replace the flat epoch keys for new writes; readers take the entries, and
      the flat keys only on a source without `metriken.layer.recorder` (Q3 reads
      old recordings unrewritten): metriken-recorder `restart.rs` and
@@ -3315,7 +3320,8 @@ written by the new dendro.
      writes only newly described names of a scrape's HELP text.
      metriken-recorder 0.6.0 and 0.6.1 write the key as `instance`; the
      owner renamed it `endpoint` on 2026-11-01, for a minor release
-     (0.7.0), not yet made.
+     (0.7.0), not yet made. (Status 2026-12-03: made in #363 and released
+     in metriken-recorder 0.7.0, #365.)
    - ~~`__producer__`, and the one clash rule on every path, including
      `MultiParquetSource`.~~ Done in metriken (#331) for the archive and
      `MultiParquetSource`; rezolus's `combine` and the agent's external

@@ -1,6 +1,6 @@
 # Gauge histograms: a distribution that is current state
 
-**Status:** OPEN. Design 2026-10-21; built on `feat/gauge-histogram`
+**Status:** DONE (2026-12-03). Design 2026-10-21; built on `feat/gauge-histogram`
 2026-10-22 (see "As built"). Owner decisions 2026-10-22: the kind is on the
 wire (open decision 1, option b); the counting histogram types and stored
 string are renamed (`CounterHistogram`, `counter_histogram`); the rebucket
@@ -8,7 +8,8 @@ fix ships on its own (#308, merged); metriken writes no standalone parquet
 (`convert` writes an archive). Reviewed once (fixes applied, "As built");
 merged as #311
 (0c39b2d) and released in metriken-storage 0.5.0 and metriken-recorder 0.5.0
-(noted 2026-12-02).
+(noted 2026-12-02). Deferred: `GaugeHistogramGroup` (open decision 2, until
+a sampler needs it) and a named `histogram_avg_over_time` (open decision 4).
 
 ## Goal
 
