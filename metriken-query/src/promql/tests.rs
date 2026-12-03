@@ -7092,3 +7092,30 @@ fn a_raw_or_of_interleaved_series_joins_as_its_left_series() {
         assert_eq!(t.fract(), 0.5, "{t}: {merged:?}");
     }
 }
+
+/// In raw mode, where both sides of an `or` hold a value, the merged series
+/// has the left one: `a` at 1000 and 1004.5, `b` at 1003 and 1004.
+#[test]
+fn a_raw_or_merge_gives_the_left_value_where_both_have_one() {
+    const S: u64 = 1_000_000_000;
+    let mut source = Memory::new(1000);
+    for (name, times, v) in [
+        ("a", vec![1000 * S, 1004 * S + S / 2], 1),
+        ("b", vec![1003 * S, 1004 * S], 10),
+    ] {
+        source.add_gauge(
+            name,
+            Gauge {
+                labels: make_labels(&[("host", "x")]),
+                timestamps: times,
+                values: vec![v; 2].into(),
+                windows: None,
+            },
+        );
+    }
+    let raw = QueryOptions::with_rate_mode(RateMode::Raw);
+    let got = set_matrix(source, "a or b", &raw);
+    assert_eq!(got.len(), 1, "{got:?}");
+    let at = got[0].1.iter().find(|(t, _)| *t == 1004.5).copied();
+    assert_eq!(at, Some((1004.5, 1.0)), "{got:?}");
+}

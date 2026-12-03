@@ -33,8 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   merged into it. Unlike Prometheus, `foo or bar` gives series with no
   `__name__`, and a `foo` and a `bar` series with the same labels are one
   series. In raw mode a series has a value wherever its last point is held,
-  as for an arithmetic operand, and a merged `or` series has a point at the
-  sample times of both its sources, as the result of a raw arithmetic join
+  as for an arithmetic operand. A merged `or` series has a point at every
+  sample time of either source, as the result of a raw arithmetic join
   does.
 
 ### metriken-query 0.52.2

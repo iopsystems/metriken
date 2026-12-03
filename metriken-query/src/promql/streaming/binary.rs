@@ -882,7 +882,7 @@ pub fn matrix_matrix_op<'a>(
     Ok(out)
 }
 
-/// The series of one match key on one side, read into memory: they decide
+/// The series of one match key on one side, read into memory, for deciding
 /// which points of the other side's series of that key are kept.
 #[derive(Default)]
 struct KeyPoints {
@@ -998,7 +998,9 @@ impl Iterator for MergeByTime<'_> {
 /// either has, with `a`'s held value there ([`Held`]), else `b`'s, else a
 /// timing point if either has one there. This is the timeline a raw join
 /// gives, so a join of the result holds each point for the gap to the
-/// point before it, as it holds a point of an arithmetic result.
+/// point before it, as it holds a point of an arithmetic result. An `a`
+/// value repeated at a `b` time is held from that time, so it can outlast
+/// `a`'s own hold.
 struct LatestMerge<'a> {
     a: Held<'a>,
     b: Held<'a>,
