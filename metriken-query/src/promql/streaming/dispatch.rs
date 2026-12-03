@@ -1045,8 +1045,9 @@ where
 }
 
 /// `and`, `or` and `unless` between two series sets; see [`matrix_set_op`].
-/// The result carries the left side's metric name, except under `or`, where
-/// it keeps one only if the right side has the same name.
+/// `and` and `unless` give the left side's metric name. `or` gives each
+/// series its own side's name: as the set's name when both sides have the
+/// same one, else as each series' `__name__` label.
 fn build_set_op<'a, 'expr>(
     ctx: &'a Ctx<'a>,
     bin: &'expr parser::BinaryExpr,
@@ -1074,20 +1075,25 @@ where
                 metric_name: right_name,
                 ..
             },
-        ) => Ok(Built::Series {
-            series: matrix_set_op(
-                left,
-                right,
-                op,
-                spec,
-                Join::for_mode(ctx.rate_mode, ctx.raw_hold_ns),
-            ),
-            metric_name: match op {
-                SetOp::Or if left_name != right_name => None,
-                _ => left_name,
-            },
-            metric_name_for_error: None,
-        }),
+        ) => {
+            let names_differ = op == SetOp::Or && left_name != right_name;
+            let (left, right) = if names_differ {
+                (with_name(left, left_name), with_name(right, right_name))
+            } else {
+                (left, right)
+            };
+            Ok(Built::Series {
+                series: matrix_set_op(
+                    left,
+                    right,
+                    op,
+                    spec,
+                    Join::for_mode(ctx.rate_mode, ctx.raw_hold_ns),
+                ),
+                metric_name: if names_differ { None } else { left_name },
+                metric_name_for_error: None,
+            })
+        }
         (Built::Scalar(_), _) | (_, Built::Scalar(_)) => Err(QueryError::Unsupported(
             "set operator not allowed in binary scalar expression".to_string(),
         )),
@@ -1095,6 +1101,34 @@ where
             "set operator against a histogram_quantile result not supported".to_string(),
         )),
     }
+}
+
+/// `series` with `name`, if any, as each series' `__name__` label.
+fn with_name<'a>(series: SeriesSet<'a>, name: Option<&str>) -> SeriesSet<'a> {
+    let Some(name) = name else {
+        return series;
+    };
+    series
+        .into_iter()
+        .map(|mut ls| {
+            ls.labels
+                .inner
+                .insert("__name__".to_string(), name.to_string());
+            ls
+        })
+        .collect()
+}
+
+/// `series` without a `__name__` label; [`with_name`] gives one to the
+/// series of an `or` whose sides have different names.
+fn without_name(series: SeriesSet<'_>) -> SeriesSet<'_> {
+    series
+        .into_iter()
+        .map(|mut ls| {
+            ls.labels.inner.remove("__name__");
+            ls
+        })
+        .collect()
 }
 
 fn build_binary<'a, 'expr>(
@@ -1147,6 +1181,13 @@ where
     // own, without one. Between vectors the name is the many side's under
     // `group_right`, as the labels are, and the left side's otherwise.
     let keep_name = |name: Option<&'a str>| if op.is_filter() { name } else { None };
+    let keep_labels = |series: SeriesSet<'a>| {
+        if op.is_filter() {
+            series
+        } else {
+            without_name(series)
+        }
+    };
     let raw = matches!(ctx.rate_mode, RateMode::Raw);
     match (lhs, rhs) {
         (
@@ -1157,7 +1198,7 @@ where
             },
             Built::Scalar(s),
         ) => Ok(Built::Series {
-            series: matrix_scalar_op(series, op, s, false, raw),
+            series: keep_labels(matrix_scalar_op(series, op, s, false, raw)),
             metric_name: keep_name(metric_name),
             metric_name_for_error: None,
         }),
@@ -1169,7 +1210,7 @@ where
                 ..
             },
         ) => Ok(Built::Series {
-            series: matrix_scalar_op(series, op, s, true, raw),
+            series: keep_labels(matrix_scalar_op(series, op, s, true, raw)),
             metric_name: keep_name(metric_name),
             metric_name_for_error: None,
         }),
@@ -1185,7 +1226,7 @@ where
                 ..
             },
         ) => Ok(Built::Series {
-            series: match grouped {
+            series: keep_labels(match grouped {
                 None => matrix_matrix_op(
                     left_series,
                     right_series,
@@ -1205,7 +1246,7 @@ where
                     Join::for_mode(ctx.rate_mode, ctx.raw_hold_ns),
                     ctx.start_ns,
                 )?,
-            },
+            }),
             metric_name: keep_name(match grouped {
                 Some((OneSide::Left, _)) => right_name,
                 _ => left_name,

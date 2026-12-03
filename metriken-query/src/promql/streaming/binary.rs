@@ -882,20 +882,62 @@ pub fn matrix_matrix_op<'a>(
     Ok(out)
 }
 
-/// A series' points for the steps they have a value at; a timing point is not
-/// one.
-fn value_times(points: &[Point]) -> impl Iterator<Item = u64> + '_ {
-    points.iter().filter(|p| !p.timing).map(|p| p.t)
+/// The series of one match key on one side, read into memory: they decide
+/// which points of the other side's series of that key are kept.
+#[derive(Default)]
+struct KeyPoints {
+    /// The timestamps at which some series has a value (timing points
+    /// excluded).
+    times: HashSet<u64>,
+    /// Each series' points, for [`Join::Latest`].
+    series: Vec<Rc<Vec<Point>>>,
 }
 
-/// A series filtered by the timestamps another set has points at: it keeps a
-/// point at `t` when `present` holds `t` exactly if `keep_when_present`. In
-/// raw mode (`timing_on_drop`) a dropped point leaves a timing point, so a
-/// join of the result does not hold the point before across it, and a timing
-/// point of the series passes on.
+/// Whether the series of one key have a value at a timestamp: under
+/// [`Join::Exact`] a point at that timestamp, under [`Join::Latest`] a point
+/// held to it ([`Held`]). Timestamps are asked in increasing order.
+enum Presence<'a> {
+    Exact(Rc<KeyPoints>),
+    Held(Vec<Held<'a>>),
+}
+
+impl<'a> Presence<'a> {
+    fn new(points: Rc<KeyPoints>, join: Join) -> Self {
+        match join {
+            Join::Exact => Presence::Exact(points),
+            Join::Latest(hold) => Presence::Held(
+                points
+                    .series
+                    .iter()
+                    .map(|s| {
+                        let s = Rc::clone(s);
+                        let iter: PointIter<'a> = Box::new((0..s.len()).map(move |i| s[i]));
+                        Held::new(iter, hold)
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    fn has_value_at(&mut self, t: u64) -> bool {
+        match self {
+            Presence::Exact(points) => points.times.contains(&t),
+            Presence::Held(series) => series.iter_mut().any(|h| {
+                h.advance_to(t);
+                h.at(t).is_some()
+            }),
+        }
+    }
+}
+
+/// A series filtered by the other side's series of its key: a point is kept
+/// when `present.has_value_at(t) == keep_when_present`, and `present` of
+/// `None` has a value nowhere. In raw mode (`timing_on_drop`) a dropped
+/// point leaves a timing point, so a join of the result does not hold the
+/// point before across it, and a timing point of the series passes on.
 struct SetFilter<'a> {
     upstream: PointIter<'a>,
-    present: Option<Rc<HashSet<u64>>>,
+    present: Option<Presence<'a>>,
     keep_when_present: bool,
     timing_on_drop: bool,
 }
@@ -911,7 +953,7 @@ impl Iterator for SetFilter<'_> {
                 }
                 continue;
             }
-            let found = self.present.as_ref().is_some_and(|set| set.contains(&p.t));
+            let found = self.present.as_mut().is_some_and(|s| s.has_value_at(p.t));
             if found == self.keep_when_present {
                 return Some(p);
             }
@@ -923,52 +965,73 @@ impl Iterator for SetFilter<'_> {
     }
 }
 
-/// The steps with a value, per match key, over every series of `set` whose
-/// key `wanted` selects; the series are read, and put back with their points.
+/// Two series' points in timestamp order, `a`'s first at a shared timestamp.
+struct MergeByTime<'a> {
+    a: std::iter::Peekable<PointIter<'a>>,
+    b: std::iter::Peekable<PointIter<'a>>,
+}
+
+impl Iterator for MergeByTime<'_> {
+    type Item = Point;
+
+    fn next(&mut self) -> Option<Point> {
+        match (self.a.peek(), self.b.peek()) {
+            (Some(x), Some(y)) if y.t < x.t => self.b.next(),
+            (Some(_), _) => self.a.next(),
+            (None, _) => self.b.next(),
+        }
+    }
+}
+
+/// The series of `set` whose key `wanted` selects, read into memory per key;
+/// every series is returned, those read with their points.
 #[allow(clippy::type_complexity)]
-fn times_by_key<'a>(
+fn points_by_key<'a>(
     set: Keyed<'a>,
     wanted: impl Fn(&BTreeMap<String, String>) -> bool,
-) -> (
-    Vec<(BTreeMap<String, String>, LabeledSeries<'a>)>,
-    HashMap<BTreeMap<String, String>, Rc<HashSet<u64>>>,
-) {
-    let mut times: HashMap<BTreeMap<String, String>, HashSet<u64>> = HashMap::new();
+) -> (Keyed<'a>, HashMap<BTreeMap<String, String>, Rc<KeyPoints>>) {
+    let mut by_key: HashMap<BTreeMap<String, String>, KeyPoints> = HashMap::new();
     let mut out = Vec::with_capacity(set.len());
     for (key, ls) in set {
         if !wanted(&key) {
             out.push((key, ls));
             continue;
         }
-        let points: Vec<Point> = ls.iter.collect();
-        times
-            .entry(key.clone())
-            .or_default()
-            .extend(value_times(&points));
-        out.push((key, LabeledSeries::new(ls.labels, points.into_iter())));
+        let points: Rc<Vec<Point>> = Rc::new(ls.iter.collect());
+        let entry = by_key.entry(key.clone()).or_default();
+        entry
+            .times
+            .extend(points.iter().filter(|p| !p.timing).map(|p| p.t));
+        entry.series.push(Rc::clone(&points));
+        let iter = (0..points.len()).map(move |i| points[i]);
+        out.push((key, LabeledSeries::new(ls.labels, iter)));
     }
     (
         out,
-        times.into_iter().map(|(k, v)| (k, Rc::new(v))).collect(),
+        by_key.into_iter().map(|(k, v)| (k, Rc::new(v))).collect(),
     )
 }
 
 /// `left OP right` for the set operators, matching series by the
-/// `spec`-derived key. The result has the left series' labels, and the
-/// match is many-to-many: a left series is checked against every right
-/// series of its key, point by point.
+/// `spec`-derived key. The match is many-to-many: a left series is checked
+/// against every right series of its key, point by point.
 ///
-/// * `and` keeps a left point where some right series of its key has a point
-///   at that step.
+/// * `and` keeps a left point where some right series of its key has a value
+///   at that timestamp.
 /// * `unless` keeps it where none does.
-/// * `or` gives the left series, and the points of the right series at
-///   steps where no left series of their key has a point.
+/// * `or` gives every left series, and the points of each right series at
+///   timestamps where no left series of its key has a value. A right series
+///   with the same labels as a left series is merged into it.
 ///
-/// Points are matched by exact timestamp, under either join. Under raw
-/// timing a point left out leaves a timing point. The series of the other
-/// side that decide a key are read into memory, the whole series; an
-/// `and` or `unless` with no right series of a key does not read the left
-/// series of it.
+/// `and` and `unless` give the left series' labels; `or` gives each series
+/// its own. Under [`Join::Exact`] a series has a value at the timestamps of
+/// its points; under [`Join::Latest`] at those its points are held to
+/// ([`Held`]), and a point left out leaves a timing point.
+///
+/// For `and` and `unless` the right series of keys a left series has are
+/// read into memory, and the left series are streamed. For `or` the left
+/// series of keys a right series has are read into memory, and the right
+/// series are streamed.
 pub fn matrix_set_op<'a>(
     left_set: SeriesSet<'a>,
     right_set: SeriesSet<'a>,
@@ -979,13 +1042,16 @@ pub fn matrix_set_op<'a>(
     let timing_on_drop = matches!(join, Join::Latest(_));
     let left = keyed(left_set, spec);
     let right = keyed(right_set, spec);
+    let keys = |set: &Keyed<'a>| -> HashSet<BTreeMap<String, String>> {
+        set.iter().map(|(k, _)| k.clone()).collect()
+    };
     let filter =
-        |ls: LabeledSeries<'a>, present: Option<Rc<HashSet<u64>>>, keep_when_present: bool| {
+        |ls: LabeledSeries<'a>, present: Option<&Rc<KeyPoints>>, keep_when_present: bool| {
             LabeledSeries::new(
                 ls.labels,
                 SetFilter {
                     upstream: ls.iter,
-                    present,
+                    present: present.map(|p| Presence::new(Rc::clone(p), join)),
                     keep_when_present,
                     timing_on_drop,
                 },
@@ -993,24 +1059,40 @@ pub fn matrix_set_op<'a>(
         };
     match op {
         SetOp::And | SetOp::Unless => {
-            let (right, present) = times_by_key(right, |_| true);
+            let left_keys = keys(&left);
+            let (right, present) = points_by_key(right, |k| left_keys.contains(k));
             drop(right);
             left.into_iter()
-                .map(|(key, ls)| filter(ls, present.get(&key).cloned(), op == SetOp::And))
+                .map(|(key, ls)| filter(ls, present.get(&key), op == SetOp::And))
                 .collect()
         }
         SetOp::Or => {
-            let right_keys: HashSet<BTreeMap<String, String>> =
-                right.iter().map(|(k, _)| k.clone()).collect();
-            let left_keys: HashSet<BTreeMap<String, String>> =
-                left.iter().map(|(k, _)| k.clone()).collect();
-            let (left, present) = times_by_key(left, |k| right_keys.contains(k));
+            let right_keys = keys(&right);
+            let (left, present) = points_by_key(left, |k| right_keys.contains(k));
             let mut out: SeriesSet<'a> = left.into_iter().map(|(_, ls)| ls).collect();
+            let by_labels: HashMap<Labels, usize> = out
+                .iter()
+                .enumerate()
+                .map(|(i, ls)| (ls.labels.clone(), i))
+                .collect();
             for (key, ls) in right {
-                if left_keys.contains(&key) {
-                    out.push(filter(ls, present.get(&key).cloned(), false));
+                let ls = if present.contains_key(&key) {
+                    filter(ls, present.get(&key), false)
                 } else {
-                    out.push(ls);
+                    ls
+                };
+                match by_labels.get(&ls.labels) {
+                    // The left series has its own points to measure a hold
+                    // from, so the right series' timing points are left out.
+                    Some(&i) => {
+                        let a = std::mem::replace(&mut out[i].iter, Box::new(std::iter::empty()));
+                        let b: PointIter<'a> = Box::new(ls.iter.filter(|p| !p.timing));
+                        out[i].iter = Box::new(MergeByTime {
+                            a: a.peekable(),
+                            b: b.peekable(),
+                        });
+                    }
+                    None => out.push(ls),
                 }
             }
             out
