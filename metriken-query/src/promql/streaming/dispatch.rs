@@ -41,8 +41,8 @@ use crate::promql::streaming::{
     aggregate, braces, collect_to_matrix, count_values, distinct_label_sets, interval_binop,
     matrix_grouped_op, matrix_matrix_op, matrix_scalar_op, matrix_set_op, select_k, AggOp,
     AtPoints, BinOp, CounterGridRate, CounterPairwiseRate, GaugeDeriv, GaugeIdelta, GaugeOverTime,
-    GaugeStepGrid, GroupBy, Join, LabeledSeries, MatchSpec, OneSide, OverTime, Pick, Reducer,
-    SeriesSet, SetOp,
+    GaugeStepGrid, GroupBy, Join, LabeledSeries, MatchSpec, OneSide, OverTime, Pick, Point,
+    Reducer, SeriesSet, SetOp,
 };
 use crate::promql::Selection;
 use crate::promql::{nothing_read, MatrixSample, MetricKind, QueryError, QueryResult};
@@ -91,8 +91,28 @@ pub fn try_streaming(
             result: (start, v),
             notices: Vec::new(),
         },
+        // An instant query gives a scalar, as Prometheus does; a range one
+        // gives the scalar's values as one series without labels.
+        Built::ScalarAt(points) if opts.instant => QueryResult::Scalar {
+            result: points
+                .last()
+                .map_or((start, f64::NAN), |p| (p.t as f64 / 1e9, p.v)),
+            notices: Vec::new(),
+        },
+        Built::ScalarAt(points) => QueryResult::Matrix {
+            result: collect_to_matrix(clip_raw(&ctx, scalar_series(points)), None),
+            notices: Vec::new(),
+        },
     };
     Ok(result)
+}
+
+/// A [`Built::ScalarAt`]'s points as one series without labels.
+fn scalar_series<'a>(points: Vec<Point>) -> SeriesSet<'a> {
+    vec![LabeledSeries::new(
+        crate::labels::Labels::default(),
+        points.into_iter(),
+    )]
 }
 
 /// The evaluation context for `[start, end]` at `step`.
@@ -458,6 +478,18 @@ pub(crate) fn try_streaming_display(
         }
         Built::Scalar(v) => crate::DisplayResult::Scalar {
             result: (start, v),
+            notices: Vec::new(),
+        },
+        Built::ScalarAt(points) => crate::DisplayResult::Series {
+            result: super::collect_to_display(
+                clip_raw(&ctx, scalar_series(points)),
+                None,
+                start,
+                end,
+                step,
+                display,
+            ),
+            budget: display.budget as u32,
             notices: Vec::new(),
         },
     };
@@ -956,6 +988,11 @@ enum Built<'a> {
         metric_name_for_error: Option<String>,
     },
     Scalar(f64),
+    /// A scalar with a value of its own at each evaluation time (`scalar(v)`,
+    /// `time()`), in time order, without timing points. In grid mode it has
+    /// a point at every evaluation time ([`eval_times`]); in raw mode, also
+    /// at the times of the points it was computed from.
+    ScalarAt(Vec<Point>),
     Materialized {
         result: Vec<MatrixSample>,
         name: String,
@@ -1254,9 +1291,11 @@ where
             },
             metric_name_for_error: None,
         }),
-        (Built::Scalar(_), _) | (_, Built::Scalar(_)) => Err(QueryError::Unsupported(
-            "set operator not allowed in binary scalar expression".to_string(),
-        )),
+        (Built::Scalar(_) | Built::ScalarAt(_), _) | (_, Built::Scalar(_) | Built::ScalarAt(_)) => {
+            Err(QueryError::Unsupported(
+                "set operator not allowed in binary scalar expression".to_string(),
+            ))
+        }
         _ => Err(QueryError::Unsupported(
             "set operator against a histogram_quantile result not supported".to_string(),
         )),
@@ -1380,6 +1419,53 @@ where
         }),
         (Built::Scalar(a), Built::Scalar(b)) => {
             Ok(Built::Scalar(op.apply(a, b).unwrap_or(f64::NAN)))
+        }
+        (
+            Built::Series {
+                series,
+                metric_name,
+                ..
+            },
+            Built::ScalarAt(s),
+        ) => Ok(Built::Series {
+            series: series_scalar_at_op(ctx, series, op, s, false),
+            metric_name: keep_name(metric_name),
+            metric_name_for_error: None,
+        }),
+        (
+            Built::ScalarAt(s),
+            Built::Series {
+                series,
+                metric_name,
+                ..
+            },
+        ) => Ok(Built::Series {
+            series: series_scalar_at_op(ctx, series, op, s, true),
+            metric_name: keep_name(metric_name),
+            metric_name_for_error: None,
+        }),
+        (Built::ScalarAt(a), Built::Scalar(b)) => Ok(Built::ScalarAt(
+            a.into_iter()
+                .map(|p| Point::at(p.t, scalar_apply(op, p.v, b)))
+                .collect(),
+        )),
+        (Built::Scalar(a), Built::ScalarAt(b)) => Ok(Built::ScalarAt(
+            b.into_iter()
+                .map(|p| Point::at(p.t, scalar_apply(op, a, p.v)))
+                .collect(),
+        )),
+        // At the times either has, where both have a value.
+        (Built::ScalarAt(a), Built::ScalarAt(b)) => {
+            let mut times: Vec<u64> = a.iter().chain(&b).map(|p| p.t).collect();
+            times.sort_unstable();
+            times.dedup();
+            let at = |points: &[Point], t| scalar_at(points, t, ctx.rate_mode, ctx.raw_hold_ns);
+            Ok(Built::ScalarAt(
+                times
+                    .into_iter()
+                    .filter_map(|t| Some(Point::at(t, scalar_apply(op, at(&a, t)?, at(&b, t)?))))
+                    .collect(),
+            ))
         }
         // A materialized histogram result (e.g. histogram_quantile) against a
         // scalar — the ns→s unit conversion the latency panels use. Scale the
@@ -1702,7 +1788,7 @@ where
                     (labels, ts, vs, fs)
                 })
                 .collect(),
-            Built::Scalar(_) => {
+            Built::Scalar(_) | Built::ScalarAt(_) => {
                 return Err(QueryError::Unsupported(
                     "a subquery of a scalar is not supported".to_string(),
                 ))
@@ -1813,8 +1899,20 @@ fn build_call<'a, 'expr>(
 where
     'expr: 'a,
 {
-    if call.func.name == "histogram_quantile" {
-        return build_histogram_quantile(ctx, call);
+    match call.func.name {
+        "histogram_quantile" => return build_histogram_quantile(ctx, call),
+        "scalar" => return build_scalar(ctx, call),
+        "vector" => return build_vector(ctx, call),
+        "absent" => return build_absent(ctx, call),
+        "time" => {
+            return Ok(Built::ScalarAt(
+                eval_times(ctx)
+                    .into_iter()
+                    .map(|t| Point::at(t, t as f64 / 1e9))
+                    .collect(),
+            ))
+        }
+        _ => {}
     }
     if call.func.name == "label_replace" {
         return build_label_replace(ctx, call);
@@ -2133,6 +2231,282 @@ where
     }
 }
 
+/// The evaluation times of the range: the explicit evaluation timestamps in
+/// it when there are any, else `start + k·step`. Empty for a step of 0, as
+/// a producer's grid is ([`super::gauge::Placement`]).
+fn eval_times(ctx: &Ctx<'_>) -> Vec<u64> {
+    if let Some(points) = &ctx.eval_timestamps {
+        return points
+            .iter()
+            .copied()
+            .filter(|t| (ctx.start_ns..=ctx.end_ns).contains(t))
+            .collect();
+    }
+    if ctx.step_ns == 0 || ctx.start_ns > ctx.end_ns {
+        return Vec::new();
+    }
+    let mut times = Vec::new();
+    let mut t = ctx.start_ns;
+    while t <= ctx.end_ns {
+        times.push(t);
+        let Some(next) = t.checked_add(ctx.step_ns) else {
+            break;
+        };
+        t = next;
+    }
+    times
+}
+
+/// The value at `t` of a [`Built::ScalarAt`]'s `points`: in grid mode the
+/// point at `t`, in raw mode the latest point at or before `t`, no more
+/// than `hold_ns` before it.
+fn scalar_at(points: &[Point], t: u64, rate_mode: RateMode, hold_ns: u64) -> Option<f64> {
+    let i = points.partition_point(|p| p.t <= t).checked_sub(1)?;
+    let p = points[i];
+    let found = match rate_mode {
+        RateMode::Grid => p.t == t,
+        RateMode::Raw => t - p.t <= hold_ns,
+    };
+    found.then_some(p.v)
+}
+
+/// `op` between two scalars, as Prometheus computes it: a division by zero
+/// is ±Inf or NaN, and a comparison (always with `bool`) is 1 or 0.
+fn scalar_apply(op: BinOp, a: f64, b: f64) -> f64 {
+    match op {
+        BinOp::Div => a / b,
+        _ => op.apply(a, b).unwrap_or(f64::NAN),
+    }
+}
+
+/// The one argument of `call`, unwrapped of parentheses.
+fn only_arg(call: &parser::Call) -> Option<&Expr> {
+    let [arg] = call.args.args.as_slice() else {
+        return None;
+    };
+    let mut arg: &Expr = arg;
+    while let Expr::Paren(p) = arg {
+        arg = &p.expr;
+    }
+    Some(arg)
+}
+
+/// `scalar(v)`: at each evaluation time, the value of `v`'s series when it
+/// has exactly one with a point there, and NaN otherwise (no series, or more
+/// than one). In raw mode the series are joined as an aggregation joins
+/// them ([`Join::Latest`]), and an evaluation time with no point of `v`
+/// within the hold bound before it is NaN.
+fn build_scalar<'a, 'expr>(
+    ctx: &'a Ctx<'a>,
+    call: &'expr parser::Call,
+) -> Result<Built<'a>, QueryError>
+where
+    'expr: 'a,
+{
+    let unsupported = || {
+        QueryError::Unsupported(
+            "scalar takes one series-valued argument other than histogram_quantile, as in \
+             scalar(sum(x))"
+                .to_string(),
+        )
+    };
+    let arg = only_arg(call).ok_or_else(unsupported)?;
+    let Built::Series { series, .. } = build(ctx, arg)? else {
+        return Err(unsupported());
+    };
+    // Read once and joined twice: the count says where there is one series,
+    // the sum is its value there.
+    let read: Vec<(crate::labels::Labels, Vec<Point>)> = series
+        .into_iter()
+        .map(|ls| (ls.labels, ls.iter.collect()))
+        .collect();
+    let join = Join::for_mode(ctx.rate_mode, ctx.raw_hold_ns);
+    let joined = |op: AggOp| -> Vec<Point> {
+        let copy: SeriesSet<'_> = read
+            .iter()
+            .map(|(labels, points)| LabeledSeries::new(labels.clone(), points.clone().into_iter()))
+            .collect();
+        aggregate(copy, Reducer::Agg(op), GroupBy::Include(&[]), join)
+            .into_iter()
+            .flat_map(|ls| ls.iter.filter(|p| !p.timing).collect::<Vec<_>>())
+            .collect()
+    };
+    let counts: std::collections::HashMap<u64, f64> = joined(AggOp::Count)
+        .into_iter()
+        .map(|p| (p.t, p.v))
+        .collect();
+    let mut out: std::collections::BTreeMap<u64, Point> = joined(AggOp::Sum)
+        .into_iter()
+        .map(|p| match counts.get(&p.t) {
+            Some(n) if *n == 1.0 => (p.t, p),
+            _ => (p.t, Point::at(p.t, f64::NAN)),
+        })
+        .collect();
+    let empty: Vec<u64> = eval_times(ctx)
+        .into_iter()
+        .filter(|&t| match ctx.rate_mode {
+            RateMode::Grid => !out.contains_key(&t),
+            RateMode::Raw => out
+                .range(t.saturating_sub(ctx.raw_hold_ns)..=t)
+                .next()
+                .is_none(),
+        })
+        .collect();
+    for t in empty {
+        out.insert(t, Point::at(t, f64::NAN));
+    }
+    Ok(Built::ScalarAt(out.into_values().collect()))
+}
+
+/// `vector(s)`: one series without labels holding `s` at each evaluation
+/// time.
+fn build_vector<'a, 'expr>(
+    ctx: &'a Ctx<'a>,
+    call: &'expr parser::Call,
+) -> Result<Built<'a>, QueryError>
+where
+    'expr: 'a,
+{
+    let points = match only_arg(call).map(|arg| build(ctx, arg)).transpose()? {
+        Some(Built::Scalar(v)) => eval_times(ctx)
+            .into_iter()
+            .map(|t| Point::at(t, v))
+            .collect(),
+        Some(Built::ScalarAt(points)) => points,
+        _ => {
+            return Err(QueryError::Unsupported(
+                "vector takes one scalar argument, as in vector(1) or vector(time())".to_string(),
+            ))
+        }
+    };
+    Ok(Built::Series {
+        series: vec![LabeledSeries::new(
+            crate::labels::Labels::default(),
+            points.into_iter(),
+        )],
+        metric_name: None,
+        metric_name_for_error: None,
+    })
+}
+
+/// `absent(v)`: 1 at each evaluation time where `v` has no point (in raw
+/// mode, none within the hold bound before it), as one series. Its labels
+/// are, as in Prometheus, the equality matchers of `v` when `v` is a
+/// selector, without `__name__` and without a label matched equal twice;
+/// otherwise it has none. A selector naming a metric the source does not
+/// hold is an error, as it is outside `absent`.
+fn build_absent<'a, 'expr>(
+    ctx: &'a Ctx<'a>,
+    call: &'expr parser::Call,
+) -> Result<Built<'a>, QueryError>
+where
+    'expr: 'a,
+{
+    let unsupported = || {
+        QueryError::Unsupported(
+            "absent takes one series-valued argument other than histogram_quantile, as in \
+             absent(x{id=\"0\"})"
+                .to_string(),
+        )
+    };
+    let arg = only_arg(call).ok_or_else(unsupported)?;
+    let Built::Series {
+        series,
+        metric_name_for_error,
+        ..
+    } = build(ctx, arg)?
+    else {
+        return Err(unsupported());
+    };
+    if let Some(name) = &metric_name_for_error {
+        held_somewhere(ctx.source, name)?;
+    }
+    let mut present: Vec<u64> = series
+        .into_iter()
+        .flat_map(|ls| ls.iter.filter(|p| !p.timing).map(|p| p.t))
+        .collect();
+    present.sort_unstable();
+    present.dedup();
+    let points: Vec<Point> = eval_times(ctx)
+        .into_iter()
+        .filter(|&t| {
+            let after = present.partition_point(|&p| p <= t);
+            let latest = after.checked_sub(1).map(|i| present[i]);
+            !match ctx.rate_mode {
+                RateMode::Grid => latest == Some(t),
+                RateMode::Raw => latest.is_some_and(|p| t - p <= ctx.raw_hold_ns),
+            }
+        })
+        .map(|t| Point::at(t, 1.0))
+        .collect();
+    let mut labels = crate::labels::Labels::default();
+    if let Expr::VectorSelector(sel) = arg {
+        if sel.matchers.or_matchers.is_empty() {
+            let mut twice: Vec<&str> = Vec::new();
+            for m in &sel.matchers.matchers {
+                if m.op != promql_parser::label::MatchOp::Equal || m.name == "__name__" {
+                    continue;
+                }
+                if labels
+                    .inner
+                    .insert(m.name.clone(), m.value.clone())
+                    .is_some()
+                {
+                    twice.push(&m.name);
+                }
+            }
+            for name in twice {
+                labels.inner.remove(name);
+            }
+        }
+    }
+    let series = match points.is_empty() {
+        true => Vec::new(),
+        false => vec![LabeledSeries::new(labels, points.into_iter())],
+    };
+    Ok(Built::Series {
+        series,
+        metric_name: None,
+        metric_name_for_error: None,
+    })
+}
+
+/// `series OP scalar` (or `scalar OP series` if `scalar_first`) for a scalar
+/// with a value at each time ([`Built::ScalarAt`]): each point against the
+/// scalar's value at its time ([`scalar_at`]). A point with no scalar value
+/// at its time is dropped, and in raw mode, as a point the op drops, leaves
+/// a timing point.
+fn series_scalar_at_op<'a>(
+    ctx: &Ctx<'_>,
+    series: SeriesSet<'a>,
+    op: BinOp,
+    scalar: Vec<Point>,
+    scalar_first: bool,
+) -> SeriesSet<'a> {
+    let scalar: std::sync::Arc<[Point]> = scalar.into();
+    let (rate_mode, hold_ns) = (ctx.rate_mode, ctx.raw_hold_ns);
+    let raw = matches!(rate_mode, RateMode::Raw);
+    series
+        .into_iter()
+        .map(|ls| {
+            let scalar = scalar.clone();
+            let iter = ls.iter.filter_map(move |p| {
+                if p.timing {
+                    return Some(p);
+                }
+                let out = scalar_at(&scalar, p.t, rate_mode, hold_ns)
+                    .and_then(|s| super::binary::scalar_point(p, op, s, scalar_first));
+                match out {
+                    Some(q) => Some(q),
+                    None if raw => Some(Point::timing_at(p.t)),
+                    None => None,
+                }
+            });
+            LabeledSeries::new(ls.labels, iter)
+        })
+        .collect()
+}
+
 /// `histogram_quantile(q, metric{matchers})` — single-quantile case
 /// of the histogram quantile pipeline.
 fn build_histogram_quantile<'a, 'expr>(
@@ -2407,7 +2781,7 @@ where
                 .into_iter()
                 .map(|ls| (ls.labels, ls.iter.collect()))
                 .collect(),
-            Built::Scalar(_) | Built::Materialized { .. } => Vec::new(),
+            Built::Scalar(_) | Built::ScalarAt(_) | Built::Materialized { .. } => Vec::new(),
         }
     };
     let mut out: Vec<(crate::labels::Labels, Vec<super::Point>)> = Vec::new();
