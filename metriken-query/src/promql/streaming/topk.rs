@@ -22,9 +22,9 @@
 //! aggregation's groups do. State is one peeked point per input series plus
 //! the selected points that have been computed and not yet read. A consumer
 //! that reads one output series to its end before the next buffers every
-//! other live series' selected points meanwhile: at most `k` points per
-//! group per timestamp, so `O(k × groups × steps)` points, whatever the
-//! number of input series.
+//! other live series' selected points meanwhile: at most
+//! `min(k × groups, series)` points per timestamp, so
+//! `O(min(k × groups, series) × steps)` points.
 //!
 //! Under [`Join::Latest`] (raw mode, where series are read at their own
 //! sample times) the candidates at `t` are the series holding a value at `t`

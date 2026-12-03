@@ -37,8 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   steps where it was selected, and a chart can show more than `k` series in
   total. The output series keep their labels and `__name__`. NaN is selected
   after every number; equal values go to the smaller label set. `k` is a
-  number or arithmetic on numbers, and below 1 selects nothing. Before, both
-  failed with `aggregation operator not supported`.
+  number or arithmetic on numbers, and below 1 selects nothing. Over
+  `histogram_quantile` they are not supported yet and return an error.
+  Before, both failed with `aggregation operator not supported`.
 - **Added:** the PromQL aggregations `group`, `stddev`, `stdvar`,
   `quantile(φ, v)` and `count_values("label", v)`, with `by` and `without`.
   `stddev` and `stdvar` are the population figures, computed as
