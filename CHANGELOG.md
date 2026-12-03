@@ -39,6 +39,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after every number; equal values go to the smaller label set. `k` is a
   number or arithmetic on numbers, and below 1 selects nothing. Before, both
   failed with `aggregation operator not supported`.
+- **Added:** the PromQL aggregations `group`, `stddev`, `stdvar`,
+  `quantile(φ, v)` and `count_values("label", v)`, with `by` and `without`.
+  `stddev` and `stdvar` are the population figures, computed as
+  `stddev_over_time` computes them (Welford's method with compensated sums),
+  so equal values give exactly 0. `quantile` interpolates as
+  `quantile_over_time` does, and a φ outside [0, 1] gives ±Inf. `φ` is a
+  number or arithmetic on numbers. `count_values` labels each value as
+  Prometheus writes it (`2.5`, `+Inf`, `NaN`). Before, each failed with
+  `aggregation operator not supported`.
 
 ### metriken-query 0.52.2
 
