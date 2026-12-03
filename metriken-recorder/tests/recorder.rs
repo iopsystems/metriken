@@ -1486,9 +1486,9 @@ async fn a_local_source_is_recorded_with_its_identity() {
     );
 }
 
-/// A local source whose every pass is a V2 snapshot naming counter `x` of
-/// sampler `dup` twice: two cells for one column in one row, which the
-/// encoder cannot write into a segment.
+/// A local source whose every pass is a snapshot of one group `dup/x`
+/// listing counter `x` twice in its schema: two cells for one column in one
+/// row, which the encoder cannot write into a segment.
 struct Duplicating {
     anchor: u64,
     n: u64,
@@ -1500,27 +1500,42 @@ impl LocalSource for Duplicating {
     }
 
     fn pass(&mut self) -> Option<(metriken_model::Snapshot, Stamp)> {
-        use metriken_model::{Counter, Snapshot, SnapshotV2};
+        use metriken_model::{GroupSchema, GroupSnapshot, MetricDesc, Snapshot, SnapshotV3};
         self.n += 1;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos() as u64;
-        let metadata: std::collections::HashMap<String, String> =
-            [("sampler".to_string(), "dup".to_string())].into();
-        let counters = vec![
-            Counter::new("x".into(), self.n, metadata.clone()),
-            Counter::new("x".into(), self.n + 1, metadata),
-        ];
+        let desc = MetricDesc {
+            name: "x".into(),
+            metadata: [("metric".to_string(), "x".to_string())].into(),
+        };
+        let schema = GroupSchema {
+            counters: vec![desc.clone(), desc],
+            gauges: Vec::new(),
+            histograms: Vec::new(),
+            gauge_histograms: Vec::new(),
+            float_counters: Vec::new(),
+            float_gauges: Vec::new(),
+        };
+        let group = GroupSnapshot {
+            name: "dup/x".to_string(),
+            schema_hash: schema.hash(),
+            schema: Some(Arc::new(schema)),
+            window: Some(metriken_types::Window::new(now - 1000, now)),
+            counters: vec![Some(self.n), Some(self.n + 1)],
+            gauges: Vec::new(),
+            histograms: Vec::new(),
+            gauge_histograms: Vec::new(),
+            float_counters: Vec::new(),
+            float_gauges: Vec::new(),
+        };
         Some((
-            Snapshot::V2(SnapshotV2 {
+            Snapshot::V3(SnapshotV3 {
                 systemtime: std::time::SystemTime::now(),
                 duration: Duration::ZERO,
                 metadata: Default::default(),
-                counters,
-                gauges: Vec::new(),
-                histograms: Vec::new(),
-                gauge_histograms: Vec::new(),
+                groups: vec![group],
             }),
             Stamp {
                 ts: now,
@@ -1607,7 +1622,7 @@ async fn a_source_whose_rows_cannot_be_sealed_stops_and_the_others_record_on() {
     let good = &recordings(&path, "self/latency")["self"];
     assert!(good.rows >= good_passes, "{good:?}");
     assert!(good.complete);
-    let bad = &recordings(&path, "dup")["dup"];
+    let bad = &recordings(&path, "dup/x")["dup"];
     assert_eq!(bad.rows, 0, "the unsealable table is removed: {bad:?}");
     assert!(bad.complete);
     // A reader opens both sources: no row it cannot decode is left.
@@ -1657,7 +1672,7 @@ async fn a_source_whose_rows_cannot_be_sealed_at_finish_is_dropped_there() {
     }
     assert_eq!(reported, [SourceId(1)]);
     assert!(recordings(&path, "self/latency")["self"].complete);
-    assert_eq!(recordings(&path, "dup")["dup"].rows, 0);
+    assert_eq!(recordings(&path, "dup/x")["dup"].rows, 0);
 }
 
 /// The events up to the first `NoneRecording`, then for `after` more, or a
@@ -1754,7 +1769,7 @@ async fn a_recording_whose_every_source_failed_finishes() {
     while let Some(event) = rx.recv().await {
         assert!(!matches!(event, Event::Failed { .. }), "{event:?}");
     }
-    assert!(recordings(&path, "dup")["dup"].complete);
+    assert!(recordings(&path, "dup/x")["dup"].complete);
     assert_eq!(readable(&path), 1);
 }
 
@@ -1791,7 +1806,7 @@ async fn a_recording_whose_only_source_fails_at_finish_finishes() {
         panic!("SourceFailed alone: {seen:?}");
     };
     assert_eq!(*source, SourceId(0));
-    assert!(recordings(&path, "dup")["dup"].complete);
+    assert!(recordings(&path, "dup/x")["dup"].complete);
     assert_eq!(readable(&path), 1);
 }
 
@@ -1837,7 +1852,7 @@ async fn a_failed_source_beside_a_refused_one_leaves_none_recording() {
     let summary = run.summary.unwrap();
     let states: Vec<SourceState> = summary.sources.iter().map(|s| s.state).collect();
     assert_eq!(states, [SourceState::Refused, SourceState::Failed]);
-    assert!(recordings(&run.path, "dup")["dup"].complete);
+    assert!(recordings(&run.path, "dup/x")["dup"].complete);
 }
 
 /// A streamed source refused on reconnect after the other source failed
@@ -4321,7 +4336,7 @@ async fn a_patch_to_a_failed_source_is_refused() {
         .finish(Stop::Now, CancellationToken::new())
         .await
         .unwrap();
-    assert!(!recordings(&path, "dup")["dup"]
+    assert!(!recordings(&path, "dup/x")["dup"]
         .metadata
         .contains_key("owner"));
     assert_eq!(

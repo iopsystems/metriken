@@ -19,9 +19,14 @@
 //!
 //! A V1/V2 snapshot (from a producer older than acquisition groups) is
 //! written one table per `sampler` label, each metric with its own window,
-//! as `WalCell` rows.
+//! as `WalCell` rows. A column holds one entry name, kind and metadata: the
+//! first entry of a name is written under the name, a later one under
+//! `<name>#<n>` with the name added as `metric` unless its metadata has one,
+//! and an entry repeating another of its snapshot is recorded once.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::hash::BuildHasher;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -831,8 +836,85 @@ impl GroupState {
 struct SamplerState {
     /// Dedup: the newest window end (or tick) of the last row written.
     last_key: Option<u64>,
-    /// The metrics whose metadata this segment's WAL already carries.
-    described: HashSet<String>,
+    /// The columns (indices into `columns`) whose metadata this segment's
+    /// WAL already carries.
+    described: HashSet<usize>,
+    /// The table's columns, one per entry name, kind and metadata seen in
+    /// the recording. A V1/V2 snapshot may carry two entries under one name
+    /// told apart by kind or metadata (`cpu_usage{id="0"}` and
+    /// `cpu_usage{id="1"}`, or rezolus 5.6 to 5.17's external metrics, all
+    /// named `""`), and a column holds one series. An entry is written
+    /// under its name, or `<name>#<n>` for the least `n` whose key is not
+    /// taken; `LongColumns::wire_column` uses the same suffix but starts
+    /// from the `metric` metadata. Kept for the recording, so a series
+    /// keeps its column across segments; it grows by one column for each
+    /// distinct name, kind and metadata the recording carries.
+    columns: Vec<KeyedColumn>,
+    /// Indices into `columns` by [`SamplerState::identity`].
+    index: HashMap<u64, Vec<usize>>,
+    /// The column keys in `columns`.
+    keys: HashSet<String>,
+    /// Per entry name, the `n` the next `<name>#<n>` probe starts from.
+    next_suffix: HashMap<String, usize>,
+    hasher: std::hash::RandomState,
+    /// Whether an entry repeating another of its row (same name, kind and
+    /// metadata) has been warned about.
+    warned_repeat: bool,
+}
+
+/// An entry name, kind and metadata, and the column key it is written
+/// under.
+struct KeyedColumn {
+    name: String,
+    kind: &'static str,
+    metadata: HashMap<String, String>,
+    key: String,
+}
+
+impl SamplerState {
+    /// A hash of an entry's name, kind and metadata, independent of the
+    /// metadata's iteration order.
+    fn identity(&self, name: &str, kind: &'static str, metadata: &HashMap<String, String>) -> u64 {
+        let pairs = metadata
+            .iter()
+            .fold(0u64, |acc, kv| acc.wrapping_add(self.hasher.hash_one(kv)));
+        self.hasher.hash_one((name, kind, pairs))
+    }
+
+    /// The index into [`columns`](Self::columns) of the column an entry
+    /// named `name` of `kind` with `metadata` is written to. Allocates
+    /// only for an entry not seen before.
+    fn column_index(
+        &mut self,
+        name: &str,
+        kind: &'static str,
+        metadata: &HashMap<String, String>,
+    ) -> usize {
+        let id = self.identity(name, kind, metadata);
+        if let Some(found) = self.index.get(&id).and_then(|candidates| {
+            candidates.iter().copied().find(|&i| {
+                let c = &self.columns[i];
+                c.kind == kind && c.name == name && c.metadata == *metadata
+            })
+        }) {
+            return found;
+        }
+        let n = self.next_suffix.entry(name.to_string()).or_insert(1);
+        let mut key = name.to_string();
+        while !self.keys.insert(key.clone()) {
+            key = format!("{name}#{n}");
+            *n += 1;
+        }
+        let i = self.columns.len();
+        self.columns.push(KeyedColumn {
+            name: name.to_string(),
+            kind,
+            metadata: metadata.clone(),
+            key,
+        });
+        self.index.entry(id).or_default().push(i);
+        i
+    }
 }
 
 /// One source being recorded: its dendro writer handle and the state
@@ -842,8 +924,9 @@ pub struct SourceRecorder {
     /// The archive's, when it was made by
     /// [`ArchiveWriter::create_isolated`].
     failures: Option<EncodeFailures>,
-    /// V1/V2 only: per sampler table, the last row's dedup key and the
-    /// metrics whose metadata this segment's WAL already carries.
+    /// V1/V2 only: per sampler table, the last row's dedup key, its
+    /// columns, and the columns whose metadata this segment's WAL already
+    /// carries.
     samplers: HashMap<String, SamplerState>,
     source_key: String,
     long: LongStreams,
@@ -1218,6 +1301,9 @@ impl SourceRecorder {
             window: Option<(u64, u64)>,
             value: CellValue<'a>,
         }
+        /// An entry, the column it is written to and the metadata written
+        /// for it.
+        type Keyed<'k, 'a> = (usize, Cow<'k, HashMap<String, String>>, &'k Entry<'a>);
         let sampler_of = |m: &HashMap<String, String>| -> String {
             m.get("sampler")
                 .cloned()
@@ -1289,12 +1375,47 @@ impl SourceRecorder {
                 continue;
             }
             state.last_key = Some(key);
-            let cells: Vec<WalCell> = entries
+            // Each entry's column and the metadata written for it. An entry
+            // written under a key other than its name gets `metric = <name>`
+            // unless its metadata has `metric`; readers name a series by
+            // `metric`. An entry repeating one already in the row is dropped.
+            let mut keyed: Vec<Keyed<'_, '_>> = Vec::with_capacity(entries.len());
+            let mut in_row: HashSet<usize> = HashSet::with_capacity(entries.len());
+            for e in &entries {
+                let kind = match e.value {
+                    CellValue::Counter(_) => "counter",
+                    CellValue::Gauge(_) => "gauge",
+                    CellValue::Histogram(_) => "histogram",
+                    CellValue::GaugeHistogram(_) => "gauge_histogram",
+                };
+                let column = state.column_index(e.name, kind, e.metadata);
+                if !in_row.insert(column) {
+                    if !state.warned_repeat {
+                        state.warned_repeat = true;
+                        tracing::warn!(
+                            "sampler {sampler}: a snapshot repeats the entry {:?} with the same \
+                             kind and metadata; the first is recorded (warned once)",
+                            e.name
+                        );
+                    }
+                    continue;
+                }
+                let renamed = state.columns[column].key != e.name;
+                let metadata = if renamed && !e.metadata.contains_key("metric") {
+                    let mut m = e.metadata.clone();
+                    m.insert("metric".to_string(), e.name.to_string());
+                    Cow::Owned(m)
+                } else {
+                    Cow::Borrowed(e.metadata)
+                };
+                keyed.push((column, metadata, e));
+            }
+            let cells: Vec<WalCell> = keyed
                 .iter()
-                .map(|e| WalCell {
-                    name: e.name.to_string(),
-                    metadata: state.described.insert(e.name.to_string()).then(|| {
-                        e.metadata
+                .map(|(column, metadata, e)| WalCell {
+                    name: state.columns[*column].key.clone(),
+                    metadata: state.described.insert(*column).then(|| {
+                        metadata
                             .iter()
                             .map(|(k, v)| (k.clone(), v.clone()))
                             .collect()
@@ -1317,11 +1438,11 @@ impl SourceRecorder {
                 })
                 .collect();
             let bytes = cells_approx_bytes(
-                &entries
+                &keyed
                     .iter()
-                    .map(|e| Cell {
-                        name: e.name,
-                        metadata: e.metadata,
+                    .map(|(column, metadata, e)| Cell {
+                        name: &state.columns[*column].key,
+                        metadata,
                         window: e
                             .window
                             .map(|(begin_ns, end_ns)| crate::window::Window { begin_ns, end_ns }),
