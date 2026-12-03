@@ -170,11 +170,20 @@ async fn a_split_with_the_same_labels_does_not_warn_about_them() {
     .await;
     let mut cfg = RecorderConfig::new(dir.path().join("late.dendro"), interval);
     cfg.timeout = Duration::from_millis(200);
-    let (recorder, _ids, rx) = Recorder::start(cfg, client(), probe, detected, Vec::new())
+    let (recorder, ids, mut rx) = Recorder::start(cfg, client(), probe, detected, Vec::new())
         .await
         .unwrap();
+    // Both endpoints are added (the late one after its retried hook reply)
+    // and have committed, which is when the label warnings are logged.
+    let mut done = [false; 2];
+    wait_for_event(&mut rx, "a commit from both endpoints", |e| {
+        for (flag, id) in done.iter_mut().zip(&ids) {
+            *flag |= commit_reaches(e, *id, 1);
+        }
+        done.iter().all(|d| *d)
+    })
+    .await;
     drop(rx);
-    tokio::time::sleep(Duration::from_millis(1500)).await;
     recorder
         .finish(Stop::Now, CancellationToken::new())
         .await

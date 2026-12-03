@@ -53,7 +53,7 @@ async fn a_skipped_line_is_logged_with_its_endpoint() {
 
     let dir = tempfile::tempdir().unwrap();
     let cfg = RecorderConfig::new(dir.path().join("out.dendro"), interval);
-    let (recorder, _ids, mut rx) = Recorder::start(
+    let (recorder, ids, mut rx) = Recorder::start(
         cfg,
         client(),
         Arc::new(NoProbe),
@@ -65,8 +65,12 @@ async fn a_skipped_line_is_logged_with_its_endpoint() {
     )
     .await
     .expect("the recording starts");
+    // Several scrapes of the bad line, to show it is warned about once.
+    wait_for_event(&mut rx, "a commit of 3 scrapes", |e| {
+        commit_reaches(e, ids[0], 3)
+    })
+    .await;
     tokio::spawn(async move { while rx.recv().await.is_some() {} });
-    tokio::time::sleep(Duration::from_millis(500)).await;
     recorder
         .finish(Stop::Grace(interval), CancellationToken::new())
         .await

@@ -84,6 +84,37 @@ async fn record(
     }
 }
 
+/// Like [`record`], but records until `ready` accepts an event (named
+/// `what` in the panic when none does within 30 s) instead of for a fixed
+/// time.
+async fn record_until(
+    detected: Vec<Detected>,
+    probe: Arc<dyn Probe>,
+    configure: impl FnOnce(&mut RecorderConfig),
+    what: &str,
+    ready: impl FnMut(&Event) -> bool,
+    stop: Stop,
+) -> Run {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out.dendro");
+    let mut cfg = RecorderConfig::new(&path, INTERVAL);
+    configure(&mut cfg);
+    let (recorder, _ids, mut rx) = Recorder::start(cfg, client(), probe, detected, Vec::new())
+        .await
+        .expect("the recording starts");
+    let mut events = wait_for_event(&mut rx, what, ready).await;
+    let summary = recorder.finish(stop, CancellationToken::new()).await;
+    while let Some(e) = rx.recv().await {
+        events.push(e);
+    }
+    Run {
+        summary,
+        events,
+        path,
+        _dir: dir,
+    }
+}
+
 // ── detection (GO check 3) ─────────────────────────────────────────────
 
 /// A producer serving `/metrics/stream` and nothing else is streamed, with
@@ -471,12 +502,19 @@ async fn a_stream_and_a_scrape_are_recorded_into_one_archive() {
         &NoProbe,
     )
     .await;
-    let run = record(
+    // Both sources have committed the five rows asserted below.
+    let mut done = [false; 2];
+    let run = record_until(
         detected,
         Arc::new(NoProbe),
-        Vec::new(),
         |_| {},
-        Duration::from_millis(1200),
+        "a commit of 5 passes from each of the stream and the scrape",
+        |e| {
+            for (n, flag) in done.iter_mut().enumerate() {
+                *flag |= commit_reaches(e, SourceId(n as u32), 5);
+            }
+            done.iter().all(|d| *d)
+        },
         Stop::Grace(INTERVAL),
     )
     .await;
@@ -1065,7 +1103,10 @@ async fn a_pending_endpoint_is_added_once_it_streams() {
     })
     .await
     .expect("activated within 5 s");
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    wait_for_event(&mut rx, "a commit from the late endpoint", |e| {
+        commit_reaches(e, ids[1], 1)
+    })
+    .await;
     drop(rx);
     recorder
         .finish(Stop::Grace(INTERVAL), CancellationToken::new())
@@ -1105,19 +1146,20 @@ async fn a_pending_endpoint_that_never_answers_does_not_stall_the_ticks() {
             reason: "not yet".into(),
         },
     ];
-    let run = record(
+    // 12 scrapes take about 1.2 s at 100 ms. A tick waiting on detection
+    // gets one per 4 s (48 s for 12), past the 30 s wait.
+    let run = record_until(
         detected,
         Arc::new(NoProbe),
-        Vec::new(),
         |cfg| cfg.timeout = Duration::from_secs(2),
-        Duration::from_millis(2000),
+        "a commit of 12 passes from the scraped endpoint",
+        |e| commit_reaches(e, SourceId(0), 12),
         Stop::Grace(Duration::ZERO),
     )
     .await;
     let summary = run.summary.unwrap();
     assert_eq!(summary.sources[1].state, SourceState::Pending);
     let rows = recordings(&run.path, PROMETHEUS_GROUP)["svc"].rows;
-    // 2 s at 100 ms is 20 ticks; one waiting on detection gets one per 4 s.
     assert!(rows >= 12, "scraped every tick: {rows} rows");
 }
 
@@ -2433,7 +2475,7 @@ async fn a_full_channel_then_an_activation_does_not_hold_off_finish() {
 async fn patch_metadata_refuses_the_recorders_keys() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("reserved.dendro");
-    let (recorder, ids, _events) = Recorder::start_local(
+    let (recorder, ids, mut events) = Recorder::start_local(
         RecorderConfig::new(&path, INTERVAL),
         vec![Box::new(Tiny { name: "a" })],
     )
@@ -2451,7 +2493,10 @@ async fn patch_metadata_refuses_the_recorders_keys() {
             other => panic!("{key}: {other:?}"),
         }
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    wait_for_event(&mut events, "a commit from the local source", |e| {
+        commit_reaches(e, ids[0], 1)
+    })
+    .await;
     recorder
         .finish(Stop::Now, CancellationToken::new())
         .await
@@ -3092,7 +3137,7 @@ async fn a_patch_before_the_add_is_written_at_the_add() {
         spec: pending,
         reason: "down".into(),
     }];
-    let (recorder, ids, _events) = Recorder::start(
+    let (recorder, ids, mut events) = Recorder::start(
         RecorderConfig::new(&path, Duration::from_millis(50)),
         client(),
         Arc::new(NoProbe),
@@ -3113,7 +3158,12 @@ async fn a_patch_before_the_add_is_written_at_the_add() {
         .await
         .unwrap();
     fake.set(exporter("up_total"));
-    tokio::time::sleep(Duration::from_millis(1000)).await;
+    // The endpoint is added and has a scrape committed; stopping before that
+    // removes the archive.
+    wait_for_event(&mut events, "a commit from the added endpoint", |e| {
+        commit_reaches(e, ids[0], 1)
+    })
+    .await;
     recorder
         .finish(Stop::Now, CancellationToken::new())
         .await
@@ -3301,13 +3351,16 @@ async fn a_local_sources_events_are_stored_as_given() {
     }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("local-events.dendro");
-    let (recorder, _ids, _events) = Recorder::start_local(
+    let (recorder, ids, mut events) = Recorder::start_local(
         RecorderConfig::new(&path, INTERVAL),
         vec![Box::new(WithEvents(Tiny { name: "a" }))],
     )
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    wait_for_event(&mut events, "a commit from the local source", |e| {
+        commit_reaches(e, ids[0], 1)
+    })
+    .await;
     recorder
         .finish(Stop::Now, CancellationToken::new())
         .await
@@ -3645,7 +3698,7 @@ async fn a_new_metric_name_writes_only_its_help_text() {
     .await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("help.dendro");
-    let (recorder, _ids, _events) = Recorder::start(
+    let (recorder, ids, mut events) = Recorder::start(
         RecorderConfig::new(&path, INTERVAL),
         client(),
         Arc::new(NoProbe),
@@ -3654,7 +3707,16 @@ async fn a_new_metric_name_writes_only_its_help_text() {
     )
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    // The first scrape, of `a_total` alone, is committed before the exporter
+    // changes.
+    let first = wait_for_event(&mut events, "a commit of the first scrape", |e| {
+        commit_reaches(e, ids[0], 1)
+    })
+    .await;
+    let passes = match first.last() {
+        Some(Event::Committed { passes_total, .. }) => *passes_total,
+        other => panic!("{other:?}"),
+    };
     fake.set(Behaviour {
         prometheus: Some(
             "# HELP a_total Requests served.\n# TYPE a_total counter\na_total 42\n\
@@ -3663,7 +3725,11 @@ async fn a_new_metric_name_writes_only_its_help_text() {
         ),
         ..Behaviour::default()
     });
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    // Two commits later, a scrape of the changed exporter is in the archive.
+    wait_for_event(&mut events, "a commit of the changed exporter", |e| {
+        commit_reaches(e, ids[0], passes + 2)
+    })
+    .await;
     recorder
         .finish(Stop::Grace(INTERVAL), CancellationToken::new())
         .await
@@ -3773,7 +3839,7 @@ async fn a_late_scraped_endpoint_is_asked_before_it_is_added() {
         spec: EndpointSpec::new(url).with_label("source", "svc"),
         reason: "down".into(),
     }];
-    let (recorder, _ids, _events) = Recorder::start(
+    let (recorder, ids, mut events) = Recorder::start(
         RecorderConfig::new(&path, Duration::from_millis(50)),
         client(),
         Arc::new(ScrapeProbe),
@@ -3783,7 +3849,12 @@ async fn a_late_scraped_endpoint_is_asked_before_it_is_added() {
     .await
     .unwrap();
     fake.set(exporter("up_total"));
-    tokio::time::sleep(Duration::from_millis(1000)).await;
+    // The endpoint is added and has a scrape committed; stopping before that
+    // removes the archive.
+    wait_for_event(&mut events, "a commit from the added endpoint", |e| {
+        commit_reaches(e, ids[0], 1)
+    })
+    .await;
     recorder
         .finish(Stop::Now, CancellationToken::new())
         .await
