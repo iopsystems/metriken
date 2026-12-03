@@ -419,7 +419,10 @@ fn mark(plan: &Plan<'_>, table: &SamplerReader) -> Option<String> {
 /// Refused: one series (a name with the same labels) in two tables of one
 /// recording, and a name that is a different kind in two recordings the
 /// query reaches.
-/// Errors too when the query references no known metric.
+/// A query with no selector (`vector(1)`, `time()`, `1 + 2`) reads nothing
+/// and is evaluated over an empty source, at the range and step asked for.
+/// Errors when the query has a selector and none names a metric the archive
+/// holds.
 fn engine(plan: &Plan<'_>, query: &str) -> Result<Option<QueryEngine>, QueryError> {
     // A metric the archive holds that no recording the query reaches holds
     // (`x{source="b"} + y` with `x` only in a, or a scope leaving out a) has
@@ -427,6 +430,12 @@ fn engine(plan: &Plan<'_>, query: &str) -> Result<Option<QueryEngine>, QueryErro
     // Prometheus. Evaluated, it would be "metric not found".
     if plan.missing {
         return Ok(None);
+    }
+    if plan.selectors.is_empty() {
+        let interval_ms = (plan.reader.interval() * 1e3).round().max(1.0) as u64;
+        return Ok(Some(QueryEngine::new(Arc::new(
+            metriken_storage::memory::Memory::new(interval_ms),
+        ))));
     }
     if plan.owners.is_empty() {
         return Err(QueryError::ParseError(format!(
@@ -977,8 +986,10 @@ impl MetricsSource for ArchiveReader {
         // On an archive of several recordings, at the archive's end whichever
         // recordings the query reaches: the engine's own default is the end
         // of what it reads, which would move with a label matcher.
+        // So too for a query that reads nothing (`time()`), which is
+        // evaluated over an empty source.
         let time = time.or_else(|| {
-            (self.recording_count() > 1)
+            (self.recording_count() > 1 || plan.selectors.is_empty())
                 .then(|| ArchiveReader::time_range_ns(self).map(|(_, end)| end as f64 / 1e9))
                 .flatten()
         });
@@ -1317,6 +1328,70 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
+    }
+
+    /// A query with no selector is evaluated over the range and step asked
+    /// for, alone or inside a larger expression; a selector naming a metric
+    /// the archive does not hold is still refused.
+    #[test]
+    fn a_query_naming_no_metric_is_evaluated() {
+        let reader = archive(vec![recording(
+            &[("source", "a")],
+            vec![(
+                "t",
+                typed_table("x", "gauge", &[(&[("l", "a")], 1), (&[("l", "b")], 3)], 5),
+            )],
+        )]);
+        let range = |query: &str| {
+            let result = reader
+                .query_range_opts(query, 1.0, 10.0, 1.0, &QueryOptions::default())
+                .unwrap_or_else(|e| panic!("{query}: {e}"));
+            let QueryResult::Matrix { result, .. } = result else {
+                panic!("{query}: not a matrix");
+            };
+            result
+        };
+        let got = range("vector(1)");
+        assert_eq!(got.len(), 1);
+        assert!(got[0].metric.is_empty());
+        let steps: Vec<(f64, f64)> = (1..=10).map(|t| (t as f64, 1.0)).collect();
+        assert_eq!(got[0].values, steps);
+        let got = range("time()");
+        let steps: Vec<(f64, f64)> = (1..=10).map(|t| (t as f64, t as f64)).collect();
+        assert_eq!(got[0].values, steps);
+        assert_eq!(range("vector(2) * 3")[0].values[0], (1.0, 6.0));
+
+        // Inside a query that reads a metric: the share of a total.
+        let mut shares = series(&reader, "x / scalar(sum(x))");
+        shares.sort_by(|a, b| a.1.total_cmp(&b.1));
+        assert_eq!(
+            shares,
+            vec![
+                (labels(&[("l", "a"), ("source", "a")]), 0.25),
+                (labels(&[("l", "b"), ("source", "a")]), 0.75)
+            ]
+        );
+
+        // An instant query is at the archive's end.
+        match MetricsSource::query(&reader, "time()", None).unwrap() {
+            QueryResult::Scalar { result, .. } => assert_eq!(result, (5.0, 5.0)),
+            other => panic!("time(): {other:?}"),
+        }
+
+        for query in [
+            "nope",
+            "vector(1) + nope",
+            "absent(nope)",
+            "nope or vector(0)",
+        ] {
+            let err = reader
+                .query_range_opts(query, 1.0, 10.0, 1.0, &QueryOptions::default())
+                .expect_err(query);
+            assert!(
+                err.to_string().contains("references no metric present"),
+                "{query}: {err}"
+            );
+        }
     }
 
     /// A label neither a series nor its recording carries matches as `""`,
