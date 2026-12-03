@@ -30,12 +30,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   series' labels and name. `or` returns the left series, plus each right
   series' points at steps where no matching left series has a value, each
   with its own labels; a right series with the same labels as a left one is
-  merged into it. Unlike Prometheus, an `or` of two metric names gives
-  series with no `__name__`, so `f or e` over two metrics with the same
-  labels is one series. In raw mode a series has a value wherever its last
-  point is held, as for an arithmetic operand; a merged series whose two
-  sources were sampled at interleaved times holds each value for at most
-  the gap to the point before it from either source.
+  merged into it. Unlike Prometheus, `foo or bar` gives series with no
+  `__name__`, and a `foo` and a `bar` series with the same labels are one
+  series. In raw mode a series has a value wherever its last point is held,
+  as for an arithmetic operand, and a merged `or` series has a point at the
+  sample times of both its sources, as the result of a raw arithmetic join
+  does.
 
 ### metriken-query 0.52.2
 

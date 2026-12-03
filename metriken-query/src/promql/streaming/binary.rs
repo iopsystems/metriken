@@ -965,25 +965,12 @@ impl Iterator for SetFilter<'_> {
     }
 }
 
-/// Two series' points in timestamp order, as one series. At a timestamp both
-/// have a point, `a`'s is given unless it is a timing point and `b`'s is not.
-///
-/// In raw mode a join holds a point for the gap back to the point before it
-/// ([`Held`]), which in the merged series may be a point of the other series:
-/// where the two series' times interleave, a value is held for less than its
-/// own series' gap, never for more.
+/// Two series as one, under [`Join::Exact`]: their points in timestamp
+/// order, and at a timestamp both have a point, `a`'s unless it is a timing
+/// point and `b`'s is not.
 struct MergeByTime<'a> {
     a: std::iter::Peekable<PointIter<'a>>,
     b: std::iter::Peekable<PointIter<'a>>,
-}
-
-impl<'a> MergeByTime<'a> {
-    fn new(a: PointIter<'a>, b: PointIter<'a>) -> Self {
-        Self {
-            a: a.peekable(),
-            b: b.peekable(),
-        }
-    }
 }
 
 impl Iterator for MergeByTime<'_> {
@@ -1004,6 +991,51 @@ impl Iterator for MergeByTime<'_> {
             (Some(_), _) => self.a.next(),
             (None, _) => self.b.next(),
         }
+    }
+}
+
+/// Two series as one, under [`Join::Latest`]: a point at every timestamp
+/// either has, with `a`'s held value there ([`Held`]), else `b`'s, else a
+/// timing point if either has one there. This is the timeline a raw join
+/// gives, so a join of the result holds each point for the gap to the
+/// point before it, as it holds a point of an arithmetic result.
+struct LatestMerge<'a> {
+    a: Held<'a>,
+    b: Held<'a>,
+}
+
+impl Iterator for LatestMerge<'_> {
+    type Item = Point;
+
+    fn next(&mut self) -> Option<Point> {
+        loop {
+            let t = match (self.a.peek_t(), self.b.peek_t()) {
+                (None, None) => return None,
+                (a, b) => a.into_iter().chain(b).min()?,
+            };
+            self.a.advance_to(t);
+            self.b.advance_to(t);
+            if let Some(p) = self.a.at(t).or_else(|| self.b.at(t)) {
+                return Some(Point { t, ..p });
+            }
+            if self.a.timing_at(t) || self.b.timing_at(t) {
+                return Some(Point::timing_at(t));
+            }
+        }
+    }
+}
+
+/// `a` and `b` as one series, under `join`.
+fn merge<'a>(a: PointIter<'a>, b: PointIter<'a>, join: Join) -> PointIter<'a> {
+    match join {
+        Join::Exact => Box::new(MergeByTime {
+            a: a.peekable(),
+            b: b.peekable(),
+        }),
+        Join::Latest(hold) => Box::new(LatestMerge {
+            a: Held::new(a, hold),
+            b: Held::new(b, hold),
+        }),
     }
 }
 
@@ -1108,7 +1140,7 @@ pub fn matrix_set_op<'a>(
                 match by_labels.get(&ls.labels) {
                     Some(&i) => {
                         let a = std::mem::replace(&mut out[i].iter, Box::new(std::iter::empty()));
-                        out[i].iter = Box::new(MergeByTime::new(a, ls.iter));
+                        out[i].iter = merge(a, ls.iter, join);
                     }
                     None => out.push(ls),
                 }

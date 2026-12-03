@@ -6710,8 +6710,7 @@ fn unless_keeps_left_points_where_no_matching_right_series_has_one() {
 
 #[test]
 fn or_adds_right_points_where_no_left_series_of_the_key_has_one() {
-    // No modifier: no key is shared, so both sides pass whole, each with its
-    // own name.
+    // No modifier: no key is shared, so both sides pass whole.
     assert_eq!(
         set_query("a or b"),
         vec![
@@ -6900,10 +6899,14 @@ fn raw_set_operators_match_the_points_a_series_holds() {
         times("(a unless b) + a"),
         vec![vec![1000.0, 1001.0, 1002.0, 1003.0, 1007.0, 1008.0, 1009.0]]
     );
-    // `or`: b's points fall where a is held, so only a's remain.
+    // `or`: a is held at each of b's points, so the merged series has a's
+    // values at a's and b's times, as a raw join's result does.
     assert_eq!(
         times("a or b"),
-        vec![(1000..=1009).map(|t| t as f64).collect::<Vec<_>>()]
+        vec![vec![
+            1000.0, 1001.0, 1002.0, 1003.0, 1003.5, 1004.0, 1004.5, 1005.0, 1005.5, 1006.0, 1007.0,
+            1008.0, 1009.0
+        ]]
     );
 }
 
@@ -6998,8 +7001,8 @@ fn a_raw_or_merge_holds_the_points_it_fills_in() {
 }
 
 /// In raw mode, a merged `or` series of two metrics whose sample times
-/// interleave holds a value for at most its own series' gap: `(w > 5)` drops
-/// w's 0s, and the merged series is not held across those drops.
+/// interleave is not held across a point the right side dropped: `(w > 5)`
+/// drops w's 0s.
 #[test]
 fn a_raw_or_merge_of_interleaved_series_does_not_hold_past_a_drop() {
     const S: u64 = 1_000_000_000;
@@ -7036,10 +7039,56 @@ fn a_raw_or_merge_of_interleaved_series_does_not_hold_past_a_drop() {
             .flat_map(|(_, points)| points.into_iter().map(|(t, _)| t))
             .collect()
     };
-    let alone = times("(w > 5) + z");
     let merged = times("((sv > 100) or (w > 5)) + z");
-    assert!(!alone.is_empty());
-    for t in &merged {
-        assert!(alone.contains(t), "{t} not in {alone:?}: {merged:?}");
+    // w's 9s at 1002.25, 1004.25 and 1006.25 are held to z's next point, and
+    // not across w's 0s a second later.
+    for t in [1002.75, 1004.75, 1006.75] {
+        assert!(merged.contains(&t), "{t}: {merged:?}");
+    }
+    for t in [1003.75, 1005.75, 1007.75] {
+        assert!(!merged.contains(&t), "{t}: {merged:?}");
+    }
+}
+
+/// In raw mode, an `or` of two series present the whole time, sampled at
+/// interleaved times, joins wherever its left series does: `px` each
+/// second, `py` half a second after it and `pz` 0.7 s after it.
+#[test]
+fn a_raw_or_of_interleaved_series_joins_as_its_left_series() {
+    const S: u64 = 1_000_000_000;
+    let source = || {
+        let mut source = Memory::new(1000);
+        for (name, offset) in [("px", 0), ("py", S / 2), ("pz", 7 * S / 10)] {
+            source.add_gauge(
+                name,
+                Gauge {
+                    labels: make_labels(&[("host", "x")]),
+                    timestamps: (1000..=1009).map(|s| s * S + offset).collect(),
+                    values: vec![1; 10].into(),
+                    windows: None,
+                },
+            );
+        }
+        source
+    };
+    let raw = QueryOptions::with_rate_mode(RateMode::Raw);
+    let times = |q: &str| -> Vec<f64> {
+        set_matrix(source(), q, &raw)
+            .into_iter()
+            .flat_map(|(_, points)| points.into_iter().map(|(t, _)| t))
+            .collect()
+    };
+    let want = times("pz and px");
+    assert_eq!(want.len(), 9, "{want:?}");
+    assert_eq!(times("pz and (px or py)"), want);
+    // The merged series has px's values at px's and py's times, so a join of
+    // it has every point a join of px has, and points at py's times.
+    let px = times("px + pz");
+    let merged = times("(px or py) + pz");
+    for t in &px {
+        assert!(merged.contains(t), "{t}: {merged:?}");
+    }
+    for t in merged.iter().filter(|t| !px.contains(t)) {
+        assert_eq!(t.fract(), 0.5, "{t}: {merged:?}");
     }
 }

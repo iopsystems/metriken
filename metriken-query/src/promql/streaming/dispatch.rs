@@ -1045,10 +1045,9 @@ where
 }
 
 /// `and`, `or` and `unless` between two series sets; see [`matrix_set_op`].
-/// The result carries the left side's metric name, except under `or`, where
-/// it keeps one only if the right side has the same name. With two names,
-/// the series of an `or` have none, and a left and a right series with the
-/// same labels are one series.
+/// The result carries the left side's metric name, except under `or` when
+/// the two sides' names differ (one may be none), where it carries none.
+/// Under `or` a left and a right series with the same labels are one series.
 fn build_set_op<'a, 'expr>(
     ctx: &'a Ctx<'a>,
     bin: &'expr parser::BinaryExpr,
