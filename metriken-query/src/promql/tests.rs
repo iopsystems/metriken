@@ -7590,7 +7590,8 @@ fn a_raw_or_merge_gives_the_left_value_where_both_have_one() {
 
 /// [`create_set_source`] with gauge `d{host="x"}` sampled at 1000 to 1002
 /// and 1006 to 1009: held a step, it has points at 1000 to 1003 and 1006 to
-/// 1009, and none at 1004 and 1005.
+/// 1009, and none at 1004 and 1005; and gauge `f{host="x"}` sampled each
+/// second from 1000 to 1009, 1 at 1002 to 1004 and 10 elsewhere.
 fn create_scalar_source() -> Memory {
     let mut source = create_set_source();
     let ts: Vec<u64> = [1000, 1001, 1002, 1006, 1007, 1008, 1009]
@@ -7602,6 +7603,16 @@ fn create_scalar_source() -> Memory {
         Gauge {
             labels: make_labels(&[("host", "x")]),
             values: vec![5; ts.len()].into(),
+            timestamps: ts,
+            windows: None,
+        },
+    );
+    let ts: Vec<u64> = (1000..=1009).map(|s| s * 1_000_000_000).collect();
+    source.add_gauge(
+        "f",
+        Gauge {
+            labels: make_labels(&[("host", "x")]),
+            values: vec![10, 10, 1, 1, 1, 10, 10, 10, 10, 10].into(),
             timestamps: ts,
             windows: None,
         },
@@ -7930,6 +7941,26 @@ fn raw_scalar_and_absent_hold_points_as_a_join_does() {
     assert_eq!(got.len(), 18, "{got:?}");
     assert!(got.contains(&(1001.0, 1003.5)), "{got:?}");
     assert!(got.contains(&(1001.5, 1004.5)), "{got:?}");
+}
+
+#[test]
+fn raw_scalar_is_nan_from_where_its_argument_has_no_value() {
+    // `f > 5` drops the samples at 1002 to 1004; in raw mode each leaves a
+    // timing point, so the scalar is NaN from 1002 and not the held value
+    // of 1001, as the aggregation join has no point there.
+    let joined = raw_from(r#"a{host="x"} * on() group_left sum(f > 5)"#, 1000.5);
+    assert!(!joined.iter().any(|(t, _)| *t == 1002.0), "{joined:?}");
+    let got = raw_from(r#"a{host="x"} * scalar(f > 5)"#, 1000.5);
+    let at = |t: f64| got.iter().find(|p| p.0 == t).map(|p| p.1);
+    assert_eq!(at(1001.0), Some(10.0), "{got:?}");
+    assert!(at(1002.0).is_some_and(f64::is_nan), "{got:?}");
+    assert!(at(1003.0).is_some_and(f64::is_nan), "{got:?}");
+    assert_eq!(at(1005.0), Some(10.0), "{got:?}");
+    // And absent: a timing point is no value.
+    assert_eq!(
+        raw_from("absent(f > 5)", 1000.5),
+        vec![(1002.5, 1.0), (1003.5, 1.0), (1004.5, 1.0)]
+    );
 }
 
 #[test]
