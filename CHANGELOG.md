@@ -165,7 +165,7 @@ Requires dendro 0.8.1, metriken-exposition 0.28.0 and metriken-storage
 - **Changed:** a recording discarded because nothing was recorded removes
   its `-lock` file with the archive.
 
-### metriken-charts (unreleased)
+### metriken-charts 0.1.6
 
 - **Changed:** a chart tooltip lists its rows by value, largest first,
   within the pinned and unpinned groups. A row clamped to the chart's range
