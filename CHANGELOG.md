@@ -28,6 +28,20 @@ Requires metriken-storage 0.14.2.
   kept under a fresh uuid as rows of its origin (metriken-storage's
   `SourceInfo::identity`), as it lists a copy under the origin's uuid.
 
+### metriken-storage (unreleased)
+
+- **Fixed:** a V1/V2 snapshot holding two entries of one name, told apart
+  by kind or metadata (`cpu_usage{id="0"}` and `cpu_usage{id="1"}`), staged
+  through `SourceRecorder::stage` failed to seal (`failed to encode a
+  <sampler> segment: ... all columns in a record batch must have the same
+  length`), and its archive did not open. `MsgpackToArchive` reached it on
+  raw recordings from rezolus 5.6 to 5.17, which name every external metric
+  `""`. Each such entry is now written to its own column, `<name>#<n>`
+  carrying the name as `metric` as a group's repeated names are, and every
+  series reads back. An entry repeating another of its snapshot with the
+  same kind and metadata is recorded once. Affects metriken-storage 0.1.0
+  through 0.14.2; `MsgpackToArchive` since 0.5.0.
+
 ### metriken-storage 0.14.2
 
 Requires dendro 0.8.3.
