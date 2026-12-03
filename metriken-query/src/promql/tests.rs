@@ -7332,8 +7332,8 @@ fn raw_set_operators_match_the_points_a_series_holds() {
                 windows: None,
             },
         );
-        // `b` at 1003.5, 1004.5 and 1005.5: each point held a second, so a's
-        // points at 1004, 1005 and 1006 have one.
+        // `b` at 1003.5, 1004.5 and 1005.5, each held to the next and the
+        // last for a second, so a's points at 1004, 1005 and 1006 have one.
         source.add_gauge(
             "b",
             Gauge {
@@ -7377,6 +7377,7 @@ fn raw_set_operators_match_the_points_a_series_holds() {
     );
 }
 
+// The parser refuses these before the engine sees them.
 #[test]
 fn set_operators_are_refused_against_a_scalar() {
     let engine = QueryEngine::new(Arc::new(create_set_source()));
