@@ -74,8 +74,8 @@ pub(crate) fn selectors(query: &str) -> Result<Vec<Selector>, QueryError> {
 }
 
 /// The selectors of `query` that are outside every `absent(...)` call: as
-/// [`selectors`], less those whose missing metric `absent` answers for
-/// rather than refuses.
+/// [`selectors`], less those inside `absent`, which answers for a metric
+/// the source does not hold rather than refusing it.
 pub(crate) fn selectors_outside_absent(query: &str) -> Result<Vec<Selector>, QueryError> {
     let expr = parse_selector_expr(query)?;
     let mut out = Vec::new();

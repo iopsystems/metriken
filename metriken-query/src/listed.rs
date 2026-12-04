@@ -28,13 +28,13 @@ impl Names {
 
 /// `inner`, whose `*_names()` also list `names`. Every other method is
 /// `inner`'s, so a read of a listed name `inner` does not hold finds no
-/// series, and `nothing_read` answers it as empty rather than as
-/// `MetricNotFound` (or names the kind it is held as).
+/// series, and `nothing_read` answers it as empty, not `MetricNotFound`. A
+/// name listed only as another kind gets that kind's error (`x is a
+/// counter`).
 ///
-/// On an archive, a name some recording holds but no recording a query
-/// reaches holds is listed, so it has no series in that query, as in
-/// Prometheus, and an operand that gives series on its own still does
-/// (`sum(x) or vector(0)`).
+/// On an archive, a name some recording holds but no recording the query
+/// reaches holds is listed. It has no series in that query, as in
+/// Prometheus, so `sum(x) or vector(0)` is 0.
 pub(crate) struct Listed {
     inner: Arc<dyn DataSource>,
     names: Arc<Names>,
