@@ -452,11 +452,17 @@ const EVICTED_ATTEMPTS: usize = 3;
 /// ([`crate::catalog::is_evicted`]), up to [`EVICTED_ATTEMPTS`] runs.
 ///
 /// On a live archive, retention can remove rows between the catalog read
-/// that listed them and the read of their bytes. Each run reads the catalog
-/// afresh, so a retry answers from the archive as it is now: a segment
-/// evicted since the listing is no longer listed, or reads as gone, and the
-/// table answers without it. A run that fails otherwise, or the last run,
-/// returns its error.
+/// that listed them and the read of their bytes. A catalog may refresh its
+/// view only between [`read_snapshot`](Catalog::read_snapshot)s (dendro
+/// format v6 does), so a retry reads the archive as it is now only if each
+/// run is in a new snapshot. Every caller here runs `f` that way: opening
+/// the archive (the source lists and each recording's catalog read),
+/// building a table's store, an occupant stream's read, a sealed segment's
+/// fetch ([`DbSegmentStore`]'s `bytes`) and `has_row_in`'s read each open a
+/// snapshot inside `f`. The one exception is an [`IndexRelabel`] hook,
+/// which is handed the catalog as is; its retry reads a new view only if
+/// the hook opens its own snapshot. A run that fails otherwise, or the last
+/// run, returns its error.
 fn retry_evicted<T, E: std::fmt::Display>(mut f: impl FnMut() -> Result<T, E>) -> Result<T, E> {
     let mut attempt = 1;
     loop {
@@ -677,8 +683,13 @@ impl crate::SegmentStore for DbSegmentStore {
                 // By the listed entry, not the number alone: a number reused
                 // since the listing names a segment whose rows may already be
                 // in this view's tail. That segment reads as gone.
+                // Each attempt in a new snapshot: under a catalog that refreshes
+                // its view only between snapshots, an eviction retried in the
+                // same view would read the same stale listing.
                 let bytes = self.db.with(|db| {
-                    db.segment_bytes_matching(self.recording_id, &self.sampler, seq, &meta)
+                    in_snapshot(db, || {
+                        db.segment_bytes_matching(self.recording_id, &self.sampler, seq, &meta)
+                    })
                 })?;
                 Ok(bytes.map(bytes::Bytes::from))
             }
@@ -1421,27 +1432,32 @@ impl SamplerReader {
         if straddling.is_empty() && !wal_straddles {
             return Some(false);
         }
+        // Each attempt in a new snapshot, so a retry after an eviction reads
+        // the catalog as it is now.
         let read = self.segments.with_catalog(|db, source_id, table| {
-            for (seq, meta) in &straddling {
-                let Some(bytes) = db.segment_bytes_matching(source_id, table, *seq, meta)? else {
-                    return Ok(None);
-                };
-                if segment_timestamps(bytes)?.into_iter().any(inside) {
-                    return Ok(Some(true));
+            in_snapshot(db, || {
+                for (seq, meta) in &straddling {
+                    let Some(bytes) = db.segment_bytes_matching(source_id, table, *seq, meta)?
+                    else {
+                        return Ok(None);
+                    };
+                    if segment_timestamps(bytes)?.into_iter().any(inside) {
+                        return Ok(Some(true));
+                    }
                 }
-            }
-            if wal_straddles {
-                let rows = db.live_wal(source_id, table)?;
-                if rows.iter().any(|r| inside(r.ts)) {
-                    return Ok(Some(true));
+                if wal_straddles {
+                    let rows = db.live_wal(source_id, table)?;
+                    if rows.iter().any(|r| inside(r.ts)) {
+                        return Ok(Some(true));
+                    }
+                    // Rows sealed or evicted since open are no longer in the
+                    // WAL, so their absence says nothing.
+                    if rows.first().map(|r| r.ts) != index.wal.first_ts {
+                        return Ok(None);
+                    }
                 }
-                // Rows sealed or evicted since open are no longer in the
-                // WAL, so their absence says nothing.
-                if rows.first().map(|r| r.ts) != index.wal.first_ts {
-                    return Ok(None);
-                }
-            }
-            Ok(Some(false))
+                Ok(Some(false))
+            })
         });
         match read {
             Some(Ok(found)) => found,

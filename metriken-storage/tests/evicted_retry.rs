@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use dendro::seal::SealPolicy;
@@ -50,14 +50,18 @@ fn snapshot(ts: u64) -> Snapshot {
 struct Faults {
     /// `live_wal`: read inside the snapshot that builds a table's store.
     live_wal: AtomicUsize,
-    /// `segment_bytes_matching`: a sealed segment's bytes, read outside a
-    /// snapshot when a query fetches the segment.
+    /// `segment_bytes_matching`: a sealed segment's bytes, read when a query
+    /// fetches the segment or when `has_row_in` reads it.
     segment_bytes: AtomicUsize,
     /// `sources_with_uuids`: read in the open's first catalog snapshot.
     sources: AtomicUsize,
     /// `live_wal_span`: read in the open's per-source catalog snapshot.
     wal_span: AtomicUsize,
     injected: AtomicUsize,
+    /// Each `segment_bytes_matching` call, in order: the number of the
+    /// `Evicting` snapshot it ran in (`None` outside one), and whether it
+    /// was failed.
+    segment_calls: Mutex<Vec<(Option<usize>, bool)>>,
 }
 
 impl Faults {
@@ -76,6 +80,17 @@ impl Faults {
 struct Evicting {
     inner: DendroCatalog,
     faults: Arc<Faults>,
+    /// How many `read_snapshot` calls the current read is nested in.
+    depth: AtomicUsize,
+    /// How many outermost snapshots have opened, which numbers them.
+    snapshots: AtomicUsize,
+}
+
+impl Evicting {
+    /// The number of the snapshot a read runs in; `None` outside one.
+    fn snapshot(&self) -> Option<usize> {
+        (self.depth.load(Ordering::Relaxed) > 0).then(|| self.snapshots.load(Ordering::Relaxed))
+    }
 }
 
 impl Catalog for Evicting {
@@ -111,8 +126,15 @@ impl Catalog for Evicting {
         seq: u64,
         meta: &SegmentMeta,
     ) -> Result<Option<Vec<u8>>, String> {
+        let fault = self
+            .faults
+            .take(&self.faults.segment_bytes, "segment_bytes_matching");
         self.faults
-            .take(&self.faults.segment_bytes, "segment_bytes_matching")?;
+            .segment_calls
+            .lock()
+            .unwrap()
+            .push((self.snapshot(), fault.is_err()));
+        fault?;
         self.inner
             .segment_bytes_matching(source_id, table, seq, meta)
     }
@@ -121,7 +143,12 @@ impl Catalog for Evicting {
         self.inner.live_wal(source_id, table)
     }
     fn read_snapshot(&self, f: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> {
-        self.inner.read_snapshot(f)
+        if self.depth.fetch_add(1, Ordering::Relaxed) == 0 {
+            self.snapshots.fetch_add(1, Ordering::Relaxed);
+        }
+        let out = self.inner.read_snapshot(f);
+        self.depth.fetch_sub(1, Ordering::Relaxed);
+        out
     }
     fn segment_indexes(&self, source_id: i64, table: &str) -> Result<Vec<SegmentIndex>, String> {
         self.inner.segment_indexes(source_id, table)
@@ -157,11 +184,36 @@ impl Catalog for Evicting {
     }
 }
 
+/// Every failed `segment_bytes_matching` call ran inside a snapshot, and
+/// the call after it, its retry, ran inside a new one. Under dendro format
+/// v6 a view refreshes only between snapshots, so a retry in the failed
+/// call's snapshot, or in none, would ask the stale view again.
+fn assert_each_retry_in_a_new_snapshot(faults: &Faults) {
+    let calls = faults.segment_calls.lock().unwrap();
+    let failed: Vec<usize> = (0..calls.len()).filter(|&i| calls[i].1).collect();
+    assert!(!failed.is_empty(), "no segment fetch failed: {calls:?}");
+    for i in failed {
+        let (failed_in, _) = calls[i];
+        let Some(failed_in) = failed_in else {
+            panic!("failed fetch {i} ran outside a snapshot: {calls:?}");
+        };
+        let Some(&(Some(retry_in), _)) = calls.get(i + 1) else {
+            panic!("fetch {i}'s retry is missing or outside a snapshot: {calls:?}");
+        };
+        assert_ne!(
+            retry_in, failed_in,
+            "fetch {i}'s retry ran in the snapshot that failed: {calls:?}"
+        );
+    }
+}
+
 /// The reader over `path`, through `Evicting` with `faults` as armed.
 fn try_open(path: &Path, faults: &Arc<Faults>) -> Result<ArchiveReader, String> {
     let catalog = Evicting {
         inner: DendroCatalog::open(path).unwrap(),
         faults: Arc::clone(faults),
+        depth: AtomicUsize::new(0),
+        snapshots: AtomicUsize::new(0),
     };
     let mut recordings =
         ArchiveReader::from_catalog(Box::new(catalog), None, BufferPool::new(64 << 20), None)
@@ -235,6 +287,7 @@ fn a_live_read_that_meets_an_eviction_is_retried() {
             3,
             "every injected eviction was met"
         );
+        assert_each_retry_in_a_new_snapshot(&faults);
         assert_eq!(got, want);
     });
 }
@@ -281,6 +334,7 @@ fn the_open_and_a_catalog_question_are_retried() {
             3,
             "the read met it"
         );
+        assert_each_retry_in_a_new_snapshot(&faults);
         assert_eq!(found, Some(true));
     });
 }

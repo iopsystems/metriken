@@ -1314,6 +1314,13 @@ mod tests {
         bytes[..8].copy_from_slice(b"\x89DND\r\n\x1a\n");
         std::fs::write(&path, &bytes).unwrap();
         assert!(!RezDb::is_dendro(&path).unwrap());
+        // `open` gets past the sniff and fails at its first pragma, which
+        // is the error text the CHANGELOG gives.
+        let err = RezDb::open(&path).err().expect("not a database");
+        assert!(
+            err.starts_with("failed to set pragma cache_size:") && err.contains("not a database"),
+            "{err}"
+        );
     }
 
     /// A `.rez` carries no stamp, and is not called dendro.
