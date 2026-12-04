@@ -29,6 +29,15 @@
 //!   and `group_right` match many series of one side to one of the other.
 //! * `label_replace(v, dst, replacement, src, regex)` — sets or removes a
 //!   label on each series of `v`.
+//! * `label_join(v, dst, separator, src...)` — sets `dst` to the `src`
+//!   values joined by `separator`.
+//! * `abs`, `ceil`, `floor`, `round(v [, to_nearest])`, `clamp`, `clamp_min`,
+//!   `clamp_max`, `sqrt`, `exp`, `ln`, `log2`, `log10`, `sgn` — the function
+//!   of each point of an instant vector, without `__name__`; `timestamp(v)`
+//!   — the time in seconds of the sample behind each point over a selector,
+//!   else of the point.
+//! * `sort(v)` and `sort_desc(v)` — order the series of an instant query by
+//!   value; a range query is returned unchanged.
 //! * `NumberLiteral` — produces a `Built::Scalar`; usable on either
 //!   side of a binary op.
 //! * Parenthesised expressions are unwrapped.
@@ -154,6 +163,7 @@ fn make_ctx<'a>(
             RateMode::Grid => 0,
         },
         raw_depth: join_depth(expr),
+        instant: opts.instant,
     }
 }
 
@@ -525,6 +535,9 @@ struct Ctx<'a> {
     raw_hold_ns: u64,
     /// How many joins the query nests ([`join_depth`]).
     raw_depth: u64,
+    /// An instant query ([`QueryOptions::instant`]): one result per series,
+    /// which `sort` and `sort_desc` order.
+    instant: bool,
 }
 
 impl<'a> Ctx<'a> {
@@ -543,6 +556,7 @@ impl<'a> Ctx<'a> {
             recording_keys: source.recording_label_keys(),
             raw_hold_ns: self.raw_hold_ns,
             raw_depth: self.raw_depth,
+            instant: self.instant,
         }
     }
 
@@ -1663,6 +1677,328 @@ where
     })
 }
 
+/// A function of one instant vector, applied to the value of each point.
+#[derive(Clone, Copy, Debug)]
+enum InstantFn {
+    Abs,
+    Ceil,
+    Floor,
+    Sqrt,
+    Exp,
+    Ln,
+    Log2,
+    Log10,
+    Sgn,
+    /// `round(v, to_nearest)`; `to_nearest` is 1 when omitted.
+    Round(f64),
+    /// `clamp(v, min, max)`, also `clamp_min` (max infinite) and
+    /// `clamp_max` (min negative infinite).
+    Clamp(f64, f64),
+    /// `timestamp(v)`.
+    Timestamp,
+    /// `sort(v)` (`true` descending for `sort_desc`).
+    Sort {
+        descending: bool,
+    },
+}
+
+impl InstantFn {
+    /// The function named `name`, with `round`'s and `clamp`'s scalar
+    /// arguments at defaults that [`build_instant_fn`] replaces.
+    fn of(name: &str) -> Option<Self> {
+        Some(match name {
+            "abs" => Self::Abs,
+            "ceil" => Self::Ceil,
+            "floor" => Self::Floor,
+            "sqrt" => Self::Sqrt,
+            "exp" => Self::Exp,
+            "ln" => Self::Ln,
+            "log2" => Self::Log2,
+            "log10" => Self::Log10,
+            "sgn" => Self::Sgn,
+            "round" => Self::Round(1.0),
+            "clamp" | "clamp_min" | "clamp_max" => Self::Clamp(f64::NEG_INFINITY, f64::INFINITY),
+            "timestamp" => Self::Timestamp,
+            "sort" => Self::Sort { descending: false },
+            "sort_desc" => Self::Sort { descending: true },
+            _ => return None,
+        })
+    }
+
+    /// The function of `v`. As Prometheus does: `round` is
+    /// `floor(v * (1 / n) + 0.5) / (1 / n)` and `sgn` of NaN is NaN. `clamp`
+    /// is NaN when `v`, `min` or `max` is NaN (Go's `math.Min` and
+    /// `math.Max` return NaN, where Rust's `f64::min` and `max` return the
+    /// other operand), else `v` limited to `[min, max]`.
+    fn apply(self, v: f64) -> f64 {
+        match self {
+            Self::Abs => v.abs(),
+            Self::Ceil => v.ceil(),
+            Self::Floor => v.floor(),
+            Self::Sqrt => v.sqrt(),
+            Self::Exp => v.exp(),
+            Self::Ln => v.ln(),
+            Self::Log2 => v.log2(),
+            Self::Log10 => v.log10(),
+            Self::Sgn => {
+                if v < 0.0 {
+                    -1.0
+                } else if v > 0.0 {
+                    1.0
+                } else {
+                    v
+                }
+            }
+            Self::Round(to_nearest) => {
+                let inverse = 1.0 / to_nearest;
+                (v * inverse + 0.5).floor() / inverse
+            }
+            Self::Clamp(min, max) => {
+                if v.is_nan() || min.is_nan() || max.is_nan() {
+                    f64::NAN
+                } else {
+                    v.min(max).max(min)
+                }
+            }
+            Self::Timestamp | Self::Sort { .. } => v,
+        }
+    }
+}
+
+/// A function of one instant vector ([`InstantFn`]): the function of each
+/// point's value, from a vector `v` of any shape (a selector, an
+/// aggregation, `rate(..)`). The math functions and `timestamp` drop the
+/// name, as Prometheus does, and do not keep bands or rate edges: a bound on
+/// the argument is not one on the result. A point of a series that is
+/// interpolated stays so; a timing point passes unchanged.
+///
+/// `round`'s `to_nearest`, and `clamp`'s bounds, are numbers or arithmetic
+/// on numbers; `clamp` with `min > max` has no series, as in Prometheus.
+///
+/// `timestamp(v)` is the time of the sample behind each point, in seconds.
+/// Over a bare selector in grid mode that is the sample's time, which can
+/// precede the step; otherwise it is the point's own time, which is the
+/// step's (the time of a sample, in raw mode). A selector read per process
+/// group ([`SourceGroups`]) gives the point's time too.
+///
+/// `sort` and `sort_desc` order the series of an instant query
+/// ([`QueryOptions::instant`]) by their last value, ascending or
+/// descending, NaN last (as is a series with no point), and equal values in
+/// the order the argument gave them. The result keeps that order.
+/// Prometheus ignores both in a range query, where each step would order
+/// differently, and so does this: the argument is returned unchanged, with
+/// its name.
+fn build_instant_fn<'a, 'expr>(
+    ctx: &'a Ctx<'a>,
+    call: &'expr parser::Call,
+    mut f: InstantFn,
+) -> Result<Built<'a>, QueryError>
+where
+    'expr: 'a,
+{
+    let name = call.func.name;
+    let args = &call.args.args;
+    let number = |i: usize| {
+        number_param(ctx, args.get(i).map(|a| &**a)).ok_or_else(|| {
+            QueryError::Unsupported(format!(
+                "{name} takes a number, or arithmetic on numbers, as argument {}",
+                i + 1
+            ))
+        })
+    };
+    match name {
+        "round" if args.len() == 2 => f = InstantFn::Round(number(1)?),
+        "clamp" => f = InstantFn::Clamp(number(1)?, number(2)?),
+        "clamp_min" => f = InstantFn::Clamp(number(1)?, f64::INFINITY),
+        "clamp_max" => f = InstantFn::Clamp(f64::NEG_INFINITY, number(1)?),
+        _ => {}
+    }
+    let arg: &Expr = {
+        let mut a: &Expr = &args[0];
+        while let Expr::Paren(p) = a {
+            a = &p.expr;
+        }
+        a
+    };
+    let built = match (f, arg) {
+        (InstantFn::Timestamp, Expr::VectorSelector(sel)) => {
+            build_vector_selector_with(ctx, sel, true)?
+        }
+        _ => build(ctx, arg)?,
+    };
+    let Built::Series {
+        series,
+        metric_name,
+        metric_name_for_error,
+    } = built
+    else {
+        return Err(QueryError::Unsupported(format!(
+            "{name} requires a series-typed vector argument"
+        )));
+    };
+    if let InstantFn::Sort { descending } = f {
+        if !ctx.instant {
+            return Ok(Built::Series {
+                series,
+                metric_name,
+                metric_name_for_error,
+            });
+        }
+        let mut keyed: Vec<(f64, LabeledSeries<'a>)> = series
+            .into_iter()
+            .map(|ls| {
+                let points: Vec<Point> = ls.iter.collect();
+                let value = points
+                    .iter()
+                    .rev()
+                    .find(|p| !p.timing)
+                    .map_or(f64::NAN, |p| p.v);
+                (value, LabeledSeries::new(ls.labels, points.into_iter()))
+            })
+            .collect();
+        keyed.sort_by(|(a, _), (b, _)| match (a.is_nan(), b.is_nan()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) if descending => b.partial_cmp(a).unwrap(),
+            (false, false) => a.partial_cmp(b).unwrap(),
+        });
+        return Ok(Built::Series {
+            series: keyed.into_iter().map(|(_, ls)| ls).collect(),
+            metric_name,
+            metric_name_for_error,
+        });
+    }
+    if matches!(f, InstantFn::Clamp(min, max) if min > max) {
+        return Ok(Built::Series {
+            series: Vec::new(),
+            metric_name: None,
+            metric_name_for_error,
+        });
+    }
+    // Over a selector not read per process group the values are already the
+    // samples' times; elsewhere the point's own time is the answer.
+    let by_selector = matches!(arg, Expr::VectorSelector(_)) && ctx.groups.is_none();
+    let series = series
+        .into_iter()
+        .map(|ls| {
+            let iter = ls.iter.map(move |mut p| {
+                if p.timing {
+                    return p;
+                }
+                p.v = match f {
+                    InstantFn::Timestamp if by_selector => p.v,
+                    InstantFn::Timestamp => p.t as f64 / 1e9,
+                    f => f.apply(p.v),
+                };
+                p.bounds = None;
+                p.edges = None;
+                p
+            });
+            LabeledSeries::new(ls.labels, iter)
+        })
+        .collect();
+    Ok(Built::Series {
+        series,
+        metric_name: None,
+        metric_name_for_error,
+    })
+}
+
+/// `label_join(v, dst, separator, src...)`: each series of `v` gets `dst`
+/// set to the values of the `src` labels (`""` for one it lacks) joined by
+/// `separator`, or removed where that is `""`. With no `src` that is `""`.
+/// Values, bands and the metric name are untouched. Two series left with
+/// one label set are an error, as for [`build_label_replace`], and `dst` or
+/// a `src` naming `__name__` is not supported.
+fn build_label_join<'a, 'expr>(
+    ctx: &'a Ctx<'a>,
+    call: &'expr parser::Call,
+) -> Result<Built<'a>, QueryError>
+where
+    'expr: 'a,
+{
+    let args = &call.args.args;
+    if args.len() < 3 {
+        return Err(QueryError::ParseError(format!(
+            "label_join takes a vector, two strings and any label names; got {} arguments",
+            args.len()
+        )));
+    }
+    let strings: Vec<&str> = args[1..]
+        .iter()
+        .enumerate()
+        .map(|(i, a)| match &**a {
+            Expr::StringLiteral(s) => Ok(s.val.as_str()),
+            _ => Err(QueryError::ParseError(format!(
+                "label_join takes strings after the vector; argument {} is not a string",
+                i + 2
+            ))),
+        })
+        .collect::<Result<_, _>>()?;
+    let (dst, separator, sources) = (strings[0], strings[1], &strings[2..]);
+    let valid_name = |name: &str| {
+        let mut chars = name.chars();
+        chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    for name in sources.iter().chain([&dst]) {
+        if !valid_name(name) {
+            return Err(QueryError::ParseError(format!(
+                "label_join: invalid label name {name:?}"
+            )));
+        }
+    }
+    if dst == "__name__" || sources.contains(&"__name__") {
+        return Err(QueryError::Unsupported(
+            "label_join reading or writing __name__ is not supported".to_string(),
+        ));
+    }
+    let Built::Series {
+        series,
+        metric_name,
+        metric_name_for_error,
+    } = build(ctx, &args[0])?
+    else {
+        return Err(QueryError::Unsupported(
+            "label_join requires a series-typed first argument".to_string(),
+        ));
+    };
+    let series = series
+        .into_iter()
+        .map(|mut ls| {
+            let joined = sources
+                .iter()
+                .map(|src| ls.labels.inner.get(*src).map_or("", String::as_str))
+                .collect::<Vec<_>>()
+                .join(separator);
+            if joined.is_empty() {
+                ls.labels.inner.remove(dst);
+            } else {
+                ls.labels.inner.insert(dst.to_string(), joined);
+            }
+            ls
+        })
+        .collect();
+    let hold = match Join::for_mode(ctx.rate_mode, ctx.raw_hold_ns) {
+        Join::Latest(hold) => hold,
+        Join::Exact => 0,
+    };
+    let series = distinct_label_sets(series, ctx.start_ns, hold).map_err(|labels| {
+        QueryError::EvaluationError(format!(
+            "label_join: vector cannot contain metrics with the same labelset {}",
+            braces(&labels.inner)
+        ))
+    })?;
+    Ok(Built::Series {
+        series,
+        metric_name,
+        metric_name_for_error,
+    })
+}
+
 /// The most inner points one series of a subquery may have.
 const MAX_SUBQUERY_POINTS: u64 = 100_000;
 
@@ -1746,6 +2082,7 @@ where
         recording_keys: ctx.recording_keys.clone(),
         raw_hold_ns: 0,
         raw_depth: ctx.raw_depth,
+        instant: false,
     };
     /// One inner series: its labels, and its points' times, values and
     /// interpolated flags.
@@ -1920,6 +2257,12 @@ where
     }
     if call.func.name == "label_replace" {
         return build_label_replace(ctx, call);
+    }
+    if call.func.name == "label_join" {
+        return build_label_join(ctx, call);
+    }
+    if let Some(f) = InstantFn::of(call.func.name) {
+        return build_instant_fn(ctx, call, f);
     }
     if let Some(Expr::Subquery(sq)) = range_arg(call) {
         if is_over_time(call.func.name) {
@@ -2619,6 +2962,20 @@ fn build_vector_selector<'a, 'expr>(
 where
     'expr: 'a,
 {
+    build_vector_selector_with(ctx, sel, false)
+}
+
+/// [`build_vector_selector`], with each point's value the time in seconds
+/// of the sample behind it when `sample_times` (for `timestamp`). A selector
+/// read per process group ignores `sample_times` and gives its values.
+fn build_vector_selector_with<'a, 'expr>(
+    ctx: &'a Ctx<'a>,
+    sel: &'expr parser::VectorSelector,
+    sample_times: bool,
+) -> Result<Built<'a>, QueryError>
+where
+    'expr: 'a,
+{
     if let Some(groups) = ctx.groups {
         return build_per_source(ctx, groups, Leaf::Selector(sel));
     }
@@ -2664,7 +3021,7 @@ where
         .flat_map(|(gauges, interval_s)| {
             let staleness_ns = ctx.step_ns.max((interval_s * 1e9) as u64);
             gauges.series.into_iter().map(move |g| {
-                let producer = ctx.place(GaugeStepGrid::new(
+                let grid = GaugeStepGrid::new(
                     g.timestamps,
                     g.values,
                     ctx.start_ns,
@@ -2672,7 +3029,12 @@ where
                     ctx.step_ns,
                     staleness_ns,
                     matches!(ctx.rate_mode, RateMode::Raw),
-                ));
+                );
+                let producer = ctx.place(if sample_times {
+                    grid.with_sample_times()
+                } else {
+                    grid
+                });
                 LabeledSeries::new(g.labels, producer)
             })
         })

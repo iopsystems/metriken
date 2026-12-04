@@ -120,9 +120,18 @@ pub struct GaugeStepGrid {
     end_ns: u64,
     staleness_ns: u64,
     place: Placement,
+    /// Each point's value is the time in seconds of the sample behind it.
+    sample_times: bool,
 }
 
 impl GaugeStepGrid {
+    /// Give each point the time in seconds of the sample behind it as its
+    /// value, in place of the sample's value (`timestamp(v)`).
+    pub(crate) fn with_sample_times(mut self) -> Self {
+        self.sample_times = true;
+        self
+    }
+
     pub fn new(
         timestamps: Vec<u64>,
         values: GaugeValues,
@@ -138,6 +147,7 @@ impl GaugeStepGrid {
             end_ns,
             staleness_ns,
             place: Placement::new(raw, start_ns, step_ns),
+            sample_times: false,
         }
     }
 }
@@ -158,6 +168,11 @@ impl Iterator for GaugeStepGrid {
             if t.saturating_sub(ts) > self.staleness_ns {
                 continue;
             }
+            let val = if self.sample_times {
+                ts as f64 / 1e9
+            } else {
+                val
+            };
             return Some(Point::at(t, val));
         }
     }

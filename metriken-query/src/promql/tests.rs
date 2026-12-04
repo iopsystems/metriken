@@ -8181,3 +8181,233 @@ fn a_scalar_in_display_form_is_one_series() {
     };
     assert_eq!(result.len(), 1);
 }
+
+/// Gauges for the instant-vector functions: `g` holds -9, 4 and 7 in three
+/// series at every second from 1000 to 1005, and `slow` holds 1 every two
+/// seconds.
+fn create_instant_fn_source() -> Memory {
+    let mut source = Memory::new(1000);
+    let ts: Vec<u64> = (0u64..6).map(|s| (1000 + s) * 1_000_000_000).collect();
+    for (id, zone, value) in [("a", "us", -9i64), ("b", "eu", 4), ("c", "us", 7)] {
+        source.add_gauge(
+            "g",
+            Gauge {
+                labels: make_labels(&[("id", id), ("zone", zone)]),
+                timestamps: ts.clone(),
+                values: vec![value; ts.len()].into(),
+                windows: None,
+            },
+        );
+    }
+    source.add_gauge(
+        "slow",
+        Gauge {
+            labels: make_labels(&[("id", "s")]),
+            timestamps: vec![1_000_000_000_000, 1_002_000_000_000, 1_004_000_000_000],
+            values: vec![1i64; 3].into(),
+            windows: None,
+        },
+    );
+    source
+}
+
+/// `query` over [`create_instant_fn_source`] as a range query, each series
+/// as its `id` label (or the whole label set, less `__name__`), its last
+/// value and whether it carries `__name__`, in the order returned.
+fn instant_fn_query(query: &str) -> Result<Vec<(String, f64, bool)>, QueryError> {
+    let engine = QueryEngine::new(Arc::new(create_instant_fn_source()));
+    instant_fn_rows(engine.query_range(query, 1002.0, 1005.0, 1.0)?)
+}
+
+fn instant_fn_rows(result: QueryResult) -> Result<Vec<(String, f64, bool)>, QueryError> {
+    let row = |metric: &std::collections::HashMap<String, String>, last: f64| {
+        let mut labels: Vec<String> = metric
+            .iter()
+            .filter(|(k, _)| *k != "__name__")
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        labels.sort();
+        (labels.join(","), last, metric.contains_key("__name__"))
+    };
+    Ok(match result {
+        QueryResult::Matrix { result, .. } => result
+            .iter()
+            .map(|m| row(&m.metric, m.values.last().map_or(f64::NAN, |&(_, v)| v)))
+            .collect(),
+        QueryResult::Vector { result, .. } => {
+            result.iter().map(|s| row(&s.metric, s.value.1)).collect()
+        }
+        _ => panic!("not a matrix or vector"),
+    })
+}
+
+fn same_value(a: f64, b: f64) -> bool {
+    (a.is_nan() && b.is_nan()) || (a - b).abs() < 1e-9
+}
+
+/// Each math function over a selector and over an aggregation, against
+/// the values -9, 4 and 7 of series a, b and c.
+#[test]
+fn instant_vector_math_functions() {
+    let nan = f64::NAN;
+    let cases: &[(&str, [f64; 3])] = &[
+        ("abs(X)", [9.0, 4.0, 7.0]),
+        ("ceil(X / 4)", [-2.0, 1.0, 2.0]),
+        ("floor(X / 4)", [-3.0, 1.0, 1.0]),
+        ("round(X / 4)", [-2.0, 1.0, 2.0]),
+        ("round(X / 8, 0.5)", [-1.0, 0.5, 1.0]),
+        ("round(X, 5)", [-10.0, 5.0, 5.0]),
+        ("clamp(X, -5, 5)", [-5.0, 4.0, 5.0]),
+        ("clamp_min(X, 0)", [0.0, 4.0, 7.0]),
+        ("clamp_max(X, 2 + 3)", [-9.0, 4.0, 5.0]),
+        ("sqrt(X)", [nan, 2.0, 7f64.sqrt()]),
+        ("exp(X)", [(-9f64).exp(), 4f64.exp(), 7f64.exp()]),
+        ("ln(X)", [nan, 4f64.ln(), 7f64.ln()]),
+        ("log2(X)", [nan, 2.0, 7f64.log2()]),
+        ("log10(X)", [nan, 4f64.log10(), 7f64.log10()]),
+        ("sgn(X)", [-1.0, 1.0, 1.0]),
+        ("sgn(sqrt(X))", [nan, 1.0, 1.0]),
+        ("sgn(X * 0)", [0.0, 0.0, 0.0]),
+        // A NaN sample or bound gives NaN, as Go's math.Min and Max do.
+        ("clamp_max(sqrt(X), 10)", [nan, 2.0, 7f64.sqrt()]),
+        ("clamp_min(sqrt(X), 0)", [nan, 2.0, 7f64.sqrt()]),
+        ("clamp(X, NaN, 10)", [nan, nan, nan]),
+        ("clamp(X, -10, NaN)", [nan, nan, nan]),
+    ];
+    for (template, want) in cases {
+        for input in ["g", "sum by (id) (g)"] {
+            let query = template.replace('X', input);
+            let mut got = instant_fn_query(&query).unwrap_or_else(|e| panic!("{query}: {e}"));
+            got.sort_by(|a, b| a.0.cmp(&b.0));
+            assert_eq!(got.len(), 3, "{query}: {got:?}");
+            for ((labels, value, named), (id, want)) in
+                got.iter().zip(["id=a", "id=b", "id=c"].iter().zip(want))
+            {
+                assert!(labels.starts_with(id), "{query}: {labels}");
+                assert!(same_value(*value, *want), "{query} {id}: {value} != {want}");
+                assert!(!named, "{query}: __name__ is dropped");
+            }
+        }
+    }
+}
+
+/// The name is dropped by the math functions and `timestamp`, kept by
+/// `sort` and `label_join`.
+#[test]
+fn instant_vector_functions_and_the_metric_name() {
+    for query in ["abs(g)", "clamp_min(g, 1)", "timestamp(g)", "sgn(g)"] {
+        let got = instant_fn_query(query).unwrap();
+        assert_eq!(got.len(), 3, "{query}");
+        assert!(got.iter().all(|(_, _, named)| !named), "{query}: {got:?}");
+    }
+    for query in ["sort(g)", r#"label_join(g, "j", "-", "id", "zone")"#] {
+        let got = instant_fn_query(query).unwrap();
+        assert_eq!(got.len(), 3, "{query}");
+        assert!(got.iter().all(|(_, _, named)| *named), "{query}: {got:?}");
+    }
+}
+
+/// An argument of `abs` that is `rate(..)`, and arguments in parentheses.
+#[test]
+fn instant_vector_functions_take_a_rate_and_parentheses() {
+    let got = relabel_query(r#"abs((irate(task_cpu_usage{pid="10"}[5s])))"#).unwrap();
+    assert_eq!(
+        got,
+        vec![(kv(&[("comm", "java"), ("pid", "10")]), 3.0, false)]
+    );
+    let got = relabel_query(r#"clamp_max(irate(task_cpu_usage{pid="10"}[5s]), 2)"#).unwrap();
+    assert_eq!(
+        got,
+        vec![(kv(&[("comm", "java"), ("pid", "10")]), 2.0, false)]
+    );
+}
+
+/// `clamp` with `min > max` has no series.
+#[test]
+fn clamp_with_min_above_max_is_empty() {
+    assert_eq!(instant_fn_query("clamp(g, 5, 1)").unwrap(), vec![]);
+}
+
+/// Over a selector `timestamp` is the sample's time, which precedes the
+/// step; over an aggregation it is the step's.
+#[test]
+fn timestamp_is_the_samples_time_over_a_selector() {
+    let engine = QueryEngine::new(Arc::new(create_instant_fn_source()));
+    let at = |q: &str| instant_fn_rows(engine.query(q, Some(1003.0)).unwrap()).unwrap();
+    assert_eq!(at("timestamp(slow)"), vec![("id=s".into(), 1002.0, false)]);
+    assert_eq!(
+        at("timestamp(sum by (id) (slow))"),
+        vec![("id=s".into(), 1003.0, false)]
+    );
+    assert_eq!(at("timestamp(g)").len(), 3);
+    assert!(at("timestamp(g)").iter().all(|(_, v, _)| *v == 1003.0));
+}
+
+/// An instant query's series come back ordered by value; NaN is last.
+#[test]
+fn sort_orders_an_instant_query() {
+    let engine = QueryEngine::new(Arc::new(create_instant_fn_source()));
+    let ids = |q: &str| -> Vec<String> {
+        instant_fn_rows(engine.query(q, Some(1003.0)).unwrap())
+            .unwrap()
+            .into_iter()
+            .map(|(l, _, _)| l.split(',').next().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(ids("sort(g)"), ["id=a", "id=b", "id=c"]);
+    assert_eq!(ids("sort_desc(g)"), ["id=c", "id=b", "id=a"]);
+    assert_eq!(ids("sort_desc(sum by (id) (g))"), ["id=c", "id=b", "id=a"]);
+    assert_eq!(ids("sort(sum by (id) (g))"), ["id=a", "id=b", "id=c"]);
+    assert_eq!(ids("sort(sqrt(g))"), ["id=b", "id=c", "id=a"]);
+    // Equal values keep the argument's order, whatever their zeros' signs.
+    assert_eq!(ids("sort_desc(g * 0)"), ["id=a", "id=b", "id=c"]);
+    assert_eq!(ids("sort(g * 0)"), ["id=a", "id=b", "id=c"]);
+    assert_eq!(ids("sort(g * -0)"), ["id=a", "id=b", "id=c"]);
+}
+
+/// In a range query `sort` and `sort_desc` return their argument as it is.
+#[test]
+fn sort_in_a_range_query_changes_nothing() {
+    for f in ["sort", "sort_desc"] {
+        let sorted = instant_fn_query(&format!("{f}(g)")).unwrap();
+        let plain = instant_fn_query("g").unwrap();
+        assert_eq!(sorted, plain, "{f}");
+    }
+}
+
+#[test]
+fn label_join_joins_source_labels() {
+    for input in ["g", "sum by (id, zone) (g)"] {
+        let mut got =
+            instant_fn_query(&format!(r#"label_join({input}, "j", "-", "id", "zone")"#)).unwrap();
+        got.sort_by(|a, b| a.0.cmp(&b.0));
+        let labels: Vec<&str> = got.iter().map(|(l, _, _)| l.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "id=a,j=a-us,zone=us",
+                "id=b,j=b-eu,zone=eu",
+                "id=c,j=c-us,zone=us"
+            ],
+            "{input}"
+        );
+    }
+    // No sources removes the destination; a missing source reads as "".
+    let got = instant_fn_query(r#"label_join(g, "zone", ",")"#).unwrap();
+    assert!(got.iter().all(|(l, _, _)| !l.contains("zone")), "{got:?}");
+    let got = instant_fn_query(r#"label_join(g, "j", "/", "id", "none")"#).unwrap();
+    assert!(got.iter().any(|(l, _, _)| l.contains("j=a/")), "{got:?}");
+}
+
+#[test]
+fn label_join_refuses_bad_arguments() {
+    for (q, want) in [
+        (r#"label_join(g, "id", "", "zone")"#, "same labelset"),
+        (r#"label_join(g, "1x", "-", "id")"#, "invalid label name"),
+        (r#"label_join(g, "__name__", "-", "id")"#, "__name__"),
+        (r#"label_join(g, "j", "-", "__name__")"#, "__name__"),
+    ] {
+        let err = instant_fn_query(q).unwrap_err().to_string();
+        assert!(err.contains(want), "{q}: {err}");
+    }
+}
