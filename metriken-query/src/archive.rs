@@ -463,11 +463,11 @@ fn mark(plan: &Plan<'_>, table: &SamplerReader) -> Option<String> {
 /// A metric the archive holds that no recording the query reaches holds
 /// (`x{source="b"}` with `x` only in a, or a scope leaving out a) has no
 /// series, as in Prometheus: `x{source="b"} + y` is empty, and
-/// `x{source="b"} or y` is `y` (without `__name__`). It is still read as
-/// the kind the archive holds it as, so a bare counter fails with `x is a
-/// counter`; a name held as both histogram kinds is read as a counting
-/// histogram. A name the archive does not hold is `MetricNotFound` beside a
-/// held one (`x + nope`).
+/// `x{source="b"} or y` is `y`. Unlike Prometheus, an `or` of two names
+/// drops `__name__`. It is still read as the kind the archive holds it as,
+/// so a bare counter fails with `x is a counter`; a name held as both
+/// histogram kinds is read as a counting histogram. A name the archive does
+/// not hold is `MetricNotFound` beside a held one (`x + nope`).
 ///
 /// A query that reads no table is evaluated over an empty source, at the
 /// range and step asked for: one with no selector (`vector(1)`, `time()`,

@@ -111,13 +111,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no series and the rest of the query is evaluated: with `x` only in
   recording `a`, `x{source="b"} or y` gives `y`,
   `sum(x{source="b"}) or vector(0)` is 0, and `x{source="b"} + y` is still
-  empty. Scoped to recordings that do not
-  hold `x`, `sum(x) or vector(0)` is 0 and a plain `x` is empty. The
-  selector is still read as its kind: a bare `x` where `x` is a counter
-  fails with `x is a counter`, as it does when a recording the query reaches
-  holds it. A name held as a counting histogram in one recording and a gauge
-  histogram in another is read as a counting histogram, so
-  `histogram_quantile(0.5, h)` is empty rather than refused as both.
+  empty. Scoped to recordings that do not hold `x`, `sum(x) or vector(0)`
+  is 0 and a plain `x` is empty. The selector is still read as its kind: a
+  bare `x` where `x` is a counter fails with `x is a counter`, as it does
+  when a recording the query reaches holds it. A name held as a counting
+  histogram in one recording and a gauge histogram in another is read as a
+  counting histogram, so `histogram_quantile(0.5, h)` is empty rather than
+  refused as both.
 - **Fixed:** in metriken-query 0.10.0 through 0.52.2 a division by zero
   between two scalars (`1 / 0`) gave NaN; it is now ±Inf (NaN for `0 / 0`),
   as in Prometheus. This includes `scalar(...)` and `time()` operands, as
