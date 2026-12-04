@@ -2310,9 +2310,12 @@ fn only_arg(call: &parser::Call) -> Option<&Expr> {
 /// `scalar(v)`: at each evaluation time, the value of `v`'s series when it
 /// has exactly one with a point there, and NaN otherwise (no series, or more
 /// than one). In raw mode the series are joined as an aggregation joins
-/// them ([`Join::Latest`]); it is NaN at each of the joined result's timing
-/// points, and at each evaluation time where the result has no held value
-/// ([`held_at`]).
+/// them ([`Join::Latest`]): it has a point at each of the joined result's
+/// times, NaN at its timing points, and a lookup between them takes the
+/// value before as the join's hold does ([`held_at`]). In grid mode it is
+/// NaN at each evaluation time where the result has no point; raw mode adds
+/// no point there, since a NaN point at an evaluation time would end the
+/// hold of the value before it early.
 fn build_scalar<'a, 'expr>(
     ctx: &'a Ctx<'a>,
     call: &'expr parser::Call,
@@ -2368,9 +2371,11 @@ where
     for p in sums.iter().filter(|p| p.timing) {
         out.entry(p.t).or_insert(Point::at(p.t, f64::NAN));
     }
-    for t in eval_times(ctx) {
-        if held_at(&sums, t, ctx.rate_mode, ctx.raw_hold_ns).is_none() {
-            out.insert(t, Point::at(t, f64::NAN));
+    if matches!(ctx.rate_mode, RateMode::Grid) {
+        for t in eval_times(ctx) {
+            if held_at(&sums, t, ctx.rate_mode, ctx.raw_hold_ns).is_none() {
+                out.insert(t, Point::at(t, f64::NAN));
+            }
         }
     }
     Ok(Built::ScalarAt(out.into_values().collect()))
@@ -2410,9 +2415,12 @@ where
 /// `absent(v)`: 1 at each evaluation time where `v` has no point (in raw
 /// mode, where no series of `v` has a held value, [`held_at`]), as one
 /// series. Its labels are those [`absent_labels`] derives from the matchers
-/// of `v` when `v` is a selector; otherwise it has none. A selector naming
-/// a metric the source does not hold is an error, as it is outside
-/// `absent`.
+/// of `v` when `v` is a selector; otherwise it has none. A metric the
+/// source does not hold, anywhere in `v`, leaves `v` with no series, so
+/// `absent(nosuch)` and `absent(sum(nosuch))` are 1 at every evaluation
+/// time, as in Prometheus; outside `absent` such a metric is an error. Combined with a series,
+/// that 1 is an ordinary operand: `x * on() group_left absent(nosuch)` is
+/// `x`'s points with `x`'s labels (less `__name__`).
 fn build_absent<'a, 'expr>(
     ctx: &'a Ctx<'a>,
     call: &'expr parser::Call,
@@ -2428,17 +2436,15 @@ where
         )
     };
     let arg = only_arg(call).ok_or_else(unsupported)?;
-    let Built::Series {
-        series,
-        metric_name_for_error,
-        ..
-    } = build(ctx, arg)?
-    else {
-        return Err(unsupported());
+    // A metric the source does not hold, anywhere in `v`, leaves `v` with
+    // no series. Other errors (a counter read without rate(), a metric of
+    // another kind) are kept.
+    let series = match build(ctx, arg) {
+        Ok(Built::Series { series, .. }) => series,
+        Ok(_) => return Err(unsupported()),
+        Err(QueryError::MetricNotFound(_)) => Vec::new(),
+        Err(e) => return Err(e),
     };
-    if let Some(name) = &metric_name_for_error {
-        held_somewhere(ctx.source, name)?;
-    }
     // Each series with its timing points, which a raw hold is measured from.
     let read: Vec<Vec<Point>> = series.into_iter().map(|ls| ls.iter.collect()).collect();
     let points: Vec<Point> = eval_times(ctx)

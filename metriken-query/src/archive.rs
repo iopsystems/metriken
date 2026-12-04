@@ -76,9 +76,14 @@ struct Plan<'a> {
     /// The metric names the query references that some table of the
     /// archive holds (before pruning).
     held: Vec<String>,
-    /// Whether one of `held` is in none of `owners`: a matcher or the
-    /// scope left out every recording holding it.
+    /// Whether one of `held` that a selector outside `absent(...)` names is
+    /// in none of `owners`: a matcher or the scope left out every recording
+    /// holding it. Inside `absent`, such a metric has no series, which
+    /// `absent` answers.
     missing: bool,
+    /// Whether every selector of the query is inside an `absent(...)` call
+    /// (false for a query with no selector).
+    only_in_absent: bool,
     /// The query's scope, which `owners` already keeps to its sources.
     scope: Option<&'a crate::Scope>,
     /// How a recording's labels combine with its series' own
@@ -173,17 +178,29 @@ impl<'a> Plan<'a> {
             .into_iter()
             .filter(|n| unscoped.iter().any(|t| t.holds(n)))
             .collect();
-        let missing = held.iter().any(|n| !owners.iter().any(|t| t.holds(n)));
+        let outside = crate::promql::selectors_outside_absent(query)?;
+        let missing = held.iter().any(|n| {
+            outside.iter().any(|(names, _)| names.contains(n)) && !owners.iter().any(|t| t.holds(n))
+        });
+        let only_in_absent = outside.is_empty() && !selectors.is_empty();
         Ok(Self {
             reader,
             owners,
             labels,
             held,
             missing,
+            only_in_absent,
             scope,
             precedence,
             selectors,
         })
+    }
+
+    /// Whether the query reads no table: it has no selector (`vector(1)`),
+    /// or each of its selectors is inside `absent(...)` and names no metric
+    /// a recording the query reaches holds (`absent(nosuch)`).
+    fn reads_nothing(&self) -> bool {
+        self.selectors.is_empty() || (self.only_in_absent && self.owners.is_empty())
     }
 
     /// The owning tables grouped by recording, in first-table order.
@@ -420,9 +437,11 @@ fn mark(plan: &Plan<'_>, table: &SamplerReader) -> Option<String> {
 /// recording, and a name that is a different kind in two recordings the
 /// query reaches.
 /// A query with no selector (`vector(1)`, `time()`, `1 + 2`) reads nothing
-/// and is evaluated over an empty source, at the range and step asked for.
-/// Errors when the query has a selector and none names a metric the archive
-/// holds.
+/// and is evaluated over an empty source, at the range and step asked for;
+/// so is one whose selectors are all inside `absent(...)` and name no
+/// metric a recording it reaches holds (`absent(nosuch)` is 1). Errors when
+/// the query has a selector outside `absent` and none names a metric the
+/// archive holds.
 fn engine(plan: &Plan<'_>, query: &str) -> Result<Option<QueryEngine>, QueryError> {
     // A metric the archive holds that no recording the query reaches holds
     // (`x{source="b"} + y` with `x` only in a, or a scope leaving out a) has
@@ -431,7 +450,7 @@ fn engine(plan: &Plan<'_>, query: &str) -> Result<Option<QueryEngine>, QueryErro
     if plan.missing {
         return Ok(None);
     }
-    if plan.selectors.is_empty() {
+    if plan.reads_nothing() {
         let interval_ms = (plan.reader.interval() * 1e3).round().max(1.0) as u64;
         return Ok(Some(QueryEngine::new(Arc::new(
             metriken_storage::memory::Memory::new(interval_ms),
@@ -986,10 +1005,10 @@ impl MetricsSource for ArchiveReader {
         // On an archive of several recordings, at the archive's end whichever
         // recordings the query reaches: the engine's own default is the end
         // of what it reads, which would move with a label matcher.
-        // So too for a query that reads nothing (`time()`), which is
-        // evaluated over an empty source.
+        // So too for a query that reads nothing (`time()`, `absent(nosuch)`),
+        // which is evaluated over an empty source.
         let time = time.or_else(|| {
-            (self.recording_count() > 1 || plan.selectors.is_empty())
+            (self.recording_count() > 1 || plan.reads_nothing())
                 .then(|| ArchiveReader::time_range_ns(self).map(|(_, end)| end as f64 / 1e9))
                 .flatten()
         });
@@ -1331,8 +1350,9 @@ mod tests {
     }
 
     /// A query with no selector is evaluated over the range and step asked
-    /// for, alone or inside a larger expression; a selector naming a metric
-    /// the archive does not hold is still refused.
+    /// for, alone or inside a larger expression, and so is `absent` of a
+    /// metric the archive does not hold; outside `absent`, a selector naming
+    /// such a metric is still refused.
     #[test]
     fn a_query_naming_no_metric_is_evaluated() {
         let reader = archive(vec![recording(
@@ -1378,12 +1398,35 @@ mod tests {
             other => panic!("time(): {other:?}"),
         }
 
-        for query in [
-            "nope",
-            "vector(1) + nope",
-            "absent(nope)",
-            "nope or vector(0)",
-        ] {
+        // absent of a metric the archive does not hold is 1 at every step,
+        // labelled by its selector's equality matchers; at the archive's end
+        // as an instant query; and it reads no column.
+        let ones: Vec<(f64, f64)> = (1..=10).map(|t| (t as f64, 1.0)).collect();
+        let got = range("absent(nope)");
+        assert_eq!(got.len(), 1);
+        assert!(got[0].metric.is_empty());
+        assert_eq!(got[0].values, ones);
+        let got = range(r#"absent(nope{job="a"})"#);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].metric, labels(&[("job", "a")]).into_iter().collect());
+        assert_eq!(got[0].values, ones);
+        match MetricsSource::query(&reader, "absent(nope)", None).unwrap() {
+            QueryResult::Vector { result, .. } => {
+                assert_eq!(result.len(), 1);
+                assert_eq!(result[0].value, (5.0, 1.0));
+            }
+            other => panic!("absent(nope): {other:?}"),
+        }
+        assert!(MetricsSource::columns(&reader, "absent(nope)")
+            .unwrap()
+            .is_empty());
+        // Beside a held metric, absent(nope)'s 1 is an ordinary operand.
+        assert_eq!(
+            series(&reader, "x * on() group_left absent(nope)"),
+            series(&reader, "x * 1")
+        );
+
+        for query in ["nope", "vector(1) + nope", "nope or vector(0)"] {
             let err = reader
                 .query_range_opts(query, 1.0, 10.0, 1.0, &QueryOptions::default())
                 .expect_err(query);
@@ -1392,6 +1435,51 @@ mod tests {
                 "{query}: {err}"
             );
         }
+    }
+
+    /// `absent` of a metric held only by a recording its matchers leave out
+    /// is 1, alone or beside a selector that reads the other recording.
+    #[test]
+    fn absent_of_a_metric_another_recording_holds_is_one() {
+        let reader = archive(vec![
+            recording(
+                &[("source", "a")],
+                vec![("t", typed_table("x", "gauge", &[(&[], 1)], 5))],
+            ),
+            recording(
+                &[("source", "b")],
+                vec![("t", typed_table("y", "gauge", &[(&[], 2)], 5))],
+            ),
+        ]);
+        let range = |query: &str| {
+            let result = reader
+                .query_range_opts(query, 1.0, 10.0, 1.0, &QueryOptions::default())
+                .unwrap_or_else(|e| panic!("{query}: {e}"));
+            let QueryResult::Matrix { result, .. } = result else {
+                panic!("{query}: not a matrix");
+            };
+            result
+        };
+        let got = range(r#"absent(x{source="b"})"#);
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            got[0].metric,
+            labels(&[("source", "b")]).into_iter().collect()
+        );
+        let ones: Vec<(f64, f64)> = (1..=10).map(|t| (t as f64, 1.0)).collect();
+        assert_eq!(got[0].values, ones);
+        // x in a has samples to 5 s, each held a step: absent from 7 s.
+        let got = range(r#"absent(x{source="a"})"#);
+        assert_eq!(got[0].values[0], (7.0, 1.0));
+        assert_eq!(
+            series(
+                &reader,
+                r#"y{source="b"} * on() group_left absent(x{source="b"})"#
+            ),
+            series(&reader, r#"y{source="b"} * 1"#)
+        );
+        // Outside absent, x has no series in b, and neither has the query.
+        assert!(series(&reader, r#"y{source="b"} * on() group_left x{source="b"}"#).is_empty());
     }
 
     /// A label neither a series nor its recording carries matches as `""`,
