@@ -163,6 +163,22 @@ pub(crate) fn unscale_groups(samples: &mut [MatrixSample], scales: &HashMap<Labe
     }
 }
 
+/// [`unscale_groups`] for quantile samples, whose `quantile` label is not a
+/// group label.
+pub(crate) fn unscale_quantile_groups(samples: &mut [MatrixSample], scales: &HashMap<Labels, f64>) {
+    for s in samples {
+        let mut key = Labels::default();
+        for (k, v) in &s.metric {
+            if k != "__name__" && k != "quantile" {
+                key.inner.insert(k.clone(), v.clone());
+            }
+        }
+        if let Some(scale) = scales.get(&key) {
+            unscale_sample(s, *scale);
+        }
+    }
+}
+
 fn unscale_sample(s: &mut MatrixSample, scale: f64) {
     if scale == 1.0 {
         return;

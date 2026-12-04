@@ -22,6 +22,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### metriken-query (unreleased)
 
+- **Added:** `histogram_quantile(q, sum(h))`, `histogram_quantile(q, sum by
+  (...) (h))` and `sum without (...)`, for counting and gauge histograms.
+  Each failed with "second argument must be a metric name". The quantile is
+  taken over each group's summed buckets, one result per group labelled with
+  the group's labels and `quantile`; `sum(h)` is the same as a bare `h`,
+  which already summed every selected series. These are native histograms,
+  whose series carry no `le` label, so the classic `sum by (le) (h)` is
+  `sum(h)`, and `sum by (le, cpu) (h)` is `sum by (cpu) (h)`. Series of
+  different grouping powers are summed under the coarsest one among the
+  series read, in every group. Other aggregations (`avg`, `max`, ...) of a
+  histogram, and `sum` of anything but a histogram selector, are refused with
+  an error naming the `sum` form. `sum by (...)` naming `quantile` is
+  refused, and so is `sum without (...)` not naming it when a selected series
+  has a `quantile` label, since the result's own `quantile` label would be
+  replaced.
+- **Fixed:** in metriken-query 0.52.2 and earlier,
+  `histogram_quantile(q, h offset d)` and `histogram_quantile(q, h @ t)`
+  ignored the modifier and returned the un-shifted values. `offset` and `@`
+  on the selector are now refused with an error naming the modifier, bare or
+  under `sum`.
 - **Added:** functions of an instant vector: `abs`, `ceil`, `floor`,
   `round` (with `to_nearest`), `clamp`, `clamp_min`, `clamp_max`, `sqrt`,
   `exp`, `ln`, `log2`, `log10`, `sgn`, `timestamp`, `sort`, `sort_desc` and
