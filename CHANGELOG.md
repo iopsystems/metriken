@@ -76,21 +76,24 @@ Requires metriken-storage 0.14.2.
 
 ### metriken-storage (unreleased)
 
-- **Changed:** `RezDb::is_dendro` and `RezDb::open` identify a file that
-  carries dendro's stamp but that SQLite refuses as not a database as a
-  dendro archive, where they failed with `failed to read <path>'s
-  application_id: file is not a database`. Both still read `application_id`
-  through SQLite first, and read the header with `dendro::archive::sniff`
-  only when SQLite refuses the file. `RezDb::open_bytes` reads the stamp
-  with `dendro::archive::sniff_bytes` before SQLite. They will recognize a
-  dendro format v6 file (which is not SQLite) once metriken-storage builds
-  against a dendro whose `sniff` reports v6. `is_dendro` returns `false`
-  for any non-empty file that is not SQLite, including one shorter than its
-  100-byte header and a v6 file, where it returned an error. `open`'s
+- **Changed:** when a file carries dendro's stamp and SQLite refuses it as
+  not a database, `RezDb::is_dendro` calls it dendro and `RezDb::open`
+  refuses it as one, where both failed with `failed to read <path>'s
+  application_id: file is not a database`. `RezDb::open_bytes` refuses such
+  bytes as a dendro archive too, where it failed with `failed to read the
+  uploaded file's application_id: file is not a database`. Both path
+  functions still read `application_id` through SQLite first, and read the
+  header with `dendro::archive::sniff` only when SQLite refuses the file.
+  `is_dendro` returns `false`, where it returned an error, for a file of 2
+  bytes or more that SQLite refuses as not a database and that carries no
+  stamp, including one shorter than the 100-byte header and a dendro format
+  v6 file (which dendro 0.8.3's `sniff` does not recognise). `open`'s
   errors for a missing file and for a file that is neither SQLite nor
   stamped are unchanged.
-- **Changed:** `ArchiveReader::from_catalog` (and so `open_read_groups`
-  and `rez::open_recordings`) reads every table through the catalog the
+- **Changed:** `ArchiveReader::from_catalog` (and so
+  `ArchiveReader::open_read_groups`,
+  `ArchiveReader::open_read_groups_overlaid`, `rez::open_recordings` and
+  `rez::open_with_pool`) reads every table through the catalog the
   archive was opened with. A file's tables used to reopen it once per
   table on its first query and once per catalog question (occupant
   streams, an identity index, `has_row_in`); the `reopen` argument is no

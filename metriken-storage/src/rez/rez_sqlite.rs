@@ -118,8 +118,9 @@ enum Stamp {
     Dendro,
     /// A SQLite database without the stamp, such as a `.rez`.
     NotDendro,
-    /// Not a SQLite database and not stamped (a dendro format v6 file
-    /// included, to dendro 0.8.3), with the error SQLite gave.
+    /// Not a SQLite database and not stamped (including a dendro format v6
+    /// file, which dendro 0.8.3's `sniff` does not recognise), with the error
+    /// SQLite gave.
     NotADatabase(String),
 }
 
@@ -129,7 +130,7 @@ enum Stamp {
 /// refuses the file as not a database is the header read with
 /// [`dendro::archive::sniff`], so that a stamped file SQLite cannot open,
 /// such as a dendro format v6 file, is still recognised. The order matters
-/// on unix: `sniff` opens and closes its own descriptor, and closing any
+/// on unix: `sniff` opens and closes its own descriptor. Closing any
 /// descriptor of a file releases every POSIX advisory lock this process
 /// holds on it, including the locks of another SQLite connection in this
 /// process that has the file open (SQLite's "How To Corrupt An SQLite
@@ -1349,7 +1350,8 @@ mod tests {
     }
 
     /// A file that starts with dendro format v6's magic (dendro's
-    /// `docs/FORMAT-v6.md` §2). dendro 0.8.3's `sniff` reports it as not an archive, so `is_dendro` answers
+    /// `docs/FORMAT-v6.md` §2). dendro 0.8.3's `sniff` reports it as not an
+    /// archive, so `is_dendro` answers
     /// `false`. This test fails once metriken-storage builds against a dendro
     /// whose `sniff` reports v6; then assert `true` and that `open` refuses it
     /// as dendro.
@@ -1500,6 +1502,37 @@ mod tests {
             write_from_another_process(&path),
             WRITER_LOCKED,
             "open released this process's lock"
+        );
+
+        holder.execute_batch("COMMIT").unwrap();
+        assert_eq!(write_from_another_process(&path), 0);
+    }
+
+    /// `is_dendro` of a file that a connection in this process holds an
+    /// exclusive lock on fails with SQLite's error and leaves the lock in
+    /// place. SQLite cannot read the `application_id` pragma under that
+    /// lock, so this is the case in which only an error other than "not a
+    /// database" keeps `sniff` from opening the file outside SQLite.
+    #[cfg(unix)]
+    #[test]
+    fn a_locked_file_is_not_sniffed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("held.db");
+        let holder = Connection::open(&path).unwrap();
+        holder
+            .execute_batch(
+                "PRAGMA journal_mode = DELETE; CREATE TABLE t (x INTEGER);
+                 BEGIN EXCLUSIVE; INSERT INTO t VALUES (1);",
+            )
+            .unwrap();
+        assert_eq!(write_from_another_process(&path), WRITER_LOCKED);
+
+        let err = RezDb::is_dendro(&path).unwrap_err();
+        assert!(err.contains("database is locked"), "{err}");
+        assert_eq!(
+            write_from_another_process(&path),
+            WRITER_LOCKED,
+            "is_dendro released this process's lock"
         );
 
         holder.execute_batch("COMMIT").unwrap();

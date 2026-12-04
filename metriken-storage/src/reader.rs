@@ -453,9 +453,10 @@ const EVICTED_ATTEMPTS: usize = 3;
 ///
 /// On a live archive, retention can remove rows between the catalog read
 /// that listed them and the read of their bytes. A catalog may refresh its
-/// view only between [`read_snapshot`](Catalog::read_snapshot)s (dendro's
-/// format v6 reader does; dendro's `docs/FORMAT-v6.md` §12.1), so a retry
-/// reads the archive as it is now only if each run is in a new snapshot.
+/// view when a [`read_snapshot`](Catalog::read_snapshot) starts and not
+/// inside one (dendro's format v6 reader; dendro's `docs/FORMAT-v6.md`
+/// §12.1), so a retry reads the archive as it is now only if each run is in
+/// a new snapshot.
 /// Every caller here runs `f` that way, opening a snapshot inside `f`:
 ///
 /// - opening the archive: the source lists;
@@ -688,10 +689,10 @@ impl crate::SegmentStore for DbSegmentStore {
                 // By the listed entry, not the number alone: a number reused
                 // since the listing names a segment whose rows may already be
                 // in this view's tail. That segment reads as gone.
-                // Each attempt in a new snapshot: under a catalog that refreshes
-                // its view only between snapshots (dendro's `docs/FORMAT-v6.md`
-                // §12.1), an eviction retried in the same view would read the
-                // same stale listing.
+                // Each attempt in a new snapshot: a catalog may refresh its
+                // view when a snapshot starts and not inside one (dendro's
+                // `docs/FORMAT-v6.md` §12.1), so an eviction retried in the
+                // same snapshot would read the same stale listing.
                 let bytes = self.db.with(|db| {
                     in_snapshot(db, || {
                         db.segment_bytes_matching(self.recording_id, &self.sampler, seq, &meta)

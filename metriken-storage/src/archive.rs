@@ -32,9 +32,10 @@ pub fn segment_props(compression: Compression) -> parquet::file::properties::Wri
         .build()
 }
 
-/// Opens an archive's catalog again. [`ArchiveReader::from_catalog`](crate::ArchiveReader::from_catalog)
-/// takes one and does not call it: every table reads through the catalog the
-/// archive was opened with.
+/// Opens an archive's catalog again.
+/// [`from_catalog`](crate::ArchiveReader::from_catalog) takes one and does
+/// not call it: every table reads through the catalog the archive was opened
+/// with.
 pub type Reopen = Arc<dyn Fn() -> Result<Box<dyn Catalog>, String> + Send + Sync>;
 
 /// Reads the caller rows kept under a table's name into a relabelling of its
