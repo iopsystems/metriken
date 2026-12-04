@@ -191,10 +191,18 @@ impl<'a> Plan<'a> {
             list(SamplerReader::holds_counter, &mut unreached.counters);
             list(SamplerReader::holds_gauge, &mut unreached.gauges);
             list(SamplerReader::holds_histogram, &mut unreached.histograms);
-            list(
-                SamplerReader::holds_gauge_histogram,
-                &mut unreached.gauge_histograms,
-            );
+            // A name held as both histogram kinds is listed as a counting
+            // histogram only. Listed as both, `reads_gauge_histogram` refuses
+            // it, where an out-of-reach name of any other kind reads empty.
+            // Of the two kinds, the counting histogram is the one every
+            // histogram function reads; a gauge histogram is refused by those
+            // taking the difference between rows (`gauge_histogram_refused`).
+            if !unreached.histograms.contains(n) {
+                list(
+                    SamplerReader::holds_gauge_histogram,
+                    &mut unreached.gauge_histograms,
+                );
+            }
         }
         let outside = crate::promql::selectors_outside_absent(query)?;
         let only_in_absent = outside.is_empty() && !selectors.is_empty();
@@ -1586,6 +1594,87 @@ mod tests {
                 "{query}: {err}"
             );
         }
+    }
+
+    /// A metric out of a query's reach is read as the kind the archive holds
+    /// it as: a counter through `rate()`, and a name held as a counting
+    /// histogram in one recording and a gauge histogram in another through
+    /// `histogram_quantile` without the mixed-kind refusal.
+    #[test]
+    fn a_metric_out_of_reach_is_read_as_its_kind() {
+        use crate::segmented::tests::{segment_gauge_histogram, segment_histogram};
+        use crate::{Scope, ScopedSource, SourceRef};
+        let n = histogram::Config::new(4, 10).unwrap().total_buckets();
+        let rows: Vec<(u64, Vec<u64>)> = (1..=5u64)
+            .map(|k| {
+                let mut b = vec![0u64; n];
+                b[20] = k;
+                (k * S, b)
+            })
+            .collect();
+        let reader = archive(vec![
+            recording(
+                &[("source", "a")],
+                vec![
+                    ("z", counter_table("z", &[(&[], 1)], 5)),
+                    ("h", segment_histogram("h", 4, 10, &rows)),
+                ],
+            ),
+            recording(
+                &[("source", "b")],
+                vec![("h", segment_gauge_histogram("h", 4, 10, &rows))],
+            ),
+            recording(
+                &[("source", "c")],
+                vec![("y", typed_table("y", "gauge", &[(&[], 2)], 5))],
+            ),
+        ]);
+        let only_c = QueryOptions::default().with_scope(Some(Arc::new(
+            Scope::new(vec![ScopedSource::new(SourceRef::Position(2), None)]).unwrap(),
+        )));
+        let range = |query: &str| {
+            reader
+                .query_range_opts(query, 1.0, 10.0, 1.0, &only_c)
+                .map(|result| {
+                    let QueryResult::Matrix { result, .. } = result else {
+                        panic!("{query}: not a matrix");
+                    };
+                    result
+                })
+        };
+        let ok = |query: &str| range(query).unwrap_or_else(|e| panic!("{query}: {e}"));
+        let zeros: Vec<(f64, f64)> = (1..=10).map(|t| (t as f64, 0.0)).collect();
+
+        assert!(ok("rate(z[1m])").is_empty());
+        let got = ok("sum(rate(z[1m])) or vector(0)");
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].values, zeros);
+        let err = range("z").expect_err("z");
+        assert!(err.to_string().contains("z is a counter"), "{err}");
+
+        assert!(ok("histogram_quantile(0.5, h)").is_empty());
+        // `histogram_irate` refuses a gauge histogram, so this checks h is
+        // listed as a counting histogram.
+        assert!(ok("histogram_irate(h)").is_empty());
+        // A set operator against a `histogram_quantile` result is refused in
+        // reach as well (`build_set_op`); out of reach it gets that error,
+        // not the mixed-kind refusal.
+        let err = range("histogram_quantile(0.5, h) or vector(0)").expect_err("or");
+        let in_reach = reader
+            .query_range_opts(
+                r#"histogram_quantile(0.5, h{source="a"}) or vector(0)"#,
+                1.0,
+                10.0,
+                1.0,
+                &QueryOptions::default(),
+            )
+            .expect_err("in reach");
+        assert_eq!(err.to_string(), in_reach.to_string());
+        assert!(
+            err.to_string()
+                .contains("set operator against a histogram_quantile result"),
+            "{err}"
+        );
     }
 
     /// A label neither a series nor its recording carries matches as `""`,

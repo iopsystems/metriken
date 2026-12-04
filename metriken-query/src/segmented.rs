@@ -566,13 +566,52 @@ pub(crate) mod tests {
         labels: &[(&str, &str)],
         rows: &[(u64, Option<Vec<u64>>)],
     ) -> Vec<u8> {
+        segment_histogram_typed(
+            name,
+            "histogram",
+            grouping_power,
+            max_value_power,
+            labels,
+            rows,
+        )
+    }
+
+    /// [`segment_histogram`] of a gauge histogram (`metric_type =
+    /// gauge_histogram`).
+    pub(crate) fn segment_gauge_histogram(
+        name: &str,
+        grouping_power: u8,
+        max_value_power: u8,
+        rows: &[(u64, Vec<u64>)],
+    ) -> Vec<u8> {
+        let rows: Vec<(u64, Option<Vec<u64>>)> =
+            rows.iter().map(|(t, b)| (*t, Some(b.clone()))).collect();
+        segment_histogram_typed(
+            name,
+            "gauge_histogram",
+            grouping_power,
+            max_value_power,
+            &[],
+            &rows,
+        )
+    }
+
+    /// [`segment_histogram_nullable`] with a column of `metric_type`.
+    fn segment_histogram_typed(
+        name: &str,
+        metric_type: &str,
+        grouping_power: u8,
+        max_value_power: u8,
+        labels: &[(&str, &str)],
+        rows: &[(u64, Option<Vec<u64>>)],
+    ) -> Vec<u8> {
         use arrow::array::ListArray;
         use arrow::buffer::NullBuffer;
         use arrow::buffer::OffsetBuffer;
 
         let mut meta = HashMap::new();
         meta.insert("metric".to_string(), name.to_string());
-        meta.insert("metric_type".to_string(), "histogram".to_string());
+        meta.insert("metric_type".to_string(), metric_type.to_string());
         meta.insert("grouping_power".to_string(), grouping_power.to_string());
         meta.insert("max_value_power".to_string(), max_value_power.to_string());
         for (k, v) in labels {
