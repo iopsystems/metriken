@@ -1878,8 +1878,8 @@ where
             metric_name_for_error,
         });
     }
-    // Over a selector the values are already the samples'
-    // times; elsewhere the point's own time is the answer.
+    // Over a selector the values are already the samples' times; elsewhere
+    // the point's own time is the answer.
     let by_selector = matches!(arg, Expr::VectorSelector(_)) && ctx.groups.is_none();
     let series = series
         .into_iter()
