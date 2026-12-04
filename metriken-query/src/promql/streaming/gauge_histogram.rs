@@ -28,7 +28,7 @@ use ::histogram::{Config, CumulativeROHistogramRef};
 
 use super::histogram::{
     apply_quantiles, assign_group_index, bucket_weighted_sum, build_grouped_output, flush_accum,
-    quantile_keys, quantile_samples, Accum, QuantileRow,
+    grouped_quantile_samples, quantile_keys, Accum, QuantileRow,
 };
 use super::{derive_group_labels, GroupBy};
 use crate::histogram_stream::{common_config, HistogramRow, HistogramStream};
@@ -176,11 +176,14 @@ fn add_state(snapshot: &HistogramSnapshot, accum: &mut Accum) {
     }
 }
 
-/// `quantiles` of the summed state of every series at each of `times`, one
-/// `MatrixSample` per quantile, labelled as the counting form labels them.
+/// `quantiles` of the summed state of each group of series `group_by` makes
+/// at each of `times`, one `MatrixSample` per group and quantile, labelled
+/// as the counting form labels them. `GroupBy::Include(&[])` sums every
+/// series into one group with no labels of its own.
 pub(crate) fn quantiles(
     parts: Vec<Part>,
     quantiles_in: &[f64],
+    group_by: GroupBy<'_>,
     times: &[u64],
     metric_name: &str,
 ) -> Vec<MatrixSample> {
@@ -192,15 +195,24 @@ pub(crate) fn quantiles(
     if keys.is_empty() || m.series.is_empty() {
         return Vec::new();
     }
-    let series_group = vec![0; m.series.len()];
-    let mut outputs: Vec<Vec<QuantileRow>> = vec![Vec::new(); quantiles_in.len()];
+    let mut group_keys: Vec<Labels> = Vec::new();
+    let series_group: Vec<usize> = m
+        .series
+        .iter()
+        .map(|labels| assign_group_index(&mut group_keys, derive_group_labels(labels, group_by)))
+        .collect();
+    let groups = group_keys.len();
+    let mut outputs: Vec<Vec<Vec<QuantileRow>>> =
+        vec![vec![Vec::new(); quantiles_in.len()]; groups];
     let (mut idx, mut cnt) = (Vec::new(), Vec::new());
-    walk(m, times, &series_group, 1, |t, accums, _| {
-        if flush_accum(&mut accums[0], &mut idx, &mut cnt) {
-            apply_quantiles(config, &idx, &cnt, &floats, &keys, t, &mut outputs);
+    walk(m, times, &series_group, groups, |t, accums, _| {
+        for (accum, out) in accums.iter_mut().zip(outputs.iter_mut()) {
+            if flush_accum(accum, &mut idx, &mut cnt) {
+                apply_quantiles(config, &idx, &cnt, &floats, &keys, t, out);
+            }
         }
     });
-    quantile_samples(quantiles_in, outputs, metric_name)
+    grouped_quantile_samples(quantiles_in, group_keys, outputs, metric_name)
 }
 
 /// `histogram_count`, `histogram_sum` or `histogram_mean` of the summed
@@ -470,7 +482,14 @@ mod tests {
             "free"
         )
         .is_empty());
-        assert!(quantiles(vec![(stream(rows, 1), S)], &[0.5], &[10 * S], "free").is_empty());
+        assert!(quantiles(
+            vec![(stream(rows, 1), S)],
+            &[0.5],
+            GroupBy::Include(&[]),
+            &[10 * S],
+            "free"
+        )
+        .is_empty());
     }
 
     /// The quantile is the state's, from the bucket it lands in: of 3 items
@@ -482,7 +501,13 @@ mod tests {
             (0, 10 * S, snap(&[(1, 2)])),
             (1, 10 * S, snap(&[(1, 1), (3, 1)])),
         ];
-        let got = quantiles(vec![(stream(rows, 2), S)], &[0.5, 1.0], &[10 * S], "free");
+        let got = quantiles(
+            vec![(stream(rows, 2), S)],
+            &[0.5, 1.0],
+            GroupBy::Include(&[]),
+            &[10 * S],
+            "free",
+        );
         let by_q: Vec<(String, f64)> = got
             .iter()
             .map(|m| (m.metric["quantile"].clone(), m.values[0].1))

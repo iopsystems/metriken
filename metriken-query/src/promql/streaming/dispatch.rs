@@ -12,9 +12,10 @@
 //! * `avg_over_time(metric[range])` / `idelta(metric[range])` — gauge
 //!   producers; `deriv(metric[range])` — the slope of a gauge's or a
 //!   counter's values.
-//! * `histogram_quantile(q, metric)` — single-quantile histogram
-//!   extraction. Output is `Built::Materialized` since the streaming
-//!   histogram pipeline emits ready-made `MatrixSample`s.
+//! * `histogram_quantile(q, metric)` and `histogram_quantile(q, sum [by |
+//!   without (..)] (metric))` — single-quantile histogram extraction, per
+//!   group of summed series. Output is `Built::Materialized` since the
+//!   streaming histogram pipeline emits ready-made `MatrixSample`s.
 //! * `sum/avg/min/max/count/group/stddev/stdvar [by | without (..)] (...)`,
 //!   `quantile(φ, ...)` and `count_values("label", ...)` — aggregators over
 //!   any series-typed inner.
@@ -2875,8 +2876,98 @@ fn series_scalar_at_op<'a>(
         .collect()
 }
 
-/// `histogram_quantile(q, metric{matchers})` — single-quantile case
-/// of the histogram quantile pipeline.
+/// The grouping `histogram_quantile`'s second argument sums a histogram's
+/// series by: its labels and whether they are kept (`by`) or dropped
+/// (`without`).
+struct QuantileGrouping {
+    labels: Vec<String>,
+    without: bool,
+}
+
+impl QuantileGrouping {
+    fn group_by(&self) -> GroupBy<'_> {
+        if self.without {
+            GroupBy::Exclude(&self.labels)
+        } else {
+            GroupBy::Include(&self.labels)
+        }
+    }
+}
+
+/// `histogram_quantile`'s second argument: a histogram selector, or `sum`
+/// of one with an optional `by`/`without` clause, parenthesized or not. The
+/// selector and the grouping of its series; a bare selector and `sum` with
+/// no clause both sum every series into one group.
+///
+/// The histograms are native: a series holds every bucket, and no series
+/// carries an `le` label. `le` in a `by` clause is dropped, so the
+/// classic form `sum by (le) (h)` is `sum(h)` and `sum by (le, cpu) (h)`
+/// is `sum by (cpu) (h)`. A `without` clause is taken as written.
+fn quantile_operand(
+    expr: &Expr,
+) -> Result<(&parser::VectorSelector, QuantileGrouping), QueryError> {
+    fn unparen(mut e: &Expr) -> &Expr {
+        while let Expr::Paren(p) = e {
+            e = &p.expr;
+        }
+        e
+    }
+    let all = || QuantileGrouping {
+        labels: Vec::new(),
+        without: false,
+    };
+    match unparen(expr) {
+        Expr::VectorSelector(sel) => Ok((sel, all())),
+        Expr::Aggregate(agg) => {
+            let op = agg.op.to_string();
+            if op != "sum" {
+                return Err(QueryError::Unsupported(format!(
+                    "histogram_quantile takes `sum` of a histogram, which adds the series' \
+                     buckets, as in histogram_quantile(0.99, sum by (cpu) (h)); `{op}` of a \
+                     histogram is not defined"
+                )));
+            }
+            let Expr::VectorSelector(sel) = unparen(&agg.expr) else {
+                return Err(QueryError::ParseError(
+                    "histogram_quantile's `sum` takes a histogram metric name, as in \
+                     histogram_quantile(0.99, sum by (cpu) (h))"
+                        .to_string(),
+                ));
+            };
+            let grouping = match &agg.modifier {
+                None => all(),
+                Some(parser::LabelModifier::Include(ls)) => QuantileGrouping {
+                    labels: ls.labels.iter().filter(|l| *l != "le").cloned().collect(),
+                    without: false,
+                },
+                Some(parser::LabelModifier::Exclude(ls)) => QuantileGrouping {
+                    labels: ls.labels.clone(),
+                    without: true,
+                },
+            };
+            Ok((sel, grouping))
+        }
+        _ => Err(QueryError::ParseError(
+            "histogram_quantile second argument must be a metric name, or `sum` of one, as in \
+             histogram_quantile(0.99, sum by (cpu) (h))"
+                .to_string(),
+        )),
+    }
+}
+
+/// `histogram_quantile(q, h)`, `histogram_quantile(q, sum(h))` and
+/// `histogram_quantile(q, sum by|without (...) (h))`: the quantile of the
+/// summed buckets of each group of `h`'s selected series
+/// ([`quantile_operand`]), one result per group, labelled with the group's
+/// labels, `__name__` and `quantile`. Every series is summed into one group
+/// when there is no clause. Series of different bucket layouts are read
+/// rebucketed to the coarsest layout among them (the counting form when its
+/// streams merge, the gauge form in `gauge_histogram`), and a group whose
+/// rows are stored at two scales is refused ([`Scales::group_scales`]). A
+/// metric held both as a counting and a gauge histogram is refused
+/// (`reads_gauge_histogram`).
+///
+/// [`Scales::group_scales`]: crate::promql::scale::Scales::group_scales
 fn build_histogram_quantile<'a, 'expr>(
     ctx: &'a Ctx<'a>,
     call: &'expr parser::Call,
@@ -2900,11 +2991,8 @@ where
             "histogram_quantile quantile must be between 0.0 and 1.0, got {quantile}"
         )));
     }
-    let Expr::VectorSelector(sel) = &*call.args.args[1] else {
-        return Err(QueryError::ParseError(
-            "histogram_quantile second argument must be a metric name".to_string(),
-        ));
-    };
+    let (sel, grouping) = quantile_operand(&call.args.args[1])?;
+    let group_by = grouping.group_by();
     let metric_name = sel
         .name
         .as_deref()
@@ -2920,7 +3008,7 @@ where
         );
         let result = match read {
             Some((parts, times)) => {
-                super::gauge_histogram::quantiles(parts, &[quantile], &times, metric_name)
+                super::gauge_histogram::quantiles(parts, &[quantile], group_by, &times, metric_name)
             }
             None => {
                 nothing_read(ctx.source, metric_name, MetricKind::GaugeHistogram)?;
@@ -2946,9 +3034,10 @@ where
         });
     };
     let (stream, scales) = crate::promql::scale::Scales::watch(stream);
-    let mut result = stream.quantiles(&[quantile], ctx.start_ns, ctx.end_ns, None, metric_name);
-    let scale = scales.scale("histogram_quantile", metric_name)?;
-    crate::promql::scale::unscale_samples(&mut result, scale);
+    let mut result =
+        stream.quantiles_by(&[quantile], group_by, ctx.start_ns, ctx.end_ns, metric_name);
+    let scales = scales.group_scales("histogram_quantile", metric_name, group_by)?;
+    crate::promql::scale::unscale_quantile_groups(&mut result, &scales);
     Ok(Built::Materialized {
         result,
         name: metric_name.to_string(),

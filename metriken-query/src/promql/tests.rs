@@ -8411,3 +8411,399 @@ fn label_join_refuses_bad_arguments() {
         assert!(err.contains(want), "{q}: {err}");
     }
 }
+
+// ─── histogram_quantile over `sum` ───────────────────────────────────────────
+
+/// A cumulative snapshot holding `per_tick[i].1` observations per tick at
+/// bucket index `per_tick[i].0` after `tick` ticks (indices ascending).
+fn hist_snap_buckets(per_tick: &[(u32, u64)], tick: u64) -> HistogramSnapshot {
+    let mut running = 0;
+    let mut snap = HistogramSnapshot {
+        index: Vec::new(),
+        count: Vec::new(),
+    };
+    for &(idx, n) in per_tick {
+        running += n * tick;
+        if n * tick > 0 {
+            snap.index.push(idx);
+            snap.count.push(running);
+        }
+    }
+    snap
+}
+
+/// A histogram series of `name` with `labels`, ticks at 1000..=1010 s,
+/// observing `per_tick` each second, under histogram(4, 16) (indices below
+/// 32 are exact values).
+fn add_hist_series(
+    source: &mut Memory,
+    name: &str,
+    labels: &[(&str, &str)],
+    per_tick: &[(u32, u64)],
+) {
+    let ts: Vec<u64> = (0u64..=10).map(|s| (1000 + s) * 1_000_000_000).collect();
+    source.add_histogram(
+        name,
+        Histogram {
+            labels: make_labels(labels),
+            config: ::histogram::Config::new(4, 16).unwrap(),
+            timestamps: ts,
+            snapshots: (0u64..=10)
+                .map(|t| hist_snap_buckets(per_tick, t))
+                .collect(),
+        },
+    );
+}
+
+/// `lat`: four series, cpu 0/1 by dev a/b. cpu 0 observes value 2 ten
+/// times a second on dev a and value 12 once a second on dev b; cpu 1
+/// observes value 20 once a second on dev a and value 5 three times on dev
+/// b. `lat_cpu0` and `lat_all` hold the summed buckets of cpu 0's series and
+/// of every series, as single series.
+fn quantile_sum_source() -> Memory {
+    let mut source = Memory::new(1000);
+    add_hist_series(
+        &mut source,
+        "lat",
+        &[("cpu", "0"), ("dev", "a")],
+        &[(2, 10)],
+    );
+    add_hist_series(
+        &mut source,
+        "lat",
+        &[("cpu", "0"), ("dev", "b")],
+        &[(12, 1)],
+    );
+    add_hist_series(
+        &mut source,
+        "lat",
+        &[("cpu", "1"), ("dev", "a")],
+        &[(20, 1)],
+    );
+    add_hist_series(&mut source, "lat", &[("cpu", "1"), ("dev", "b")], &[(5, 3)]);
+    add_hist_series(&mut source, "lat_cpu0", &[], &[(2, 10), (12, 1)]);
+    add_hist_series(&mut source, "lat_cpu1", &[], &[(5, 3), (20, 1)]);
+    add_hist_series(
+        &mut source,
+        "lat_all",
+        &[],
+        &[(2, 10), (5, 3), (12, 1), (20, 1)],
+    );
+    source
+}
+
+fn quantile_range(engine: &QueryEngine, q: &str) -> Vec<crate::promql::MatrixSample> {
+    let QueryResult::Matrix { result, .. } = engine
+        .query_range(q, 1002.0, 1008.0, 1.0)
+        .unwrap_or_else(|e| panic!("{q}: {e}"))
+    else {
+        panic!("{q}: not a matrix");
+    };
+    result
+}
+
+/// The one value every point of `samples` (one sample) has.
+fn constant_value(q: &str, samples: &[crate::promql::MatrixSample]) -> f64 {
+    assert_eq!(samples.len(), 1, "{q}: {samples:?}");
+    let v = samples[0].values[0].1;
+    assert!(!samples[0].values.is_empty(), "{q}");
+    assert!(
+        samples[0].values.iter().all(|(_, x)| *x == v),
+        "{q}: {samples:?}"
+    );
+    v
+}
+
+/// `histogram_quantile(q, sum(h))` is the quantile of the series' summed
+/// buckets, which differs from the mean of the per-series quantiles.
+#[test]
+fn histogram_quantile_of_a_sum_is_the_quantile_of_the_merged_buckets() {
+    let engine = QueryEngine::new(Arc::new(quantile_sum_source()));
+    let value = |q: &str| constant_value(q, &quantile_range(&engine, q));
+    for q in ["0.5", "0.9", "0.99"] {
+        let merged = value(&format!("histogram_quantile({q}, lat_cpu0)"));
+        for form in [
+            format!("histogram_quantile({q}, sum(lat{{cpu=\"0\"}}))"),
+            format!("histogram_quantile({q}, (sum (lat{{cpu=\"0\"}})))"),
+            format!("histogram_quantile({q}, lat{{cpu=\"0\"}})"),
+        ] {
+            assert_eq!(value(&form), merged, "{form}");
+        }
+    }
+    // cpu 0: 10/s at 2 and 1/s at 12. The merged p50 is 2; the per-series
+    // p50s are 2 and 12, whose mean is 7.
+    let merged = value("histogram_quantile(0.5, sum(lat{cpu=\"0\"}))");
+    let mean = (value("histogram_quantile(0.5, lat{cpu=\"0\",dev=\"a\"})")
+        + value("histogram_quantile(0.5, lat{cpu=\"0\",dev=\"b\"})"))
+        / 2.0;
+    assert_eq!(merged, 2.0);
+    assert_eq!(mean, 7.0);
+    // Over every series too.
+    assert_eq!(
+        value("histogram_quantile(0.9, sum(lat))"),
+        value("histogram_quantile(0.9, lat_all)")
+    );
+}
+
+/// `sum by (label)` and `sum without (label)` give one result per group,
+/// each the quantile of its group's merged buckets, labelled with the
+/// group's labels and `quantile`.
+#[test]
+fn histogram_quantile_of_a_grouped_sum_gives_one_result_per_group() {
+    let engine = QueryEngine::new(Arc::new(quantile_sum_source()));
+    let value = |q: &str| constant_value(q, &quantile_range(&engine, q));
+    for q in ["0.5", "0.9"] {
+        let want: std::collections::HashMap<&str, f64> = [
+            ("0", value(&format!("histogram_quantile({q}, lat_cpu0)"))),
+            ("1", value(&format!("histogram_quantile({q}, lat_cpu1)"))),
+        ]
+        .into();
+        assert_ne!(want["0"], want["1"]);
+        for form in [
+            format!("histogram_quantile({q}, sum by (cpu) (lat))"),
+            format!("histogram_quantile({q}, sum without (dev) (lat))"),
+            format!("histogram_quantile({q}, sum by (cpu, le) (lat))"),
+        ] {
+            let got = quantile_range(&engine, &form);
+            assert_eq!(got.len(), 2, "{form}: {got:?}");
+            for s in &got {
+                let cpu = s.metric.get("cpu").map(String::as_str).unwrap();
+                assert!(!s.metric.contains_key("dev"), "{form}: {:?}", s.metric);
+                assert_eq!(s.metric.get("quantile").map(String::as_str), Some(q));
+                assert_eq!(s.metric.get("__name__").map(String::as_str), Some("lat"));
+                assert!(
+                    s.values.iter().all(|(_, v)| *v == want[cpu]),
+                    "{form}: cpu {cpu}: {:?}",
+                    s.values
+                );
+            }
+        }
+    }
+}
+
+/// A grouped quantile's series go through a scalar op and a subquery as the
+/// ungrouped one does, one series per group.
+#[test]
+fn a_grouped_histogram_quantile_goes_through_a_scalar_op_and_a_subquery() {
+    let engine = QueryEngine::new(Arc::new(quantile_sum_source()));
+    let by_cpu = |samples: Vec<crate::promql::MatrixSample>| {
+        let mut out: Vec<(String, Vec<f64>)> = samples
+            .into_iter()
+            .map(|s| {
+                let cpu = s.metric.get("cpu").cloned().unwrap_or_default();
+                (cpu, s.values.iter().map(|(_, v)| *v).collect())
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    };
+    let base = by_cpu(quantile_range(
+        &engine,
+        "histogram_quantile(0.5, sum by (cpu) (lat))",
+    ));
+    assert_eq!(base.len(), 2, "{base:?}");
+    let doubled = by_cpu(quantile_range(
+        &engine,
+        "histogram_quantile(0.5, sum by (cpu) (lat)) * 2",
+    ));
+    assert_eq!(doubled.len(), 2);
+    for ((c, b), (d_c, d)) in base.iter().zip(&doubled) {
+        assert_eq!(c, d_c);
+        assert!(
+            b.iter().zip(d).all(|(x, y)| *y == 2.0 * x),
+            "{c}: {b:?} {d:?}"
+        );
+    }
+    let maxed = by_cpu(quantile_range(
+        &engine,
+        "max_over_time(histogram_quantile(0.5, sum by (cpu) (lat))[3s:1s])",
+    ));
+    assert_eq!(
+        maxed.iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>(),
+        ["0", "1"],
+        "{maxed:?}"
+    );
+    for ((c, b), (_, m)) in base.iter().zip(&maxed) {
+        assert!(m.iter().all(|v| *v == b[0]), "{c}: {m:?}");
+    }
+}
+
+/// A native histogram holds its buckets in each series and no series has an
+/// `le` label, so `sum by (le)` (the classic form) is `sum`.
+#[test]
+fn histogram_quantile_of_a_sum_by_le_is_the_sum() {
+    let engine = QueryEngine::new(Arc::new(quantile_sum_source()));
+    for q in ["0.5", "0.9"] {
+        let sum = quantile_range(&engine, &format!("histogram_quantile({q}, sum(lat))"));
+        let by_le = quantile_range(
+            &engine,
+            &format!("histogram_quantile({q}, sum by (le) (lat))"),
+        );
+        assert_eq!(sum.len(), 1);
+        assert_eq!(by_le.len(), 1);
+        assert_eq!(sum[0].metric, by_le[0].metric);
+        assert_eq!(sum[0].values, by_le[0].values);
+        assert_eq!(sum[0].intervals, by_le[0].intervals);
+    }
+}
+
+/// Aggregations other than `sum`, and a `sum` of something other than a
+/// histogram selector, are refused with an error naming the supported form.
+#[test]
+fn histogram_quantile_refuses_other_aggregations_of_a_histogram() {
+    let engine = QueryEngine::new(Arc::new(quantile_sum_source()));
+    for (q, want) in [
+        ("histogram_quantile(0.5, avg(lat))", "`avg` of a histogram"),
+        (
+            "histogram_quantile(0.5, max by (cpu) (lat))",
+            "`max` of a histogram",
+        ),
+        (
+            "histogram_quantile(0.5, sum(rate(lat[5s])))",
+            "takes a histogram metric name",
+        ),
+        (
+            "histogram_quantile(0.5, sum(sum(lat)))",
+            "takes a histogram metric name",
+        ),
+        ("histogram_quantile(0.5, rate(lat[5s]))", "or `sum` of one"),
+    ] {
+        let err = engine
+            .query_range(q, 1002.0, 1008.0, 1.0)
+            .expect_err(q)
+            .to_string();
+        assert!(err.contains(want), "{q}: {err}");
+        assert!(err.contains("sum by (cpu) (h)"), "{q}: {err}");
+    }
+}
+
+/// A metric held as a counting and as a gauge histogram is refused under
+/// `sum` as it is bare.
+#[test]
+fn histogram_quantile_of_a_sum_refuses_a_counting_and_gauge_histogram_name() {
+    let mut source = quantile_sum_source();
+    source.push_gauge_histogram_series(
+        "lat",
+        Histogram {
+            labels: make_labels(&[("cpu", "2")]),
+            config: ::histogram::Config::new(4, 16).unwrap(),
+            timestamps: vec![1_000_000_000_000],
+            snapshots: vec![hist_snap_buckets(&[(3, 1)], 1)],
+        },
+    );
+    let engine = QueryEngine::new(Arc::new(source));
+    for q in [
+        "histogram_quantile(0.5, sum(lat))",
+        "histogram_quantile(0.5, sum by (cpu) (lat))",
+    ] {
+        let err = engine.query_range(q, 1002.0, 1008.0, 1.0).expect_err(q);
+        assert!(
+            matches!(&err, QueryError::Unsupported(m) if m.contains("gauge histogram and as a counting histogram")),
+            "{q}: {err}"
+        );
+    }
+}
+
+/// A gauge histogram's states are summed per group as a counting
+/// histogram's deltas are.
+#[test]
+fn histogram_quantile_of_a_grouped_sum_of_a_gauge_histogram() {
+    let mut source = Memory::new(1000);
+    let ts: Vec<u64> = (0u64..=10).map(|s| (1000 + s) * 1_000_000_000).collect();
+    for (cpu, dev, state) in [
+        ("0", "a", &[(2u32, 10u64)][..]),
+        ("0", "b", &[(12, 1)][..]),
+        ("1", "a", &[(20, 1)][..]),
+        ("1", "b", &[(5, 3)][..]),
+    ] {
+        source.push_gauge_histogram_series(
+            "free",
+            Histogram {
+                labels: make_labels(&[("cpu", cpu), ("dev", dev)]),
+                config: ::histogram::Config::new(4, 16).unwrap(),
+                timestamps: ts.clone(),
+                snapshots: ts.iter().map(|_| hist_snap_buckets(state, 1)).collect(),
+            },
+        );
+    }
+    let engine = QueryEngine::new(Arc::new(source));
+    // p50 of cpu 0's summed state (10 at 2, 1 at 12) is 2; of cpu 1's (3 at
+    // 5, 1 at 20) is 5. Over everything (10 at 2, 3 at 5, 1 at 12, 1 at 20)
+    // it is 2, and p90 (rank 14) is 12.
+    let got = quantile_range(&engine, "histogram_quantile(0.5, sum by (cpu) (free))");
+    assert_eq!(got.len(), 2, "{got:?}");
+    for s in &got {
+        let want = match s.metric.get("cpu").map(String::as_str) {
+            Some("0") => 2.0,
+            Some("1") => 5.0,
+            other => panic!("{other:?}"),
+        };
+        assert!(!s.values.is_empty());
+        assert!(s.values.iter().all(|(_, v)| *v == want), "{s:?}");
+    }
+    let q = "histogram_quantile(0.9, sum(free))";
+    assert_eq!(constant_value(q, &quantile_range(&engine, q)), 12.0);
+}
+
+/// Counting histograms of different grouping powers (two files) are summed
+/// under the coarser layout: an observation of 20 in the grouping power 4
+/// file lies in the bucket [20, 23] of the grouping power 2 one.
+#[test]
+fn histogram_quantile_of_a_sum_across_bucket_layouts_uses_the_coarser() {
+    use crate::fixtures::FixtureBuilder;
+    let fine = FixtureBuilder::new()
+        .samples(10)
+        .point_histogram("lat", &[("cpu", "0")], 4, 16, 20, 10)
+        .build()
+        .unwrap();
+    let coarse = FixtureBuilder::new()
+        .samples(10)
+        .point_histogram("lat", &[("cpu", "1")], 2, 16, 2, 1)
+        .build()
+        .unwrap();
+    let alone = crate::ParquetReader::open(fine.path()).unwrap();
+    let reader = crate::ParquetReader::builder()
+        .file(fine.path())
+        .file(coarse.path())
+        .build()
+        .unwrap();
+    let (start, end) = crate::MetricsSource::time_range(&reader).unwrap();
+    let range = |r: &crate::ParquetReader, q: &str| {
+        let QueryResult::Matrix { result, .. } = r
+            .query_range(q, start + 1.0, end, 1.0)
+            .unwrap_or_else(|e| panic!("{q}: {e}"))
+        else {
+            panic!("{q}: not a matrix");
+        };
+        result
+    };
+    // Alone, the grouping power 4 series reads 20 exactly.
+    let q = "histogram_quantile(0.5, sum(lat))";
+    let fine_alone = range(&alone, q);
+    assert_eq!(constant_value(q, &fine_alone), 20.0);
+    // Summed with the grouping power 2 series (1/s at 2): p50 (rank 6 of
+    // 11) is in 20's bucket at grouping power 2, [20, 23]; the lowest rank
+    // is 2's.
+    let merged = range(&reader, q);
+    assert_eq!(constant_value(q, &merged), 23.0);
+    assert!(
+        merged[0]
+            .intervals
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(|b| *b == (20.0, 23.0)),
+        "{merged:?}"
+    );
+    let q = "histogram_quantile(0.01, sum(lat))";
+    assert_eq!(constant_value(q, &range(&reader, q)), 2.0);
+    // One read takes one layout: grouped, cpu 0 reads the coarser bucket
+    // too.
+    let grouped = range(&reader, "histogram_quantile(0.5, sum by (cpu) (lat))");
+    let cpu0: Vec<_> = grouped
+        .iter()
+        .filter(|s| s.metric.get("cpu").map(String::as_str) == Some("0"))
+        .collect();
+    assert_eq!(cpu0.len(), 1, "{grouped:?}");
+    assert!(cpu0[0].values.iter().all(|(_, v)| *v == 23.0), "{cpu0:?}");
+}

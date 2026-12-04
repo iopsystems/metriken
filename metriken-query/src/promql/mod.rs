@@ -1688,8 +1688,13 @@ impl QueryEngine {
                     notices: Vec::new(),
                 });
             };
-            let result =
-                streaming::gauge_histogram::quantiles(parts, &quantiles, &times, &metric_name);
+            let result = streaming::gauge_histogram::quantiles(
+                parts,
+                &quantiles,
+                streaming::GroupBy::Include(&[]),
+                &times,
+                &metric_name,
+            );
             return Ok(QueryResult::Matrix {
                 result,
                 notices: Vec::new(),

@@ -369,6 +369,18 @@ pub(crate) trait HistogramOps: Sized {
         metric_name: &str,
     ) -> Vec<MatrixSample>;
 
+    /// [`quantiles`](Self::quantiles) per group of series `group_by` makes,
+    /// unstrided: each group's buckets summed, and its samples labelled with
+    /// the group's labels as well.
+    fn quantiles_by(
+        self,
+        quantiles_in: &[f64],
+        group_by: GroupBy<'_>,
+        start_ns: u64,
+        end_ns: u64,
+        metric_name: &str,
+    ) -> Vec<MatrixSample>;
+
     fn mean(
         self,
         group_by: GroupBy<'_>,
@@ -421,7 +433,34 @@ impl HistogramOps for HistogramStream {
         stride: Option<Stride>,
         metric_name: &str,
     ) -> Vec<MatrixSample> {
-        quantiles_impl(self, quantiles_in, start_ns, end_ns, stride, metric_name)
+        quantiles_impl(
+            self,
+            quantiles_in,
+            GroupBy::Include(&[]),
+            start_ns,
+            end_ns,
+            stride,
+            metric_name,
+        )
+    }
+
+    fn quantiles_by(
+        self,
+        quantiles_in: &[f64],
+        group_by: GroupBy<'_>,
+        start_ns: u64,
+        end_ns: u64,
+        metric_name: &str,
+    ) -> Vec<MatrixSample> {
+        quantiles_impl(
+            self,
+            quantiles_in,
+            group_by,
+            start_ns,
+            end_ns,
+            None,
+            metric_name,
+        )
     }
 
     fn mean(
@@ -695,9 +734,11 @@ pub(super) fn quantile_keys(quantiles_in: &[f64]) -> QuantileKeys {
     (keys, floats)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn quantiles_impl(
     stream: HistogramStream,
     quantiles_in: &[f64],
+    group_by: GroupBy<'_>,
     start_ns: u64,
     end_ns: u64,
     stride: Option<Stride>,
@@ -715,36 +756,54 @@ fn quantiles_impl(
         return vec![];
     }
 
-    // Per point: (ts_sec, value, Some([bucket.start, bucket.end])) — the value
-    // quantization band from the bucket the quantile lands in.
-    let mut outputs: Vec<Vec<QuantileRow>> = vec![Vec::new(); quantiles_in.len()];
+    // Each series' group: its labels reduced by `group_by`. With no labels
+    // kept every series is in one group, whose key is empty.
+    let mut group_keys: Vec<Labels> = Vec::new();
+    let series_group: Vec<usize> = meta
+        .series
+        .iter()
+        .map(|labels| assign_group_index(&mut group_keys, derive_group_labels(labels, group_by)))
+        .collect();
+    let g_count = group_keys.len();
+
+    // Per group, per quantile: (ts_sec, value, Some([bucket.start,
+    // bucket.end])), the value quantization band from the bucket the
+    // quantile lands in.
+    let mut outputs: Vec<Vec<Vec<QuantileRow>>> =
+        vec![vec![Vec::new(); quantiles_in.len()]; g_count];
     let mut prev_per_series: Vec<Option<HistogramSnapshot>> = vec![None; n];
     // Each series' previous row's overflow: the observations above its
     // highest finite bound, which are in the population and no bucket.
     let mut prev_overflow: Vec<Option<Overflow>> = vec![None; n];
-    let mut tick_accum = Accum::new(config);
+    let mut tick_accums: Vec<Accum> = (0..g_count).map(|_| Accum::new(config)).collect();
     let mut scratch_idx: Vec<u32> = Vec::new();
     let mut scratch_cnt: Vec<u64> = Vec::new();
-    let mut splitter = stride.map(|s| Splitter::new(s, start_ns, n, 1, config));
-    let (mut window_idx, mut window_cnt) = (Vec::new(), Vec::new());
-    let mut emit_window =
-        |at: Option<u64>, accums: &mut [Accum], outputs: &mut Vec<Vec<QuantileRow>>| {
-            let overflow = accums[0].take_overflow();
-            if flush_accum(&mut accums[0], &mut window_idx, &mut window_cnt) || overflow.is_some() {
+    let mut splitter = stride.map(|s| Splitter::new(s, start_ns, n, g_count, config));
+    // The quantiles of each group's accumulator at `at`, emptying it.
+    let emit = |at: Option<u64>,
+                accums: &mut [Accum],
+                outputs: &mut Vec<Vec<Vec<QuantileRow>>>,
+                idx: &mut Vec<u32>,
+                cnt: &mut Vec<u64>| {
+        for (accum, out) in accums.iter_mut().zip(outputs.iter_mut()) {
+            let overflow = accum.take_overflow();
+            if flush_accum(accum, idx, cnt) || overflow.is_some() {
                 if let Some(at) = at {
                     apply_quantiles_with_overflow(
                         config,
-                        &window_idx,
-                        &window_cnt,
+                        idx,
+                        cnt,
                         overflow,
                         &quantile_floats,
                         &quantile_keys,
                         at,
-                        outputs,
+                        out,
                     );
                 }
             }
-        };
+        }
+    };
+    let (mut window_idx, mut window_cnt) = (Vec::new(), Vec::new());
     let mut current_t: Option<u64> = None;
 
     for HistogramRow {
@@ -764,17 +823,18 @@ fn quantiles_impl(
             .map(|o| (overflow_delta(prev_overflow[series_idx], Some(o)), o.bound))
             .filter(|(d, _)| *d > 0);
         prev_overflow[series_idx] = overflow;
+        let g = series_group[series_idx];
 
         if let Some(sp) = splitter.as_mut() {
             let prev = prev_per_series[series_idx].as_ref();
             sp.row_with_overflow(
                 series_idx,
-                0,
+                g,
                 prev,
                 t,
                 &snapshot,
                 overflow_since,
-                &mut |at, accums| emit_window(at, accums, &mut outputs),
+                &mut |at, accums| emit(at, accums, &mut outputs, &mut window_idx, &mut window_cnt),
             );
             prev_per_series[series_idx] = Some(snapshot);
             if t > end_ns && sp.done() {
@@ -784,34 +844,24 @@ fn quantiles_impl(
         }
 
         // Emit previous tick on tick boundary.
-        {
-            if let Some(prev_t) = current_t {
-                if prev_t != t && prev_t >= start_ns {
-                    let overflow = tick_accum.take_overflow();
-                    if flush_accum(&mut tick_accum, &mut scratch_idx, &mut scratch_cnt)
-                        || overflow.is_some()
-                    {
-                        apply_quantiles_with_overflow(
-                            config,
-                            &scratch_idx,
-                            &scratch_cnt,
-                            overflow,
-                            &quantile_floats,
-                            &quantile_keys,
-                            prev_t,
-                            &mut outputs,
-                        );
-                    }
-                }
+        if let Some(prev_t) = current_t {
+            if prev_t != t && prev_t >= start_ns {
+                emit(
+                    Some(prev_t),
+                    &mut tick_accums,
+                    &mut outputs,
+                    &mut scratch_idx,
+                    &mut scratch_cnt,
+                );
             }
         }
         current_t = Some(t);
 
         if t >= start_ns {
             if let Some(prev) = &prev_per_series[series_idx] {
-                accumulate_delta_into(prev, &snapshot, &mut tick_accum);
+                accumulate_delta_into(prev, &snapshot, &mut tick_accums[g]);
                 if let Some((d, bound)) = overflow_since {
-                    tick_accum.add_overflow(d, bound);
+                    tick_accums[g].add_overflow(d, bound);
                 }
             }
         }
@@ -820,24 +870,41 @@ fn quantiles_impl(
 
     // Final emit.
     if let Some(sp) = splitter.as_mut() {
-        sp.finish(&mut |at, accums| emit_window(at, accums, &mut outputs));
+        sp.finish(&mut |at, accums| {
+            emit(at, accums, &mut outputs, &mut window_idx, &mut window_cnt)
+        });
     } else if let Some(t) = current_t.filter(|&t| t >= start_ns) {
-        let overflow = tick_accum.take_overflow();
-        if flush_accum(&mut tick_accum, &mut scratch_idx, &mut scratch_cnt) || overflow.is_some() {
-            apply_quantiles_with_overflow(
-                config,
-                &scratch_idx,
-                &scratch_cnt,
-                overflow,
-                &quantile_floats,
-                &quantile_keys,
-                t,
-                &mut outputs,
-            );
-        }
+        emit(
+            Some(t),
+            &mut tick_accums,
+            &mut outputs,
+            &mut scratch_idx,
+            &mut scratch_cnt,
+        );
     }
 
-    quantile_samples(quantiles_in, outputs, metric_name)
+    grouped_quantile_samples(quantiles_in, group_keys, outputs, metric_name)
+}
+
+/// [`quantile_samples`] of each group's outputs, each sample carrying its
+/// group's labels as well, groups in the order of `group_keys`.
+pub(super) fn grouped_quantile_samples(
+    quantiles_in: &[f64],
+    group_keys: Vec<Labels>,
+    outputs: Vec<Vec<Vec<QuantileRow>>>,
+    metric_name: &str,
+) -> Vec<MatrixSample> {
+    let mut samples = Vec::new();
+    for (key, out) in group_keys.into_iter().zip(outputs) {
+        let at = samples.len();
+        samples.extend(quantile_samples(quantiles_in, out, metric_name));
+        for sample in &mut samples[at..] {
+            for (k, v) in &key.inner {
+                sample.metric.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    samples
 }
 
 /// The quantiles' points as one `MatrixSample` per quantile with points,
