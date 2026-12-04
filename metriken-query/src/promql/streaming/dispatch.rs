@@ -2900,9 +2900,9 @@ impl QuantileGrouping {
 /// no clause both sum every series into one group.
 ///
 /// The histograms are native: a series holds every bucket, and no series
-/// carries an `le` label. `le` in a `by` clause is dropped, so the
-/// classic form `sum by (le) (h)` is `sum(h)` and `sum by (le, cpu) (h)`
-/// is `sum by (cpu) (h)`. A `without` clause is taken as written.
+/// carries an `le` label. Grouping by a label a series lacks puts it in the
+/// group without that label, so the classic form `sum by (le) (h)` is
+/// `sum(h)`, and `sum by (le, cpu) (h)` is `sum by (cpu) (h)`.
 fn quantile_operand(
     expr: &Expr,
 ) -> Result<(&parser::VectorSelector, QuantileGrouping), QueryError> {
@@ -2937,7 +2937,7 @@ fn quantile_operand(
             let grouping = match &agg.modifier {
                 None => all(),
                 Some(parser::LabelModifier::Include(ls)) => QuantileGrouping {
-                    labels: ls.labels.iter().filter(|l| *l != "le").cloned().collect(),
+                    labels: ls.labels.clone(),
                     without: false,
                 },
                 Some(parser::LabelModifier::Exclude(ls)) => QuantileGrouping {

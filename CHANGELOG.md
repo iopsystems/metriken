@@ -27,9 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Each failed with "second argument must be a metric name". The quantile is
   taken over each group's summed buckets, one result per group labelled with
   the group's labels and `quantile`; `sum(h)` is the same as a bare `h`,
-  which already summed every selected series. These are native histograms
-  with no `le` label, so `le` in a `by` clause is dropped: `sum by (le) (h)`
-  is `sum(h)`, and `sum by (le, cpu) (h)` is `sum by (cpu) (h)`. Series of
+  which already summed every selected series. These are native histograms,
+  whose series carry no `le` label, so the classic `sum by (le) (h)` is
+  `sum(h)`, and `sum by (le, cpu) (h)` is `sum by (cpu) (h)`. Series of
   different grouping powers are summed under the coarsest one among the
   series read, in every group. Other aggregations (`avg`, `max`, ...) of a
   histogram, and `sum` of anything but a histogram selector, are refused with
