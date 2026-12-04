@@ -30,7 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `timestamp` drop `__name__` and the uncertainty band, as Prometheus drops
   the name. `timestamp` over a selector is the time of the sample behind each
   point, except in an archive whose sources form process groups, where it is
-  the step's time. `clamp`, `clamp_min` and `clamp_max` give NaN for a NaN
+  the point's time (the step's, on the grid), as it is for any other
+  argument. `clamp`, `clamp_min` and `clamp_max` give NaN for a NaN
   sample or bound, as Prometheus does. `sort` and `sort_desc` order an
   instant query's series and leave a range query unchanged, as Prometheus
   does.

@@ -1767,10 +1767,10 @@ impl InstantFn {
 
 /// A function of one instant vector ([`InstantFn`]): the function of each
 /// point's value, from a vector `v` of any shape (a selector, an
-/// aggregation, `rate(..)`). The name is dropped, as Prometheus drops it,
-/// and bands and rate edges are not kept: a bound on the argument is not
-/// one on the result. A point of a series that is interpolated stays so;
-/// a timing point passes unchanged.
+/// aggregation, `rate(..)`). The math functions and `timestamp` drop the
+/// name, as Prometheus does, and do not keep bands or rate edges: a bound on
+/// the argument is not one on the result. A point of a series that is
+/// interpolated stays so; a timing point passes unchanged.
 ///
 /// `round`'s `to_nearest`, and `clamp`'s bounds, are numbers or arithmetic
 /// on numbers; `clamp` with `min > max` has no series, as in Prometheus.
@@ -1783,11 +1783,11 @@ impl InstantFn {
 ///
 /// `sort` and `sort_desc` order the series of an instant query
 /// ([`QueryOptions::instant`]) by their last value, ascending or
-/// descending, NaN last, equal values in the order the argument gave them,
-/// and a series with no point last.
-/// The result keeps that order. Prometheus ignores both in a range query,
-/// where each step would order differently, and so does this: the argument
-/// is returned unchanged, with its name.
+/// descending, NaN last (as is a series with no point), and equal values in
+/// the order the argument gave them. The result keeps that order.
+/// Prometheus ignores both in a range query, where each step would order
+/// differently, and so does this: the argument is returned unchanged, with
+/// its name.
 fn build_instant_fn<'a, 'expr>(
     ctx: &'a Ctx<'a>,
     call: &'expr parser::Call,
@@ -1853,9 +1853,7 @@ where
                     .rev()
                     .find(|p| !p.timing)
                     .map_or(f64::NAN, |p| p.v);
-                let empty = points.iter().all(|p| p.timing);
-                let key = if empty { f64::NAN } else { value };
-                (key, LabeledSeries::new(ls.labels, points.into_iter()))
+                (value, LabeledSeries::new(ls.labels, points.into_iter()))
             })
             .collect();
         keyed.sort_by(|(a, _), (b, _)| match (a.is_nan(), b.is_nan()) {
@@ -1878,8 +1876,8 @@ where
             metric_name_for_error,
         });
     }
-    // Over a selector the values are already the samples' times; elsewhere
-    // the point's own time is the answer.
+    // Over a selector not read per process group the values are already the
+    // samples' times; elsewhere the point's own time is the answer.
     let by_selector = matches!(arg, Expr::VectorSelector(_)) && ctx.groups.is_none();
     let series = series
         .into_iter()

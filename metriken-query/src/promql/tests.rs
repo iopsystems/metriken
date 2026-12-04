@@ -8272,6 +8272,7 @@ fn instant_vector_math_functions() {
         ("clamp_max(sqrt(X), 10)", [nan, 2.0, 7f64.sqrt()]),
         ("clamp_min(sqrt(X), 0)", [nan, 2.0, 7f64.sqrt()]),
         ("clamp(X, NaN, 10)", [nan, nan, nan]),
+        ("clamp(X, -10, NaN)", [nan, nan, nan]),
     ];
     for (template, want) in cases {
         for input in ["g", "sum by (id) (g)"] {
@@ -8361,6 +8362,7 @@ fn sort_orders_an_instant_query() {
     // Equal values keep the argument's order, whatever their zeros' signs.
     assert_eq!(ids("sort_desc(g * 0)"), ["id=a", "id=b", "id=c"]);
     assert_eq!(ids("sort(g * 0)"), ["id=a", "id=b", "id=c"]);
+    assert_eq!(ids("sort(g * -0)"), ["id=a", "id=b", "id=c"]);
 }
 
 /// In a range query `sort` and `sort_desc` return their argument as it is.
