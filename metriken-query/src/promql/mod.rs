@@ -17,7 +17,7 @@ mod selection;
 pub(crate) use columns::Selector;
 pub use columns::{referenced_metrics, selector_filter};
 #[cfg(feature = "archive")]
-pub(crate) use columns::{repeated_matcher, selectors};
+pub(crate) use columns::{repeated_matcher, selectors, selectors_outside_absent};
 pub(crate) use selection::Selection;
 pub(crate) mod streaming;
 
@@ -1379,11 +1379,16 @@ impl QueryEngine {
                 Arc::clone(&disorder),
             ))
         };
-        let engine = QueryEngine {
+        (self.wrapped(&wrap), disorder)
+    }
+
+    /// This engine with every source it reads, its groups' members
+    /// included, read through `wrap`.
+    pub(crate) fn wrapped(&self, wrap: &streaming::per_source::Wrap) -> QueryEngine {
+        QueryEngine {
             source: wrap(&self.source),
-            groups: self.groups.as_ref().map(|g| Arc::new(g.wrapped(&wrap))),
-        };
-        (engine, disorder)
+            groups: self.groups.as_ref().map(|g| Arc::new(g.wrapped(wrap))),
+        }
     }
 
     /// The conflicts in the rows the engine read of its process groups'

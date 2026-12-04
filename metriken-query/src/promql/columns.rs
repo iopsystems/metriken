@@ -69,7 +69,17 @@ pub fn referenced_metrics(query: &str) -> Result<HashSet<String>, QueryError> {
 pub(crate) fn selectors(query: &str) -> Result<Vec<Selector>, QueryError> {
     let expr = parse_selector_expr(query)?;
     let mut out = Vec::new();
-    walk_selectors(&expr, &mut out);
+    walk_selectors(&expr, false, &mut out);
+    Ok(out)
+}
+
+/// The selectors of `query` that are outside every `absent(...)` call: as
+/// [`selectors`], less those inside `absent`, which answers for a metric
+/// the source does not hold rather than refusing it.
+pub(crate) fn selectors_outside_absent(query: &str) -> Result<Vec<Selector>, QueryError> {
+    let expr = parse_selector_expr(query)?;
+    let mut out = Vec::new();
+    walk_selectors(&expr, true, &mut out);
     Ok(out)
 }
 
@@ -77,24 +87,27 @@ pub(crate) fn selectors(query: &str) -> Result<Vec<Selector>, QueryError> {
 /// select.
 pub(crate) type Selector = (HashSet<String>, Selection);
 
-/// Mirror of [`walk_names`], collecting each selector whole.
-fn walk_selectors(expr: &Expr, out: &mut Vec<Selector>) {
+/// Mirror of [`walk_names`], collecting each selector whole; with
+/// `skip_absent`, not those inside an `absent(...)` call.
+fn walk_selectors(expr: &Expr, skip_absent: bool, out: &mut Vec<Selector>) {
+    let walk = |e: &Expr, out: &mut Vec<Selector>| walk_selectors(e, skip_absent, out);
     match expr {
-        Expr::Aggregate(agg) => walk_selectors(&agg.expr, out),
-        Expr::Unary(u) => walk_selectors(&u.expr, out),
+        Expr::Aggregate(agg) => walk(&agg.expr, out),
+        Expr::Unary(u) => walk(&u.expr, out),
         Expr::Binary(b) => {
-            walk_selectors(&b.lhs, out);
-            walk_selectors(&b.rhs, out);
+            walk(&b.lhs, out);
+            walk(&b.rhs, out);
         }
-        Expr::Paren(p) => walk_selectors(&p.expr, out),
+        Expr::Paren(p) => walk(&p.expr, out),
+        Expr::Call(call) if skip_absent && call.func.name == "absent" => {}
         Expr::Call(call) => {
             for arg in &call.args.args {
-                walk_selectors(arg, out);
+                walk(arg, out);
             }
         }
         Expr::VectorSelector(sel) => out.push(selector(sel)),
         Expr::MatrixSelector(sel) => out.push(selector(&sel.vs)),
-        Expr::Subquery(s) => walk_selectors(&s.expr, out),
+        Expr::Subquery(s) => walk(&s.expr, out),
         Expr::NumberLiteral(_) | Expr::StringLiteral(_) | Expr::Extension(_) => {}
     }
 }

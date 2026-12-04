@@ -7587,3 +7587,597 @@ fn a_raw_or_merge_gives_the_left_value_where_both_have_one() {
     let at = got[0].1.iter().find(|(t, _)| *t == 1004.5).copied();
     assert_eq!(at, Some((1004.5, 1.0)), "{got:?}");
 }
+
+/// [`create_set_source`] with gauge `d{host="x"}` sampled at 1000 to 1002
+/// and 1006 to 1009: held a step, it has points at 1000 to 1003 and 1006 to
+/// 1009, and none at 1004 and 1005; and gauge `f{host="x"}` sampled each
+/// second from 1000 to 1009, 1 at 1002 to 1004 and 10 elsewhere.
+fn create_scalar_source() -> Memory {
+    let mut source = create_set_source();
+    let ts: Vec<u64> = [1000, 1001, 1002, 1006, 1007, 1008, 1009]
+        .iter()
+        .map(|s| s * 1_000_000_000)
+        .collect();
+    source.add_gauge(
+        "d",
+        Gauge {
+            labels: make_labels(&[("host", "x")]),
+            values: vec![5; ts.len()].into(),
+            timestamps: ts,
+            windows: None,
+        },
+    );
+    let ts: Vec<u64> = (1000..=1009).map(|s| s * 1_000_000_000).collect();
+    source.add_gauge(
+        "f",
+        Gauge {
+            labels: make_labels(&[("host", "x")]),
+            values: vec![10, 10, 1, 1, 1, 10, 10, 10, 10, 10].into(),
+            timestamps: ts,
+            windows: None,
+        },
+    );
+    source
+}
+
+/// A series of a result: its sorted labels and its points.
+type LabelsAndPoints = (Vec<(String, String)>, Vec<(u64, f64)>);
+
+/// `query` over 1000 to 1009 at 1 s in `mode`: each series' labels
+/// (without `__name__`) and points, sorted by labels.
+fn scalar_query_in(query: &str, mode: RateMode) -> Vec<LabelsAndPoints> {
+    let engine = QueryEngine::new(Arc::new(create_scalar_source()));
+    let QueryResult::Matrix { result, .. } = engine
+        .query_range_opts(
+            query,
+            1000.0,
+            1009.0,
+            1.0,
+            &QueryOptions::with_rate_mode(mode),
+        )
+        .unwrap_or_else(|e| panic!("{query}: {e}"))
+    else {
+        panic!("{query}: not a matrix");
+    };
+    let mut out: Vec<_> = result
+        .into_iter()
+        .map(|s| {
+            let mut labels: Vec<(String, String)> = s
+                .metric
+                .into_iter()
+                .filter(|(k, _)| k != "__name__")
+                .collect();
+            labels.sort();
+            let points = s.values.iter().map(|(t, v)| (*t as u64, *v)).collect();
+            (labels, points)
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn scalar_query(query: &str) -> Vec<LabelsAndPoints> {
+    scalar_query_in(query, RateMode::Grid)
+}
+
+/// The points of the one series `query` gives, with NaN replaced by -1 so
+/// they compare.
+fn one_series(query: &str) -> Vec<(u64, f64)> {
+    let got = scalar_query(query);
+    assert_eq!(got.len(), 1, "{query}: {got:?}");
+    got[0]
+        .1
+        .iter()
+        .map(|&(t, v)| (t, if v.is_nan() { -1.0 } else { v }))
+        .collect()
+}
+
+fn each_step(from: u64, to: u64, v: f64) -> Vec<(u64, f64)> {
+    (from..=to).map(|t| (t, v)).collect()
+}
+
+#[test]
+fn scalar_is_the_value_of_a_one_series_vector_and_nan_otherwise() {
+    // One series: its value, as a series without labels over the range.
+    let got = scalar_query("scalar(sum(a))");
+    assert_eq!(got, vec![(vec![], each_step(1000, 1009, 3.0))]);
+    // Two series at every step: NaN at every step.
+    assert_eq!(one_series("scalar(a)"), each_step(1000, 1009, -1.0));
+    // No series at a step is NaN too: c has points at 1004 to 1007 only.
+    let mut want = each_step(1000, 1003, -1.0);
+    want.extend(each_step(1004, 1007, 30.0));
+    want.extend(each_step(1008, 1009, -1.0));
+    assert_eq!(one_series("scalar(c)"), want);
+    // b has one series at 1000 to 1002 and 1004 to 1006, two at 1003, and
+    // none after 1006.
+    let mut want = each_step(1000, 1002, 20.0);
+    want.push((1003, -1.0));
+    want.extend(each_step(1004, 1006, 10.0));
+    want.extend(each_step(1007, 1009, -1.0));
+    assert_eq!(one_series("scalar(b)"), want);
+    // Arithmetic on the scalar, and between two scalars at each step.
+    assert_eq!(one_series("scalar(sum(a)) * 2"), each_step(1000, 1009, 6.0));
+    assert_eq!(
+        one_series("1 - scalar(sum(a))"),
+        each_step(1000, 1009, -2.0)
+    );
+    assert_eq!(
+        one_series("scalar(sum(a)) + scalar(count(a))"),
+        each_step(1000, 1009, 5.0)
+    );
+}
+
+#[test]
+fn a_vector_divided_by_a_scalar_is_its_share_of_the_total() {
+    let got = scalar_query("a / scalar(sum(a))");
+    let host = |h: &str| {
+        vec![
+            ("host".to_string(), h.to_string()),
+            ("kind".to_string(), "p".to_string()),
+        ]
+    };
+    assert_eq!(
+        got,
+        vec![
+            (host("x"), each_step(1000, 1009, 1.0 / 3.0)),
+            (host("y"), each_step(1000, 1009, 2.0 / 3.0)),
+        ]
+    );
+    assert_eq!(
+        one_series("sum(a) / scalar(count(a))"),
+        each_step(1000, 1009, 1.5)
+    );
+    // The scalar first, and a comparison, which keeps the vector's points
+    // where it holds (y's 2 > 3/2).
+    assert_eq!(
+        one_series("scalar(sum(a)) - sum(a)"),
+        each_step(1000, 1009, 0.0)
+    );
+    let got = scalar_query("a > scalar(sum(a)) / 2");
+    assert_eq!(got, vec![(host("y"), each_step(1000, 1009, 2.0))]);
+    // Against a NaN scalar a point's value is NaN, and a comparison fails.
+    let got = scalar_query("a * scalar(c)");
+    assert_eq!(got.len(), 2);
+    let finite: Vec<u64> = got[0]
+        .1
+        .iter()
+        .filter(|(_, v)| v.is_finite())
+        .map(|(t, _)| *t)
+        .collect();
+    assert_eq!(finite, (1004..=1007).collect::<Vec<_>>());
+    assert_eq!(got[0].1.len(), 10);
+    assert!(scalar_query("a > scalar(a)").is_empty());
+}
+
+#[test]
+fn scalar_in_raw_mode() {
+    let got = scalar_query_in("a / scalar(sum(a))", RateMode::Raw);
+    assert_eq!(got.len(), 2);
+    for (labels, points) in &got {
+        let want = if labels.contains(&("host".into(), "x".into())) {
+            1.0 / 3.0
+        } else {
+            2.0 / 3.0
+        };
+        assert!(!points.is_empty(), "{labels:?}");
+        assert!(
+            points.iter().all(|(_, v)| *v == want),
+            "{labels:?}: {points:?}"
+        );
+    }
+    let got = scalar_query_in("scalar(a)", RateMode::Raw);
+    assert!(got[0].1.iter().all(|(_, v)| v.is_nan()), "{got:?}");
+}
+
+#[test]
+fn an_instant_query_of_a_scalar_is_a_scalar() {
+    let engine = QueryEngine::new(Arc::new(create_scalar_source()));
+    for (query, want) in [
+        ("scalar(sum(a))", 3.0),
+        ("time()", 1005.0),
+        ("time() - 5", 1000.0),
+    ] {
+        match engine.query(query, Some(1005.0)).unwrap() {
+            QueryResult::Scalar { result, .. } => assert_eq!(result, (1005.0, want), "{query}"),
+            other => panic!("{query}: {other:?}"),
+        }
+    }
+    match engine.query("scalar(a)", Some(1005.0)).unwrap() {
+        QueryResult::Scalar { result, .. } => assert!(result.1.is_nan()),
+        other => panic!("scalar(a): {other:?}"),
+    }
+    // vector() is a vector of one sample without labels.
+    match engine.query("vector(time())", Some(1005.0)).unwrap() {
+        QueryResult::Vector { result, .. } => {
+            assert_eq!(result.len(), 1);
+            assert!(result[0].metric.is_empty());
+            assert_eq!(result[0].value, (1005.0, 1005.0));
+        }
+        other => panic!("vector(time()): {other:?}"),
+    }
+}
+
+#[test]
+fn vector_and_time_have_a_point_at_every_step() {
+    assert_eq!(
+        scalar_query("vector(0)"),
+        vec![(vec![], each_step(1000, 1009, 0.0))]
+    );
+    let times: Vec<(u64, f64)> = (1000..=1009).map(|t| (t, t as f64)).collect();
+    assert_eq!(scalar_query("time()"), vec![(vec![], times.clone())]);
+    assert_eq!(scalar_query("vector(time())"), vec![(vec![], times)]);
+    assert_eq!(
+        one_series("time() - 1000"),
+        (1000..=1009)
+            .map(|t| (t, (t - 1000) as f64))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        one_series("vector(scalar(sum(a)))"),
+        each_step(1000, 1009, 3.0)
+    );
+    // A vector against a series with no labels.
+    assert_eq!(one_series("sum(a) + vector(1)"), each_step(1000, 1009, 4.0));
+    // An absent series drawn as 0: c has points at 1004 to 1007.
+    let mut want = each_step(1000, 1003, 0.0);
+    want.extend(each_step(1004, 1007, 30.0));
+    want.extend(each_step(1008, 1009, 0.0));
+    assert_eq!(one_series("c or vector(0)"), want);
+    // Against labelled series, vector(0)'s empty label set matches none of
+    // them, so `or` adds it at every step beside them and fills no series'
+    // gaps: b{host="x"}, sampled at 1003 to 1005 and held a step, has
+    // points at 1003 to 1006, and b{host="z"} at 1000 to 1003.
+    let b = |host: &str| {
+        vec![
+            ("host".to_string(), host.to_string()),
+            ("kind".to_string(), "q".to_string()),
+        ]
+    };
+    assert_eq!(
+        scalar_query("b or vector(0)"),
+        vec![
+            (vec![], each_step(1000, 1009, 0.0)),
+            (b("x"), each_step(1003, 1006, 10.0)),
+            (b("z"), each_step(1000, 1003, 20.0)),
+        ]
+    );
+    // On a grid of explicit evaluation timestamps, at those.
+    let engine = QueryEngine::new(Arc::new(create_scalar_source()));
+    let points: Arc<[u64]> = [1001, 1004, 1008]
+        .iter()
+        .map(|s| s * 1_000_000_000)
+        .collect();
+    let QueryResult::Matrix { result, .. } = engine
+        .query_range_opts(
+            "vector(1)",
+            1000.0,
+            1009.0,
+            1.0,
+            &QueryOptions::default().with_eval_timestamps(Some(points)),
+        )
+        .unwrap()
+    else {
+        panic!("not a matrix");
+    };
+    assert_eq!(
+        result[0].values,
+        vec![(1001.0, 1.0), (1004.0, 1.0), (1008.0, 1.0)]
+    );
+}
+
+#[test]
+fn absent_is_one_where_the_vector_has_no_point() {
+    let host_x = vec![("host".to_string(), "x".to_string())];
+    // d has a gap at 1004 and 1005; its selector's equality matchers are
+    // the labels.
+    assert_eq!(
+        scalar_query("absent(d)"),
+        vec![(vec![], vec![(1004, 1.0), (1005, 1.0)])]
+    );
+    assert_eq!(
+        scalar_query(r#"absent(d{host="x"})"#),
+        vec![(host_x.clone(), vec![(1004, 1.0), (1005, 1.0)])]
+    );
+    assert_eq!(
+        scalar_query("absent(sum(d))"),
+        vec![(vec![], vec![(1004, 1.0), (1005, 1.0)])]
+    );
+    // A series present throughout gives nothing.
+    assert!(scalar_query("absent(a)").is_empty());
+    // No series matches: 1 at every step, labelled by the equality matchers
+    // only.
+    assert_eq!(
+        scalar_query(r#"absent(a{host="w", kind!="p", job=~"j"})"#),
+        vec![(
+            vec![("host".to_string(), "w".to_string())],
+            each_step(1000, 1009, 1.0)
+        )]
+    );
+    // A metric the source does not hold has no series: 1 at every step.
+    assert_eq!(
+        scalar_query("absent(nope)"),
+        vec![(vec![], each_step(1000, 1009, 1.0))]
+    );
+    assert_eq!(
+        scalar_query(r#"absent(nope{job="a"})"#),
+        vec![(
+            vec![("job".to_string(), "a".to_string())],
+            each_step(1000, 1009, 1.0)
+        )]
+    );
+    assert_eq!(
+        scalar_query("absent(sum(nope))"),
+        vec![(vec![], each_step(1000, 1009, 1.0))]
+    );
+    assert_eq!(
+        scalar_query_in("absent(nope)", RateMode::Raw),
+        vec![(vec![], each_step(1000, 1009, 1.0))]
+    );
+    // Combined with a held metric, that 1 is an ordinary operand.
+    assert_eq!(
+        scalar_query(r#"a * on() group_left absent(nope)"#),
+        scalar_query("a * 1")
+    );
+    // Outside absent, a metric the source does not hold is still an error.
+    let engine = QueryEngine::new(Arc::new(create_scalar_source()));
+    for query in ["nope", "vector(1) + nope", "nope or vector(0)"] {
+        match engine.query_range(query, 1000.0, 1009.0, 1.0) {
+            Err(QueryError::MetricNotFound(name)) => assert_eq!(name, "nope"),
+            other => panic!("{query}: {other:?}"),
+        }
+    }
+    // absent(nope) reads no column.
+    assert!(engine.columns("absent(nope)").unwrap().is_empty());
+    // In raw mode d's points are its samples, and a step is absent when no
+    // sample is held there: a sample is held for the gap from the one before
+    // it (1 s), as in a join, so 1004 and 1005, after the sample at 1002.
+    assert_eq!(
+        scalar_query_in("absent(d)", RateMode::Raw),
+        vec![(vec![], vec![(1004, 1.0), (1005, 1.0)])]
+    );
+}
+
+/// `query`'s one series over `start` to 1009 at 1 s in raw mode, or none.
+fn raw_from(query: &str, start: f64) -> Vec<(f64, f64)> {
+    let engine = QueryEngine::new(Arc::new(create_scalar_source()));
+    let QueryResult::Matrix { result, .. } = engine
+        .query_range_opts(
+            query,
+            start,
+            1009.0,
+            1.0,
+            &QueryOptions::with_rate_mode(RateMode::Raw),
+        )
+        .unwrap_or_else(|e| panic!("{query}: {e}"))
+    else {
+        panic!("{query}: not a matrix");
+    };
+    assert!(result.len() <= 1, "{query}: {result:?}");
+    result.into_iter().flat_map(|s| s.values).collect()
+}
+
+#[test]
+fn raw_scalar_and_absent_hold_points_as_a_join_does() {
+    // b{host="z"} has samples at 1000 to 1002, each held 1 s. absent's
+    // answer at a time does not depend on where the range starts: from
+    // 1002.5 the read goes back to the sample at 1002, which is held there.
+    let from_early = raw_from(r#"absent(b{host="z"})"#, 1001.5);
+    let from_late = raw_from(r#"absent(b{host="z"})"#, 1002.5);
+    assert_eq!(from_late[0], (1003.5, 1.0));
+    assert_eq!(from_early, from_late);
+    // As the join of an aggregation: z's last sample is not held at 1004.
+    let joined = raw_from(r#"vector(1) * on() group_left sum(b{host="z"})"#, 1000.5);
+    let scalar = raw_from(r#"vector(1) * scalar(sum(b{host="z"}))"#, 1000.5);
+    let finite: Vec<(f64, f64)> = scalar.into_iter().filter(|(_, v)| v.is_finite()).collect();
+    // The join has points at the times of both sides, the scalar form at
+    // vector(1)'s (the half-seconds).
+    let joined: Vec<(f64, f64)> = joined
+        .into_iter()
+        .filter(|(t, _)| t.fract() == 0.5)
+        .collect();
+    assert_eq!(finite, joined);
+    assert_eq!(finite, vec![(1000.5, 20.0), (1001.5, 20.0), (1002.5, 20.0)]);
+    // A scalar is looked up between its points: vector(1) is at the
+    // half-seconds and sum(a) at the whole ones.
+    let got = raw_from("vector(1) * scalar(sum(a))", 1000.5);
+    assert_eq!(got.len(), 9);
+    assert!(got.iter().all(|&(_, v)| v == 3.0), "{got:?}");
+    // Two scalars are combined at the times either has, each held as in a
+    // join: at 1001.0, time()'s value from 1000.5.
+    let got = raw_from("scalar(sum(a)) + time()", 1000.5);
+    assert_eq!(got.len(), 18, "{got:?}");
+    assert!(got.contains(&(1001.0, 1003.5)), "{got:?}");
+    assert!(got.contains(&(1001.5, 1004.5)), "{got:?}");
+}
+
+#[test]
+fn raw_scalar_is_nan_from_where_its_argument_has_no_value() {
+    // `f > 5` drops the samples at 1002 to 1004; in raw mode each leaves a
+    // timing point, so the scalar is NaN from 1002 and not the held value
+    // of 1001, as the aggregation join has no point there.
+    let joined = raw_from(r#"a{host="x"} * on() group_left sum(f > 5)"#, 1000.5);
+    assert!(!joined.iter().any(|(t, _)| *t == 1002.0), "{joined:?}");
+    let got = raw_from(r#"a{host="x"} * scalar(f > 5)"#, 1000.5);
+    let at = |t: f64| got.iter().find(|p| p.0 == t).map(|p| p.1);
+    assert_eq!(at(1001.0), Some(10.0), "{got:?}");
+    assert!(at(1002.0).is_some_and(f64::is_nan), "{got:?}");
+    assert!(at(1003.0).is_some_and(f64::is_nan), "{got:?}");
+    assert_eq!(at(1005.0), Some(10.0), "{got:?}");
+    // And absent: a timing point is no value.
+    assert_eq!(
+        raw_from("absent(f > 5)", 1000.5),
+        vec![(1002.5, 1.0), (1003.5, 1.0), (1004.5, 1.0)]
+    );
+}
+
+#[test]
+fn raw_scalar_holds_its_points_as_an_aggregation_join_does() {
+    // A gauge g without labels, 7 at 1000, 1001, 1002, 1010 and 1013. Its
+    // sample at 1013 follows one at 1010, so in raw mode it is held from
+    // 1010; an evaluation time where g has no held value must not start a
+    // NaN point that the hold is measured from.
+    let mut source = Memory::new(1000);
+    let ts: Vec<u64> = [1000, 1001, 1002, 1010, 1013]
+        .iter()
+        .map(|s| s * 1_000_000_000)
+        .collect();
+    source.add_gauge(
+        "g",
+        Gauge {
+            labels: make_labels(&[]),
+            values: vec![7; ts.len()].into(),
+            timestamps: ts,
+            windows: None,
+        },
+    );
+    let engine = QueryEngine::new(Arc::new(source));
+    let run = |query: &str| -> Vec<(f64, f64)> {
+        let QueryResult::Matrix { result, .. } = engine
+            .query_range_opts(
+                query,
+                1000.0,
+                1013.0,
+                1.0,
+                &QueryOptions::with_rate_mode(RateMode::Raw),
+            )
+            .unwrap_or_else(|e| panic!("{query}: {e}"))
+        else {
+            panic!("{query}: not a matrix");
+        };
+        assert!(result.len() <= 1, "{query}: {result:?}");
+        result
+            .into_iter()
+            .flat_map(|s| s.values)
+            .filter(|(_, v)| !v.is_nan())
+            .collect()
+    };
+    let joined = run("vector(1) * on() group_left sum(g)");
+    assert!(joined.contains(&(1012.0, 7.0)), "{joined:?}");
+    assert_eq!(run("vector(1) * scalar(g)"), joined);
+}
+
+/// A raw-mode query over a gauge `g` without labels, 7 at `secs`, from
+/// `start` to `end` at 1 s: its one series' points that are not NaN.
+fn raw_over_g(secs: &[u64], query: &str, start: f64, end: f64) -> Vec<(f64, f64)> {
+    let mut source = Memory::new(1000);
+    let ts: Vec<u64> = secs.iter().map(|s| s * 1_000_000_000).collect();
+    source.add_gauge(
+        "g",
+        Gauge {
+            labels: make_labels(&[]),
+            values: vec![7; ts.len()].into(),
+            timestamps: ts,
+            windows: None,
+        },
+    );
+    let engine = QueryEngine::new(Arc::new(source));
+    let QueryResult::Matrix { result, .. } = engine
+        .query_range_opts(
+            query,
+            start,
+            end,
+            1.0,
+            &QueryOptions::with_rate_mode(RateMode::Raw),
+        )
+        .unwrap_or_else(|e| panic!("{query}: {e}"))
+    else {
+        panic!("{query}: not a matrix");
+    };
+    assert!(result.len() <= 1, "{query}: {result:?}");
+    result
+        .into_iter()
+        .flat_map(|s| s.values)
+        .filter(|(_, v)| !v.is_nan())
+        .collect()
+}
+
+#[test]
+fn a_raw_scalar_point_is_held_no_longer_than_a_join_holds_one() {
+    // g's sample at 1010 follows one at 1002, but a join holds a point at
+    // most two steps (`raw_hold`): at 1012.5 g has no value, so absent(g)
+    // is 1 there and scalar(g) has no value.
+    let secs = [1000, 1001, 1002, 1010, 1013];
+    let joined = raw_over_g(&secs, "vector(1) * on() group_left sum(g)", 1000.5, 1013.0);
+    assert!(joined.contains(&(1011.5, 7.0)), "{joined:?}");
+    assert!(!joined.iter().any(|p| p.0 == 1012.5), "{joined:?}");
+    // The join has points at the times of both sides, the scalar form at
+    // vector(1)'s (the half-seconds).
+    let joined: Vec<(f64, f64)> = joined.into_iter().filter(|p| p.0.fract() == 0.5).collect();
+    assert_eq!(
+        raw_over_g(&secs, "vector(1) * scalar(g)", 1000.5, 1013.0),
+        joined
+    );
+    let absent = raw_over_g(&secs, "absent(g)", 1000.5, 1013.0);
+    assert!(absent.contains(&(1012.5, 1.0)), "{absent:?}");
+}
+
+#[test]
+fn a_point_a_raw_scalar_op_drops_ends_the_series_held_value() {
+    // g at 1000, 1001, 1002, 1006 and 1007. `g < scalar(...)` keeps 1006
+    // (7 < 1013.5 - 1005.5) and drops 1007 (7 < 1013.5 - 1006.5 is false).
+    // The dropped point leaves a timing point, so 1006's value, held up to
+    // two steps, is not held into 1007.5.
+    let secs = [1000, 1001, 1002, 1006, 1007];
+    let got = raw_over_g(
+        &secs,
+        "vector(1) * on() group_left sum(g < scalar(vector(1013.5) - time()))",
+        1000.5,
+        1009.0,
+    );
+    assert!(got.contains(&(1006.5, 7.0)), "{got:?}");
+    assert!(!got.iter().any(|p| p.0 == 1007.5), "{got:?}");
+}
+
+#[test]
+fn absent_labels_are_derived_as_prometheus_derives_them() {
+    let labels = |query: &str| -> Vec<(String, String)> {
+        let got = scalar_query(query);
+        assert_eq!(got.len(), 1, "{query}: {got:?}");
+        got[0].0.clone()
+    };
+    let host_w = vec![("host".to_string(), "w".to_string())];
+    // A label matched equal to "" is not kept.
+    assert_eq!(labels(r#"absent(a{host="w", job=""})"#), host_w);
+    // A label matched equal twice is removed.
+    assert!(labels(r#"absent(a{host="w", host="v"})"#).is_empty());
+    // A matcher of another kind first leaves a later = to set the label.
+    assert_eq!(labels(r#"absent(a{host!="v", host="w"})"#), host_w);
+    // Parentheses around the selector are unwrapped.
+    assert_eq!(labels(r#"absent((a{host="w"}))"#), host_w);
+}
+
+#[test]
+fn a_division_by_zero_between_scalars_is_infinite() {
+    assert_eq!(
+        one_series("time() / 0"),
+        each_step(1000, 1009, f64::INFINITY)
+    );
+    assert_eq!(
+        one_series("(0 - scalar(sum(a))) / 0"),
+        each_step(1000, 1009, f64::NEG_INFINITY)
+    );
+    let engine = QueryEngine::new(Arc::new(create_scalar_source()));
+    match engine.query("1 / 0", Some(1005.0)).unwrap() {
+        QueryResult::Scalar { result, .. } => assert_eq!(result.1, f64::INFINITY),
+        other => panic!("1 / 0: {other:?}"),
+    }
+}
+
+#[test]
+fn a_scalar_in_display_form_is_one_series() {
+    let engine = QueryEngine::new(Arc::new(create_scalar_source()));
+    let d = engine
+        .query_range_display_opts(
+            "time()",
+            1000.0,
+            1009.0,
+            1.0,
+            &crate::DisplayOptions::default(),
+            &QueryOptions::default(),
+        )
+        .unwrap();
+    let crate::DisplayResult::Series { result, .. } = d else {
+        panic!("not series: {d:?}");
+    };
+    assert_eq!(result.len(), 1);
+}

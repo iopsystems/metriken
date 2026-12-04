@@ -149,6 +149,8 @@ pub(crate) mod batch_rate;
 #[cfg(all(test, feature = "archive"))]
 mod conformance;
 pub mod display;
+#[cfg(feature = "archive")]
+mod listed;
 #[cfg(test)]
 mod long;
 pub(crate) mod memory_store;
