@@ -8056,6 +8056,78 @@ fn raw_scalar_holds_its_points_as_an_aggregation_join_does() {
     assert_eq!(run("vector(1) * scalar(g)"), joined);
 }
 
+/// A raw-mode query over a gauge `g` without labels, 7 at `secs`, from
+/// `start` to `end` at 1 s: its one series' points that are not NaN.
+fn raw_over_g(secs: &[u64], query: &str, start: f64, end: f64) -> Vec<(f64, f64)> {
+    let mut source = Memory::new(1000);
+    let ts: Vec<u64> = secs.iter().map(|s| s * 1_000_000_000).collect();
+    source.add_gauge(
+        "g",
+        Gauge {
+            labels: make_labels(&[]),
+            values: vec![7; ts.len()].into(),
+            timestamps: ts,
+            windows: None,
+        },
+    );
+    let engine = QueryEngine::new(Arc::new(source));
+    let QueryResult::Matrix { result, .. } = engine
+        .query_range_opts(
+            query,
+            start,
+            end,
+            1.0,
+            &QueryOptions::with_rate_mode(RateMode::Raw),
+        )
+        .unwrap_or_else(|e| panic!("{query}: {e}"))
+    else {
+        panic!("{query}: not a matrix");
+    };
+    assert!(result.len() <= 1, "{query}: {result:?}");
+    result
+        .into_iter()
+        .flat_map(|s| s.values)
+        .filter(|(_, v)| !v.is_nan())
+        .collect()
+}
+
+#[test]
+fn a_raw_scalar_point_is_held_no_longer_than_a_join_holds_one() {
+    // g's sample at 1010 follows one at 1002, but a join holds a point at
+    // most two steps (`raw_hold`): at 1012.5 g has no value, so absent(g)
+    // is 1 there and scalar(g) has no value.
+    let secs = [1000, 1001, 1002, 1010, 1013];
+    let joined = raw_over_g(&secs, "vector(1) * on() group_left sum(g)", 1000.5, 1013.0);
+    assert!(joined.contains(&(1011.5, 7.0)), "{joined:?}");
+    assert!(!joined.iter().any(|p| p.0 == 1012.5), "{joined:?}");
+    // The join has points at the times of both sides, the scalar form at
+    // vector(1)'s (the half-seconds).
+    let joined: Vec<(f64, f64)> = joined.into_iter().filter(|p| p.0.fract() == 0.5).collect();
+    assert_eq!(
+        raw_over_g(&secs, "vector(1) * scalar(g)", 1000.5, 1013.0),
+        joined
+    );
+    let absent = raw_over_g(&secs, "absent(g)", 1000.5, 1013.0);
+    assert!(absent.contains(&(1012.5, 1.0)), "{absent:?}");
+}
+
+#[test]
+fn a_point_a_raw_scalar_op_drops_ends_the_series_held_value() {
+    // g at 1000, 1001, 1002, 1006 and 1007. `g < scalar(...)` keeps 1006
+    // (7 < 1013.5 - 1005.5) and drops 1007 (7 < 1013.5 - 1006.5 is false).
+    // The dropped point leaves a timing point, so 1006's value, held up to
+    // two steps, is not held into 1007.5.
+    let secs = [1000, 1001, 1002, 1006, 1007];
+    let got = raw_over_g(
+        &secs,
+        "vector(1) * on() group_left sum(g < scalar(vector(1013.5) - time()))",
+        1000.5,
+        1009.0,
+    );
+    assert!(got.contains(&(1006.5, 7.0)), "{got:?}");
+    assert!(!got.iter().any(|p| p.0 == 1007.5), "{got:?}");
+}
+
 #[test]
 fn absent_labels_are_derived_as_prometheus_derives_them() {
     let labels = |query: &str| -> Vec<(String, String)> {
