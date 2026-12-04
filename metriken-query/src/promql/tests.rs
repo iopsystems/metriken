@@ -7918,7 +7918,7 @@ fn absent_is_one_where_the_vector_has_no_point() {
         scalar_query(r#"a * on() group_left absent(nope)"#),
         scalar_query("a * 1")
     );
-    // Outside absent, the missing metric is still an error.
+    // Outside absent, a metric the source does not hold is still an error.
     let engine = QueryEngine::new(Arc::new(create_scalar_source()));
     for query in ["nope", "vector(1) + nope", "nope or vector(0)"] {
         match engine.query_range(query, 1000.0, 1009.0, 1.0) {

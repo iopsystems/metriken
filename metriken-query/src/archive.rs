@@ -119,7 +119,7 @@ impl<'a> Plan<'a> {
     /// metric.
     ///
     /// With a scope, only the tables of the sources it names are owners, and
-    /// a metric only other sources hold is missing. Under
+    /// a metric only other sources hold is listed in `unreached`. Under
     /// [`Precedence::Series`] a matcher on a recording label leaves out no
     /// recording, since a series' own value of the key is matched instead;
     /// a label-selected query then reads every recording, without the
@@ -459,17 +459,21 @@ fn mark(plan: &Plan<'_>, table: &SamplerReader) -> Option<String> {
 /// Refused: one series (a name with the same labels) in two tables of one
 /// recording, and a name that is a different kind in two recordings the
 /// query reaches.
+///
 /// A metric the archive holds that no recording the query reaches holds
-/// (`x{source="b"} + y` with `x` only in a, or a scope leaving out a) has no
-/// series, as in Prometheus: what it is combined with by `+` is empty, and
-/// by `or` is kept. A name the archive does not hold at all is still
-/// `MetricNotFound`.
+/// (`x{source="b"}` with `x` only in a, or a scope leaving out a) has no
+/// series, as in Prometheus: `x{source="b"} + y` is empty, and
+/// `x{source="b"} or y` is `y` (without `__name__`). It is still read as
+/// the kind the archive holds it as, so a bare counter fails with `x is a
+/// counter`; a name held as both histogram kinds is read as a counting
+/// histogram. A name the archive does not hold is `MetricNotFound` beside a
+/// held one (`x + nope`).
 ///
 /// A query that reads no table is evaluated over an empty source, at the
 /// range and step asked for: one with no selector (`vector(1)`, `time()`,
 /// `1 + 2`), one whose selectors are all inside `absent(...)` and name no
 /// metric a recording it reaches holds (`absent(nosuch)` is 1), and one
-/// whose scope leaves out every recording holding a metric it names. Errors
+/// whose scope leaves out every recording holding each metric it names. Errors
 /// when the query has a selector outside `absent` and none names a metric
 /// the archive holds.
 fn engine(plan: &Plan<'_>, query: &str) -> Result<QueryEngine, QueryError> {
@@ -478,6 +482,8 @@ fn engine(plan: &Plan<'_>, query: &str) -> Result<QueryEngine, QueryError> {
         return Ok(engine);
     }
     let names = Arc::new(plan.unreached.clone());
+    // `wrapped` lists the names on the process groups' members as well; no
+    // known query reads a member's name listing, so that part is defensive.
     Ok(
         engine.wrapped(&|source: &Arc<dyn DataSource>| -> Arc<dyn DataSource> {
             Arc::new(Listed::new(Arc::clone(source), Arc::clone(&names)))
