@@ -33,12 +33,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   different grouping powers are summed under the coarsest one among the
   series read, in every group. Other aggregations (`avg`, `max`, ...) of a
   histogram, and `sum` of anything but a histogram selector, are refused with
-  an error naming the `sum` form. A group that would keep a series label
-  named `quantile` (`sum by (quantile)`, or `sum without (...)` not naming
-  it) is refused, since the result's own `quantile` label would be replaced.
-- **Fixed:** `offset` and `@` on `histogram_quantile`'s selector, bare or
-  under `sum`, are refused with an error naming the modifier. Before, they
-  were ignored and the query returned the un-shifted values.
+  an error naming the `sum` form. `sum by (...)` naming `quantile` is
+  refused, and so is `sum without (...)` not naming it when a selected series
+  has a `quantile` label, since the result's own `quantile` label would be
+  replaced.
+- **Fixed:** in metriken-query 0.52.2 and earlier,
+  `histogram_quantile(q, h offset d)` and `histogram_quantile(q, h @ t)`
+  ignored the modifier and returned the un-shifted values. `offset` and `@`
+  on the selector are now refused with an error naming the modifier, bare or
+  under `sum`.
 - **Added:** functions of an instant vector: `abs`, `ceil`, `floor`,
   `round` (with `to_nearest`), `clamp`, `clamp_min`, `clamp_max`, `sqrt`,
   `exp`, `ln`, `log2`, `log10`, `sgn`, `timestamp`, `sort`, `sort_desc` and
