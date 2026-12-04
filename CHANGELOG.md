@@ -69,10 +69,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of `v` where `v` has exactly one series, and NaN where it has none or
   several (in raw mode, where it has none there is no point).
   `x / scalar(sum(x))` is each series' share of the total. A range query of
-  it gives one series without labels; an instant query gives a scalar. In raw mode `scalar(v)` takes `v`'s value at a time as an
-  aggregation join does, and `x OP scalar(v)` has points at `x`'s times
-  only. With a `histogram_quantile` argument it returns an error. Before, it
-  failed with `function scalar requires a matrix-selector argument`.
+  it gives one series without labels; an instant query gives a scalar. In
+  raw mode `scalar(v)` takes `v`'s value at a time as an aggregation join
+  does, and `x OP scalar(v)` has points at `x`'s times only. With a
+  `histogram_quantile` argument it returns an error. Before, it failed with
+  `function scalar requires a matrix-selector argument`.
   metriken-query 0.1.1 through 0.9.x had `scalar()` and `vector()`; 0.10.0
   through 0.52.2 refused both.
 - **Added:** the PromQL function `vector(s)`: one series without labels
@@ -106,10 +107,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Fixed:** in metriken-query 0.37.0 through 0.52.2 (the scope case from
   0.43.0), a `.rez` query with a selector naming a metric that no recording
   it reaches holds, because a label matcher or the query's scope leaves out
-  every recording holding it, was empty as a whole. That selector now has no series and the rest of
-  the query is evaluated: with `x` only in recording `a`,
-  `x{source="b"} or y` gives `y`, `sum(x{source="b"}) or vector(0)` is 0,
-  and `x{source="b"} + y` is still empty. Scoped to recordings that do not
+  every recording holding it, was empty as a whole. That selector now has
+  no series and the rest of the query is evaluated: with `x` only in
+  recording `a`, `x{source="b"} or y` gives `y`,
+  `sum(x{source="b"}) or vector(0)` is 0, and `x{source="b"} + y` is still
+  empty. Scoped to recordings that do not
   hold `x`, `sum(x) or vector(0)` is 0 and a plain `x` is empty. The
   selector is still read as its kind: a bare `x` where `x` is a counter
   fails with `x is a counter`, as it does when a recording the query reaches
