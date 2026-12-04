@@ -8266,6 +8266,12 @@ fn instant_vector_math_functions() {
         ("log2(X)", [nan, 2.0, 7f64.log2()]),
         ("log10(X)", [nan, 4f64.log10(), 7f64.log10()]),
         ("sgn(X)", [-1.0, 1.0, 1.0]),
+        ("sgn(sqrt(X))", [nan, 1.0, 1.0]),
+        ("sgn(X * 0)", [0.0, 0.0, 0.0]),
+        // A NaN sample or bound gives NaN, as Go's math.Min and Max do.
+        ("clamp_max(sqrt(X), 10)", [nan, 2.0, 7f64.sqrt()]),
+        ("clamp_min(sqrt(X), 0)", [nan, 2.0, 7f64.sqrt()]),
+        ("clamp(X, NaN, 10)", [nan, nan, nan]),
     ];
     for (template, want) in cases {
         for input in ["g", "sum by (id) (g)"] {
@@ -8352,6 +8358,9 @@ fn sort_orders_an_instant_query() {
     assert_eq!(ids("sort_desc(sum by (id) (g))"), ["id=c", "id=b", "id=a"]);
     assert_eq!(ids("sort(sum by (id) (g))"), ["id=a", "id=b", "id=c"]);
     assert_eq!(ids("sort(sqrt(g))"), ["id=b", "id=c", "id=a"]);
+    // Equal values keep the argument's order, whatever their zeros' signs.
+    assert_eq!(ids("sort_desc(g * 0)"), ["id=a", "id=b", "id=c"]);
+    assert_eq!(ids("sort(g * 0)"), ["id=a", "id=b", "id=c"]);
 }
 
 /// In a range query `sort` and `sort_desc` return their argument as it is.
@@ -8391,17 +8400,11 @@ fn label_join_joins_source_labels() {
 #[test]
 fn label_join_refuses_bad_arguments() {
     for (q, want) in [
-        (r#"label_join(g, "j", "-", "zone")"#, "same labelset"),
+        (r#"label_join(g, "id", "", "zone")"#, "same labelset"),
         (r#"label_join(g, "1x", "-", "id")"#, "invalid label name"),
         (r#"label_join(g, "__name__", "-", "id")"#, "__name__"),
         (r#"label_join(g, "j", "-", "__name__")"#, "__name__"),
     ] {
-        // The first has two series of one zone left with one label set.
-        let q = if want == "same labelset" {
-            r#"label_join(g, "id", "", "zone")"#
-        } else {
-            q
-        };
         let err = instant_fn_query(q).unwrap_err().to_string();
         assert!(err.contains(want), "{q}: {err}");
     }

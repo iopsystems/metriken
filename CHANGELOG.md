@@ -29,7 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with "requires a matrix-selector argument". The math functions and
   `timestamp` drop `__name__` and the uncertainty band, as Prometheus drops
   the name. `timestamp` over a selector is the time of the sample behind each
-  point. `sort` and `sort_desc` order an instant query's series and leave a
+  point, except in an archive whose sources form process groups, where it is
+  the step's time. `clamp`, `clamp_min` and `clamp_max` give NaN for a NaN
+  sample, as Prometheus does. `sort` and `sort_desc` order an instant query's series and leave a
   range query unchanged, as Prometheus does.
 - **Fixed:** display queries could pick a bucket width that was not a whole
   multiple of the step, so a 15 s step with a 20 s width put two grid points

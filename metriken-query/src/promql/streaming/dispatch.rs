@@ -34,7 +34,8 @@
 //! * `abs`, `ceil`, `floor`, `round(v [, to_nearest])`, `clamp`, `clamp_min`,
 //!   `clamp_max`, `sqrt`, `exp`, `ln`, `log2`, `log10`, `sgn` — the function
 //!   of each point of an instant vector, without `__name__`; `timestamp(v)`
-//!   — the time of each point, in seconds.
+//!   — the time in seconds of the sample behind each point over a selector,
+//!   else of the point.
 //! * `sort(v)` and `sort_desc(v)` — order the series of an instant query by
 //!   value; a range query is returned unchanged.
 //! * `NumberLiteral` — produces a `Built::Scalar`; usable on either
@@ -1702,8 +1703,8 @@ enum InstantFn {
 }
 
 impl InstantFn {
-    /// The function named `name` with no arguments other than the vector
-    /// taken as defaults; [`build_instant_fn`] fills in the scalar ones.
+    /// The function named `name`, with `round`'s and `clamp`'s scalar
+    /// arguments at defaults that [`build_instant_fn`] replaces.
     fn of(name: &str) -> Option<Self> {
         Some(match name {
             "abs" => Self::Abs,
@@ -1725,8 +1726,10 @@ impl InstantFn {
     }
 
     /// The function of `v`. As Prometheus does: `round` is
-    /// `floor(v / n + 0.5) * n` through `1 / n`, `sgn` of NaN is NaN, and
-    /// `clamp` is `max(min, min(max, v))`.
+    /// `floor(v * (1 / n) + 0.5) / (1 / n)` and `sgn` of NaN is NaN. `clamp`
+    /// is NaN when `v`, `min` or `max` is NaN (Go's `math.Min` and
+    /// `math.Max` return NaN, where Rust's `f64::min` and `max` return the
+    /// other operand), else `v` limited to `[min, max]`.
     fn apply(self, v: f64) -> f64 {
         match self {
             Self::Abs => v.abs(),
@@ -1750,7 +1753,13 @@ impl InstantFn {
                 let inverse = 1.0 / to_nearest;
                 (v * inverse + 0.5).floor() / inverse
             }
-            Self::Clamp(min, max) => min.max(max.min(v)),
+            Self::Clamp(min, max) => {
+                if v.is_nan() || min.is_nan() || max.is_nan() {
+                    f64::NAN
+                } else {
+                    v.min(max).max(min)
+                }
+            }
             Self::Timestamp | Self::Sort { .. } => v,
         }
     }
@@ -1773,8 +1782,9 @@ impl InstantFn {
 /// group ([`SourceGroups`]) gives the point's time too.
 ///
 /// `sort` and `sort_desc` order the series of an instant query
-/// ([`QueryOptions::instant`]) by their last value, ascending or descending, NaN last, equal values
-/// in the order the argument gave them, and a series with no point last.
+/// ([`QueryOptions::instant`]) by their last value, ascending or
+/// descending, NaN last, equal values in the order the argument gave them,
+/// and a series with no point last.
 /// The result keeps that order. Prometheus ignores both in a range query,
 /// where each step would order differently, and so does this: the argument
 /// is returned unchanged, with its name.
@@ -1796,19 +1806,6 @@ where
             ))
         })
     };
-    let want = match name {
-        "clamp" => 3,
-        "round" => args.len().clamp(1, 2),
-        "clamp_min" | "clamp_max" => 2,
-        _ => 1,
-    };
-    if args.len() != want {
-        return Err(QueryError::ParseError(format!(
-            "{name} takes {want} argument{}, not {}",
-            if want == 1 { "" } else { "s" },
-            args.len()
-        )));
-    }
     match name {
         "round" if args.len() == 2 => f = InstantFn::Round(number(1)?),
         "clamp" => f = InstantFn::Clamp(number(1)?, number(2)?),
@@ -1840,6 +1837,13 @@ where
         )));
     };
     if let InstantFn::Sort { descending } = f {
+        if !ctx.instant {
+            return Ok(Built::Series {
+                series,
+                metric_name,
+                metric_name_for_error,
+            });
+        }
         let mut keyed: Vec<(f64, LabeledSeries<'a>)> = series
             .into_iter()
             .map(|ls| {
@@ -1854,15 +1858,13 @@ where
                 (key, LabeledSeries::new(ls.labels, points.into_iter()))
             })
             .collect();
-        if ctx.instant {
-            keyed.sort_by(|(a, _), (b, _)| match (a.is_nan(), b.is_nan()) {
-                (true, true) => std::cmp::Ordering::Equal,
-                (true, false) => std::cmp::Ordering::Greater,
-                (false, true) => std::cmp::Ordering::Less,
-                (false, false) if descending => b.total_cmp(a),
-                (false, false) => a.total_cmp(b),
-            });
-        }
+        keyed.sort_by(|(a, _), (b, _)| match (a.is_nan(), b.is_nan()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) if descending => b.partial_cmp(a).unwrap(),
+            (false, false) => a.partial_cmp(b).unwrap(),
+        });
         return Ok(Built::Series {
             series: keyed.into_iter().map(|(_, ls)| ls).collect(),
             metric_name,
@@ -1876,7 +1878,7 @@ where
             metric_name_for_error,
         });
     }
-    // Over a selector in grid mode the values are already the samples'
+    // Over a selector the values are already the samples'
     // times; elsewhere the point's own time is the answer.
     let by_selector = matches!(arg, Expr::VectorSelector(_)) && ctx.groups.is_none();
     let series = series
