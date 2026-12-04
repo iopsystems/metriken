@@ -20,7 +20,8 @@
 //! A V1/V2 snapshot (from a producer older than acquisition groups) is
 //! written one table per `sampler` label, each metric with its own window,
 //! as `WalCell` rows. A column holds one entry name, kind and metadata: the
-//! first entry of a name is written under the name, a later one under
+//! first entry of a name is written under the name unless another entry's
+//! key took it, a later one under
 //! `<name>#<n>` with the name added as `metric` unless its metadata has one,
 //! and an entry repeating another of its snapshot is recorded once.
 

@@ -80,17 +80,21 @@ Requires metriken-storage 0.14.2.
   by metadata (`cpu_usage{id="0"}` and `cpu_usage{id="1"}`), staged through
   `SourceRecorder::stage`, failed to seal with `failed to encode a <sampler>
   segment: ... all columns in a record batch must have the same length`.
-  `MsgpackToArchive` returned that error on raw recordings from rezolus 5.6
-  to 5.17, which named every external metric `""`. Two entries told apart
-  only by kind (a counter and a gauge both named `x`) sealed, but the second
-  kind's entry was dropped. Each such entry is now written to its own
-  column, and every series reads back. The
-  first entry of a name keeps the name as its column; a later one is
-  written as `<name>#<n>` and carries the name as `metric`. An entry
+  `MsgpackToArchive` returned that error on a raw recording from rezolus 5.6
+  to 5.17 holding two external metrics of one kind, as those releases named
+  every external metric `""`. Two entries told apart only by kind (a
+  counter and a gauge both named `x`) sealed, but the second kind's entry
+  was dropped. Each such entry is now written to its own column, and every
+  series reads back, except entries told apart only by a key that is not a
+  label (`unit`, `metric_type`, ...), which a query reports as one
+  duplicated series. The first entry of a name keeps the name as its column
+  unless another entry's key took it; a later one is written as
+  `<name>#<n>` and carries the name as `metric`. An entry
   repeating another of its snapshot with the same kind and metadata is
   recorded once. An entry whose kind or metadata changes during a recording
   is written to a new column from that row, so its rows carry the new
-  metadata; before, rows up to the next segment carried the old. Affects
+  metadata; before, its rows up to the next segment carried the old
+  metadata or, for a change of kind, were dropped. Affects
   metriken-storage 0.1.0 through 0.14.2; `MsgpackToArchive` since 0.5.0.
 
 ### metriken-storage 0.14.2

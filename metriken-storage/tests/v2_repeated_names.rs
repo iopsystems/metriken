@@ -55,6 +55,15 @@ fn two_series(t: u64) -> Snapshot {
     )
 }
 
+/// A counter and a gauge both named `x`, with the same (empty) metadata.
+fn kind_only(t: u64) -> Snapshot {
+    snapshot(
+        t,
+        vec![Counter::new("x".into(), t * 10, HashMap::new())],
+        vec![Gauge::new("x".into(), 100 + t as i64, HashMap::new())],
+    )
+}
+
 /// Rezolus 5.6 to 5.17's external metrics: every entry named `""`, the
 /// metric in `metric`, its labels beside it.
 fn external(t: u64) -> Snapshot {
@@ -191,6 +200,18 @@ fn check_external(reader: &ArchiveReader) {
         answer(reader, "queue_depth", "path")[""],
         ticks(|t| (40 + t) as f64)
     );
+}
+
+#[test]
+fn a_counter_and_a_gauge_of_one_name_in_a_v2_snapshot_read_back() {
+    for finalize in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kind.dendro");
+        write(&path, kind_only, finalize);
+        let reader = open(&path);
+        rates(answer(&reader, "rate(x[2s])", "id"), &[("", 10.0)]);
+        assert_eq!(answer(&reader, "x", "id")[""], ticks(|t| (100 + t) as f64));
+    }
 }
 
 #[test]
