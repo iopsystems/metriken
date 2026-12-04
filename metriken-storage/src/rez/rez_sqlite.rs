@@ -1351,10 +1351,9 @@ mod tests {
 
     /// A file that starts with dendro format v6's magic (dendro's
     /// `docs/FORMAT-v6.md` §2). dendro 0.8.3's `sniff` reports it as not an
-    /// archive, so `is_dendro` answers
-    /// `false`. This test fails once metriken-storage builds against a dendro
-    /// whose `sniff` reports v6; then assert `true` and that `open` refuses it
-    /// as dendro.
+    /// archive, so `is_dendro` answers `false`. This test fails once
+    /// metriken-storage builds against a dendro whose `sniff` reports v6; then
+    /// assert `true` and that `open` refuses it as dendro.
     #[test]
     fn a_v6_file_is_not_dendro_to_dendro_0_8() {
         let dir = tempfile::tempdir().unwrap();
@@ -1423,10 +1422,10 @@ mod tests {
 
     /// Not a test on its own: without `LOCKED_WRITER_PATH` it returns at
     /// once. With it, this process is the writer for
-    /// `checking_a_file_held_in_sqlite_keeps_its_locks`: it writes to the
-    /// file without waiting for a lock and exits 0 on success,
-    /// `WRITER_LOCKED` when SQLite reports the file busy or locked, and 1
-    /// on any other error.
+    /// `checking_a_file_held_in_sqlite_keeps_its_locks` and
+    /// `a_locked_file_is_not_sniffed`: it writes to the file without waiting
+    /// for a lock and exits 0 on success, `WRITER_LOCKED` when SQLite reports
+    /// the file busy or locked, and 1 on any other error.
     #[cfg(unix)]
     #[test]
     fn locked_writer_child() {
