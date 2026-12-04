@@ -8,6 +8,27 @@
 
 use crate::wal::WalRowSource;
 
+/// The phrase that marks a catalog error as an eviction under the read.
+const EVICTED: &str = "rows were evicted while being read";
+
+/// The error a [`Catalog`] returns when rows a read needs were removed by
+/// retention (or compaction) after the view it read from was taken: the
+/// read is worth asking again, and the answer then is the archive as it is
+/// now. The reader retries such a read ([`is_evicted`]).
+///
+/// [`Catalog`] errors are strings, so this is a marked message rather than
+/// a type. A catalog that is not [`DendroCatalog`] returns it to have its
+/// evictions retried.
+pub fn evicted_error(detail: impl std::fmt::Display) -> String {
+    format!("{EVICTED} (retryable): {detail}")
+}
+
+/// Whether a catalog error is an [`evicted_error`], here or wrapped in
+/// another message.
+pub fn is_evicted(err: &str) -> bool {
+    err.contains(EVICTED)
+}
+
 /// One source (a recording) of an archive.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Source {
@@ -251,8 +272,26 @@ fn span(s: dendro::archive::Span) -> Result<Span, String> {
     })
 }
 
+/// A dendro error as a catalog error, with an eviction marked as one
+/// ([`evicted_error`]).
 fn err(e: dendro::Error) -> String {
-    e.to_string()
+    match dendro_evicted(&e) {
+        true => evicted_error(e),
+        false => e.to_string(),
+    }
+}
+
+/// Whether dendro reports `e` as rows evicted under the read.
+///
+/// dendro 0.8.3 has no such error, so this is always false. On 0.8.3 a
+/// sealed segment retention removed after the listing reads as gone
+/// (`Ok(None)` from `segment_bytes_matching`), which the reader skips, and a
+/// read snapshot keeps evicted rows readable until it ends. dendro's format
+/// v6 reader returns `Error::Evicted` (dendro's `docs/FORMAT-v6.md` §12.3);
+/// match it here when metriken-storage builds against that reader.
+fn dendro_evicted(e: &dendro::Error) -> bool {
+    let _ = e;
+    false
 }
 
 impl Catalog for DendroCatalog {

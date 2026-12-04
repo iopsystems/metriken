@@ -76,6 +76,47 @@ Requires metriken-storage 0.14.2.
 
 ### metriken-storage (unreleased)
 
+- **Changed:** when a file carries dendro's stamp and SQLite refuses it as
+  not a database, `RezDb::is_dendro` calls it dendro and `RezDb::open`
+  refuses it as one, where both failed with `failed to read <path>'s
+  application_id: file is not a database`. `RezDb::open_bytes` refuses such
+  bytes as a dendro archive too, where it failed with `failed to read the
+  uploaded file's application_id: file is not a database`. Both path
+  functions still read `application_id` through SQLite first, and read the
+  header with `dendro::archive::sniff` only when SQLite refuses the file.
+  `is_dendro` returns `false`, where it returned an error, for a file of 2
+  bytes or more that SQLite refuses as not a database and that carries no
+  stamp, including one shorter than the 100-byte header and a dendro format
+  v6 file (which dendro 0.8.3's `sniff` does not recognise). `open`'s
+  errors for a missing file and for a file that is neither SQLite nor
+  stamped are unchanged.
+- **Changed:** `ArchiveReader::from_catalog` (and so
+  `ArchiveReader::open_read_groups`,
+  `ArchiveReader::open_read_groups_overlaid`, `rez::open_recordings` and
+  `rez::open_with_pool`) reads every table through the catalog the
+  archive was opened with. A file's tables used to reopen it once per
+  table on its first query and once per catalog question (occupant
+  streams, an identity index, `has_row_in`); the `reopen` argument is no
+  longer called. A file renamed over the path after the open is not read:
+  queries answer from the file opened, where a table first queried after
+  the rename used to fail. Segment fetches and catalog reads of tables
+  queried in parallel take one lock, where each table of a file archive
+  had its own connection; the cost is not measured.
+- **Breaking:** a reader opened by path holds its connection to the file
+  from the open until it is dropped, queried or not. This covers
+  `ArchiveReader::open_read_groups`,
+  `ArchiveReader::open_read_groups_overlaid`, `rez::open_recordings`,
+  `rez::open_with_pool`, and `ArchiveReader::from_catalog` over a
+  `DendroCatalog::open`. `dendro::archive::ArchiveMut::open` of the file is
+  refused as in use while such a reader is held; before, it was refused
+  only after a query. Drop every reader of the file before calling
+  `dendro::archive::ArchiveMut::open` on it.
+- **Added:** `catalog::evicted_error` and `catalog::is_evicted`. The
+  reader asks a catalog read again, up to three times in all, when it
+  fails with an eviction (rows removed by retention after the read's view
+  was taken). dendro 0.8.3 reports no eviction as an error; this is for
+  dendro's format v6 `Error::Evicted` and for other `Catalog`
+  implementations.
 - **Fixed:** a V1/V2 snapshot holding two entries of one name told apart
   by metadata (`cpu_usage{id="0"}` and `cpu_usage{id="1"}`), staged through
   `SourceRecorder::stage`, failed to seal with `failed to encode a <sampler>

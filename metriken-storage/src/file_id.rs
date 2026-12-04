@@ -1,5 +1,5 @@
-//! Which file is at a path, so a reader opened from a path can tell when
-//! another file has been put there.
+//! Which file is at a path, so a caller can tell when another file has been
+//! put there.
 
 use std::path::Path;
 
@@ -28,10 +28,8 @@ impl FileId {
 
 /// Run `open` on the file at `path`, and return its result with the file's
 /// id when the file at `path` was the same before and after the open; `None`
-/// when it changed, or cannot be told. A reader opened from a path reads its
-/// tables from the path again on their first query, and refuses to once
-/// another file is there (see `Container::reopen`), so this is the only file
-/// the reader reads.
+/// when it changed, or cannot be told. A caller compares this id with a
+/// later one to tell whether the same file is at `path`.
 pub fn open_file<T>(path: &Path, open: impl FnOnce() -> T) -> (T, Option<FileId>) {
     let before = FileId::of(path);
     let opened = open();

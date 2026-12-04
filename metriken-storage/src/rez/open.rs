@@ -92,12 +92,10 @@ fn from_catalog_path(
     let Some(container) = Container::of_path(path)? else {
         return Ok(None);
     };
-    // The reopen notes the file first, so a file swapped in before the
-    // catalog open below is refused on a table's first read.
-    let reopen = container.reopen(path);
+    // The one open: every table reads through this catalog.
     Ok(Some(ArchiveReader::from_catalog(
         container.open(path)?,
-        Some(reopen),
+        None,
         pool,
         None,
     )?))

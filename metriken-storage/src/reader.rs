@@ -408,60 +408,76 @@ type ProbedTable = (
 /// catalog, and the catalog answers everything else.
 enum SegmentSource {
     Bytes(Vec<Vec<u8>>),
-    Db {
-        /// Opens the archive again, for a table read after the reader's own
-        /// catalog handle is gone.
-        reopen: Reopen,
-        recording_id: i64,
-        sampler: String,
-    },
-    /// A catalog that exists only in memory, shared by every table of the
-    /// archive it came from.
+    /// The catalog the archive was opened with, shared by every table of
+    /// every recording in it: one open per archive, whether it is a file or
+    /// bytes. Nothing reopens the file after the open.
     ///
-    /// The `Db` arm above reopens the file per lazy read, which a byte-backed
-    /// archive cannot do — there is no path, and re-deserializing the image
-    /// per table would copy the whole archive once per table. So this arm
-    /// shares one connection instead. The `Mutex` is what makes that legal:
-    /// `rusqlite::Connection` is `Send` but not `Sync`, and a `SamplerReader`
-    /// is read from several threads on the native probe path.
-    SharedDb {
-        db: Arc<std::sync::Mutex<Box<dyn Catalog>>>,
+    /// The `Mutex` is what makes sharing legal: `rusqlite::Connection` is
+    /// `Send` but not `Sync`, and a `SamplerReader` is read from several
+    /// threads on the native probe path. It serializes the catalog reads of
+    /// tables queried in parallel. A sealed segment fetched for a query is
+    /// decoded after the lock is released; an occupant stream's segments,
+    /// the timestamps `has_row_in` reads and an [`IndexRelabel`]'s caller
+    /// rows are decoded under it.
+    Db {
+        db: DbHandle,
         recording_id: i64,
         sampler: String,
     },
 }
 
-/// A connection to the archive a store reads through: the file, opened once
-/// on first use and kept, or the catalog every table of a byte-backed
-/// archive shares.
-enum DbHandle {
-    Reopen {
-        reopen: Reopen,
-        conn: std::sync::Mutex<Option<Box<dyn Catalog>>>,
-    },
-    Shared(Arc<std::sync::Mutex<Box<dyn Catalog>>>),
-}
+/// The catalog every table of an opened archive reads through.
+#[derive(Clone)]
+struct DbHandle(Arc<std::sync::Mutex<Box<dyn Catalog>>>);
 
 impl DbHandle {
+    /// `f` against the catalog, asked again when it fails with an eviction
+    /// ([`retry_evicted`]).
     fn with<T>(
         &self,
-        f: impl FnOnce(&dyn Catalog) -> Result<T, String>,
+        mut f: impl FnMut(&dyn Catalog) -> Result<T, String>,
     ) -> Result<T, Box<dyn std::error::Error + Send + Sync>> {
-        match self {
-            DbHandle::Reopen { reopen, conn } => {
-                let mut conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-                if conn.is_none() {
-                    *conn = Some(reopen()?);
-                }
-                Ok(f(conn.as_deref().expect("opened above"))?)
+        // A poisoned lock means another thread panicked mid-read. The
+        // catalog is read-only here, so nothing is half-written and the data
+        // is still good.
+        let db = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(retry_evicted(|| f(db.as_ref()))?)
+    }
+}
+
+/// How many times a read that fails with an eviction is made in all.
+const EVICTED_ATTEMPTS: usize = 3;
+
+/// Run `f`, and run it again while it fails with an eviction
+/// ([`crate::catalog::is_evicted`]), up to [`EVICTED_ATTEMPTS`] runs.
+///
+/// On a live archive, retention can remove rows between the catalog read
+/// that listed them and the read of their bytes. A catalog may refresh its
+/// view when a [`read_snapshot`](Catalog::read_snapshot) starts and not
+/// inside one (dendro's format v6 reader; dendro's `docs/FORMAT-v6.md`
+/// §12.1), so a retry reads the archive as it is now only if each run is in
+/// a new snapshot.
+/// Every caller here runs `f` that way, opening a snapshot inside `f`:
+///
+/// - opening the archive: the source lists;
+/// - opening the archive: each recording's catalog read;
+/// - building a table's store;
+/// - an occupant stream's read;
+/// - a sealed segment's fetch ([`DbSegmentStore`]'s `bytes`);
+/// - `has_row_in`'s read.
+///
+/// The one exception is an [`IndexRelabel`] hook, which is handed the
+/// catalog as is; its retry reads a new view only if the hook opens its own
+/// snapshot. A run that fails otherwise, or the last run, returns its error.
+fn retry_evicted<T, E: std::fmt::Display>(mut f: impl FnMut() -> Result<T, E>) -> Result<T, E> {
+    let mut attempt = 1;
+    loop {
+        match f() {
+            Err(e) if attempt < EVICTED_ATTEMPTS && crate::catalog::is_evicted(&e.to_string()) => {
+                tracing::debug!("retrying a read that met an eviction: {e}");
+                attempt += 1;
             }
-            DbHandle::Shared(db) => {
-                // A poisoned lock means another thread panicked mid-read. The
-                // catalog is read-only here, so nothing is half-written and
-                // the data is still good.
-                let db = db.lock().unwrap_or_else(|e| e.into_inner());
-                Ok(f(db.as_ref())?)
-            }
+            out => return out,
         }
     }
 }
@@ -673,8 +689,14 @@ impl crate::SegmentStore for DbSegmentStore {
                 // By the listed entry, not the number alone: a number reused
                 // since the listing names a segment whose rows may already be
                 // in this view's tail. That segment reads as gone.
+                // Each attempt in a new snapshot: a catalog may refresh its
+                // view when a snapshot starts and not inside one (dendro's
+                // `docs/FORMAT-v6.md` §12.1), so an eviction retried in the
+                // same snapshot would read the same stale listing.
                 let bytes = self.db.with(|db| {
-                    db.segment_bytes_matching(self.recording_id, &self.sampler, seq, &meta)
+                    in_snapshot(db, || {
+                        db.segment_bytes_matching(self.recording_id, &self.sampler, seq, &meta)
+                    })
                 })?;
                 Ok(bytes.map(bytes::Bytes::from))
             }
@@ -690,8 +712,7 @@ impl SegmentSource {
     fn source_id(&self) -> Option<i64> {
         match self {
             SegmentSource::Bytes(_) => None,
-            SegmentSource::Db { recording_id, .. }
-            | SegmentSource::SharedDb { recording_id, .. } => Some(*recording_id),
+            SegmentSource::Db { recording_id, .. } => Some(*recording_id),
         }
     }
 
@@ -702,26 +723,10 @@ impl SegmentSource {
         let store: Arc<dyn crate::SegmentStore> = match self {
             SegmentSource::Bytes(b) => Arc::new(crate::InMemorySegments::new(b.clone())),
             SegmentSource::Db {
-                reopen,
-                recording_id,
-                sampler,
-            } => Arc::new(DbSegmentStore::build(
-                DbHandle::Reopen {
-                    reopen: Arc::clone(reopen),
-                    conn: std::sync::Mutex::new(None),
-                },
-                *recording_id,
-                sampler,
-            )?),
-            SegmentSource::SharedDb {
                 db,
                 recording_id,
                 sampler,
-            } => Arc::new(DbSegmentStore::build(
-                DbHandle::Shared(Arc::clone(db)),
-                *recording_id,
-                sampler,
-            )?),
+            } => Arc::new(DbSegmentStore::build(db.clone(), *recording_id, sampler)?),
         };
         Ok((!store.is_empty()).then_some(store))
     }
@@ -788,28 +793,21 @@ impl SegmentSource {
     }
 
     /// Run `f` against this table's catalog, with its source id and table
-    /// name. `None` for an in-memory table, which has no catalog.
+    /// name, asked again when it fails with an eviction ([`retry_evicted`]).
+    /// `None` for an in-memory table, which has no catalog.
     fn with_catalog<T>(
         &self,
-        f: impl FnOnce(&dyn Catalog, i64, &str) -> Result<T, Box<dyn std::error::Error>>,
+        mut f: impl FnMut(&dyn Catalog, i64, &str) -> Result<T, Box<dyn std::error::Error>>,
     ) -> Option<Result<T, Box<dyn std::error::Error>>> {
         match self {
             SegmentSource::Bytes(_) => None,
             SegmentSource::Db {
-                reopen,
-                recording_id,
-                sampler,
-            } => Some(match reopen() {
-                Ok(db) => f(db.as_ref(), *recording_id, sampler),
-                Err(e) => Err(e.into()),
-            }),
-            SegmentSource::SharedDb {
                 db,
                 recording_id,
                 sampler,
             } => {
-                let db = db.lock().unwrap_or_else(|e| e.into_inner());
-                Some(f(db.as_ref(), *recording_id, sampler))
+                let db = db.0.lock().unwrap_or_else(|e| e.into_inner());
+                Some(retry_evicted(|| f(db.as_ref(), *recording_id, sampler)))
             }
         }
     }
@@ -1441,27 +1439,32 @@ impl SamplerReader {
         if straddling.is_empty() && !wal_straddles {
             return Some(false);
         }
+        // Each attempt in a new snapshot, so a retry after an eviction reads
+        // the catalog as it is now.
         let read = self.segments.with_catalog(|db, source_id, table| {
-            for (seq, meta) in &straddling {
-                let Some(bytes) = db.segment_bytes_matching(source_id, table, *seq, meta)? else {
-                    return Ok(None);
-                };
-                if segment_timestamps(bytes)?.into_iter().any(inside) {
-                    return Ok(Some(true));
+            in_snapshot(db, || {
+                for (seq, meta) in &straddling {
+                    let Some(bytes) = db.segment_bytes_matching(source_id, table, *seq, meta)?
+                    else {
+                        return Ok(None);
+                    };
+                    if segment_timestamps(bytes)?.into_iter().any(inside) {
+                        return Ok(Some(true));
+                    }
                 }
-            }
-            if wal_straddles {
-                let rows = db.live_wal(source_id, table)?;
-                if rows.iter().any(|r| inside(r.ts)) {
-                    return Ok(Some(true));
+                if wal_straddles {
+                    let rows = db.live_wal(source_id, table)?;
+                    if rows.iter().any(|r| inside(r.ts)) {
+                        return Ok(Some(true));
+                    }
+                    // Rows sealed or evicted since open are no longer in the
+                    // WAL, so their absence says nothing.
+                    if rows.first().map(|r| r.ts) != index.wal.first_ts {
+                        return Ok(None);
+                    }
                 }
-                // Rows sealed or evicted since open are no longer in the
-                // WAL, so their absence says nothing.
-                if rows.first().map(|r| r.ts) != index.wal.first_ts {
-                    return Ok(None);
-                }
-            }
-            Ok(Some(false))
+                Ok(Some(false))
+            })
         });
         match read {
             Some(Ok(found)) => found,
@@ -1843,9 +1846,9 @@ impl ArchiveReader {
 
     /// Open the dendro archive at `path` as one reader per read group:
     /// [`from_catalog`](Self::from_catalog), then
-    /// [`flatten_read_groups`](Self::flatten_read_groups). Tables are read
-    /// from `path` again on their first query, and refused once another file
-    /// is at `path`.
+    /// [`flatten_read_groups`](Self::flatten_read_groups). Every table reads
+    /// through the connection opened here, held until the readers are
+    /// dropped; a file renamed over `path` afterwards is not read.
     ///
     /// Only a dendro archive opens. A standalone parquet file, a SQLite file
     /// without dendro's stamp (a v3 `.rez`) and a tar (a v1 or v2
@@ -1873,36 +1876,15 @@ impl ArchiveReader {
         overlay: Option<Arc<crate::overlay::LabelOverlay>>,
     ) -> Result<LabeledRecordings, Box<dyn std::error::Error>> {
         refuse_legacy(&file_head(path)?, &path.display().to_string())?;
-        let reopen_overlay = overlay.clone();
-        let wrap = move |catalog: Box<dyn Catalog>| match &reopen_overlay {
-            Some(overlay) => overlay.catalog(catalog),
-            None => catalog,
-        };
-        // Noted before the catalog opens, so a file swapped in between is
-        // refused on a table's first read.
-        let reopen: Reopen = {
-            let path = path.to_path_buf();
-            let opened = crate::file_id::FileId::of(&path);
-            Arc::new(move || {
-                if opened.is_some() && crate::file_id::FileId::of(&path) != opened {
-                    return Err(format!(
-                        "{} was replaced after it was opened",
-                        path.display()
-                    ));
-                }
-                Ok(wrap(Box::new(crate::DendroCatalog::open(&path)?)))
-            })
-        };
+        // The one open: every table reads through this handle, so a file
+        // later renamed over `path` is never read.
         let catalog = crate::DendroCatalog::open(path)?;
         let catalog = match &overlay {
             Some(overlay) => overlay.catalog(Box::new(catalog)),
             None => Box::new(catalog),
         };
         Ok(Self::flatten_read_groups(Self::from_catalog(
-            catalog,
-            Some(reopen),
-            pool,
-            None,
+            catalog, None, pool, None,
         )?))
     }
 
@@ -2044,38 +2026,38 @@ impl ArchiveReader {
     /// per table answers the name catalog. Everything else waits until a
     /// query asks for that table.
     ///
-    /// `reopen` opens the archive again for a table first read after this
-    /// call returns (a file); `None` makes every table share `db` behind
-    /// a lock (bytes, which cannot be reopened). `index` reads a table that
-    /// has caller rows under its name into a relabelling.
+    /// Every table of every source reads through `db`, shared behind a
+    /// lock, for as long as the readers are held; nothing opens the archive
+    /// again. `index` reads a table that has caller rows under its name into
+    /// a relabelling.
     ///
-    /// `path` is `Some` only when the archive is a file. It decides how a
-    /// table fetches its segments later: from the file, reopened per read, or
-    /// from this one shared in-memory catalog. Everything else — the probe,
-    /// the spans, the WAL tail — is identical, which is the point.
+    /// `reopen` is ignored.
     pub fn from_catalog(
         db: Box<dyn Catalog>,
         reopen: Option<Reopen>,
         pool: Arc<BufferPool>,
         index: Option<Arc<dyn IndexRelabel>>,
     ) -> Result<LabeledRecordings, Box<dyn std::error::Error>> {
-        let shared = Arc::new(std::sync::Mutex::new(db));
-        let db = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = reopen;
+        let shared = DbHandle(Arc::new(std::sync::Mutex::new(db)));
+        let db = shared.0.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
 
         // One snapshot for both lists, so a source a writer adds meanwhile is
         // in both or in neither.
-        let (sources, identities) = in_snapshot(&**db, || {
-            let sources = db.sources_with_uuids()?;
-            let identities = db.source_identities()?;
-            if sources.len() != identities.len() {
-                return Err(format!(
-                    "the catalog listed {} sources and {} identities",
-                    sources.len(),
-                    identities.len()
-                ));
-            }
-            Ok((sources, identities))
+        let (sources, identities) = retry_evicted(|| {
+            in_snapshot(&**db, || {
+                let sources = db.sources_with_uuids()?;
+                let identities = db.source_identities()?;
+                if sources.len() != identities.len() {
+                    return Err(format!(
+                        "the catalog listed {} sources and {} identities",
+                        sources.len(),
+                        identities.len()
+                    ));
+                }
+                Ok((sources, identities))
+            })
         })?;
         for (recording, ((rec, uuid), identity)) in sources.into_iter().zip(identities).enumerate()
         {
@@ -2109,104 +2091,106 @@ impl ArchiveReader {
             // read (emptied by the seal) would leave the table with no probe,
             // and the reader would not list it for as long as it is open.
             let (pending, measured_intervals, indexed, occupant_streams, mut row_indexes) =
-                in_snapshot(&**db, || {
-                    let mut pending: Vec<PendingProbe> = Vec::new();
-                    let mut measured_intervals: BTreeMap<String, Option<f64>> = BTreeMap::new();
-                    let mut row_indexes: HashMap<String, RowIndex> = HashMap::new();
-                    // The streams the identity index describes. One catalog query per
-                    // recording; a table named here is read through the index.
-                    let indexed: HashSet<String> =
-                        db.caller_row_streams(rec.id)?.into_iter().collect();
+                retry_evicted(|| {
+                    in_snapshot(&**db, || {
+                        let mut pending: Vec<PendingProbe> = Vec::new();
+                        let mut measured_intervals: BTreeMap<String, Option<f64>> = BTreeMap::new();
+                        let mut row_indexes: HashMap<String, RowIndex> = HashMap::new();
+                        // The streams the identity index describes. One catalog query per
+                        // recording; a table named here is read through the index.
+                        let indexed: HashSet<String> =
+                            db.caller_row_streams(rec.id)?.into_iter().collect();
 
-                    // A long table's occupant stream is its labels, not a table of
-                    // its own: set aside, and named on the table it belongs to.
-                    let (occupant_streams, samplers): (Vec<String>, Vec<String>) = db
-                        .tables(rec.id)?
-                        .into_iter()
-                        .partition(|s| crate::occupants::table_of(s).is_some());
-                    let occupant_streams: HashSet<String> = occupant_streams.into_iter().collect();
-                    for sampler in samplers {
-                        let metas = db.segment_meta(rec.id, &sampler)?;
+                        // A long table's occupant stream is its labels, not a table of
+                        // its own: set aside, and named on the table it belongs to.
+                        let (occupant_streams, samplers): (Vec<String>, Vec<String>) = db
+                            .tables(rec.id)?
+                            .into_iter()
+                            .partition(|s| crate::occupants::table_of(s).is_some());
+                        let occupant_streams: HashSet<String> =
+                            occupant_streams.into_iter().collect();
+                        for sampler in samplers {
+                            let metas = db.segment_meta(rec.id, &sampler)?;
 
-                        // The metric names the table holds: from sealed segments'
-                        // names indexes and footers (see `table_probes`), and the
-                        // live tail's rows that carry a schema. A quiet
-                        // sampler in a live hindsight buffer has only the latter:
-                        // rows in the WAL, no seal yet. Skipping it would make it
-                        // invisible to the reader, which the eager path never did
-                        // because `table_segments` splices the tail in.
-                        let (known, probes) = table_probes(
-                            &**db,
-                            rec.id,
-                            &sampler,
-                            &metas,
-                            occupant_streams.contains(&crate::occupants::stream_of(&sampler)),
-                            // A recording not complete at open (still being
-                            // written, or stopped before it was finalized)
-                            // lists through its tables' readers, which read
-                            // the catalog as it is when they are built, as its
-                            // queries do. A complete recording lists from what
-                            // the open read: when it is evicted or compacted
-                            // after the open (possible while a reader opened
-                            // by path holds no connection), it lists as it was
-                            // until a query builds the table's reader.
-                            rec.complete,
-                        )?;
-                        // Nothing sealed and nothing live: the table has no rows at
-                        // all, so there is nothing to open. Same skip as the eager path.
-                        if probes.is_empty() && known.first.is_none() {
-                            continue;
+                            // The metric names the table holds: from sealed segments'
+                            // names indexes and footers (see `table_probes`), and the
+                            // live tail's rows that carry a schema. A quiet
+                            // sampler in a live hindsight buffer has only the latter:
+                            // rows in the WAL, no seal yet. Skipping it would make it
+                            // invisible to the reader, which the eager path never did
+                            // because `table_segments` splices the tail in.
+                            let (known, probes) = table_probes(
+                                &**db,
+                                rec.id,
+                                &sampler,
+                                &metas,
+                                occupant_streams.contains(&crate::occupants::stream_of(&sampler)),
+                                // A recording not complete at open (still being
+                                // written, or stopped before it was finalized)
+                                // lists through its tables' readers, which read
+                                // the catalog as it is when they are built, as its
+                                // queries do. A complete recording lists from what
+                                // the open read: when it is evicted or compacted
+                                // after the open, it lists as it was until a query
+                                // builds the table's reader.
+                                rec.complete,
+                            )?;
+                            // Nothing sealed and nothing live: the table has no rows at
+                            // all, so there is nothing to open. Same skip as the eager path.
+                            if probes.is_empty() && known.first.is_none() {
+                                continue;
+                            }
+
+                            // Span from the catalog, widened by the live WAL: a hindsight
+                            // buffer's newest rows are unsealed, and a span that stopped at
+                            // the last seal would report the archive as ending before its
+                            // most recent data. No BLOB is read for either.
+                            let (_, sealed) = db.segment_span(rec.id, &sampler)?;
+                            let wal = db.live_wal_span(rec.id, &sampler)?;
+                            let span = match (
+                                sealed.first_ts.into_iter().chain(wal.first_ts).min(),
+                                sealed.last_ts.into_iter().chain(wal.last_ts).max(),
+                            ) {
+                                (Some(b), Some(e)) => Some((b, e)),
+                                _ => None,
+                            };
+                            // The table's cadence, measured: its span over its gaps. It
+                            // is used when the first segment's footer declares no
+                            // `sampling_interval_ms` (a declared one wins; see the
+                            // probe below): the writer's segments and a `.rez`'s
+                            // declare none, which had every archive reporting the 1 s
+                            // default whatever it held. The catalog knows the span and
+                            // the row count already, so this costs no decode. It is the
+                            // staleness hint and the step the viewer opens at, not
+                            // something the data is rounded to.
+                            let rows = sealed.rows + wal.rows;
+                            let measured = span.filter(|_| rows >= 2).map(|(b, e)| {
+                                let gap_ns = e.saturating_sub(b) as f64 / (rows - 1) as f64;
+                                // Rounded to whole milliseconds, which is what a real
+                                // interval is. Purely so the grid the viewer opens at is a
+                                // round number and two recordings of one nominal cadence
+                                // agree on it — 99.996714ms and 100.004ms would otherwise
+                                // be different grids in an A/B. Nothing is rounded TO this.
+                                (gap_ns / 1e6).round().max(1.0) / 1e3
+                            });
+                            measured_intervals.insert(sampler.clone(), measured);
+                            row_indexes.insert(sampler.clone(), RowIndex::new(metas, wal));
+
+                            pending.push(PendingProbe {
+                                sampler,
+                                known,
+                                probes,
+                                span,
+                            });
                         }
-
-                        // Span from the catalog, widened by the live WAL: a hindsight
-                        // buffer's newest rows are unsealed, and a span that stopped at
-                        // the last seal would report the archive as ending before its
-                        // most recent data. No BLOB is read for either.
-                        let (_, sealed) = db.segment_span(rec.id, &sampler)?;
-                        let wal = db.live_wal_span(rec.id, &sampler)?;
-                        let span = match (
-                            sealed.first_ts.into_iter().chain(wal.first_ts).min(),
-                            sealed.last_ts.into_iter().chain(wal.last_ts).max(),
-                        ) {
-                            (Some(b), Some(e)) => Some((b, e)),
-                            _ => None,
-                        };
-                        // The table's cadence, measured: its span over its gaps. It
-                        // is used when the first segment's footer declares no
-                        // `sampling_interval_ms` (a declared one wins; see the
-                        // probe below): the writer's segments and a `.rez`'s
-                        // declare none, which had every archive reporting the 1 s
-                        // default whatever it held. The catalog knows the span and
-                        // the row count already, so this costs no decode. It is the
-                        // staleness hint and the step the viewer opens at, not
-                        // something the data is rounded to.
-                        let rows = sealed.rows + wal.rows;
-                        let measured = span.filter(|_| rows >= 2).map(|(b, e)| {
-                            let gap_ns = e.saturating_sub(b) as f64 / (rows - 1) as f64;
-                            // Rounded to whole milliseconds, which is what a real
-                            // interval is. Purely so the grid the viewer opens at is a
-                            // round number and two recordings of one nominal cadence
-                            // agree on it — 99.996714ms and 100.004ms would otherwise
-                            // be different grids in an A/B. Nothing is rounded TO this.
-                            (gap_ns / 1e6).round().max(1.0) / 1e3
-                        });
-                        measured_intervals.insert(sampler.clone(), measured);
-                        row_indexes.insert(sampler.clone(), RowIndex::new(metas, wal));
-
-                        pending.push(PendingProbe {
-                            sampler,
-                            known,
-                            probes,
-                            span,
-                        });
-                    }
-                    Ok::<_, Box<dyn std::error::Error>>((
-                        pending,
-                        measured_intervals,
-                        indexed,
-                        occupant_streams,
-                        row_indexes,
-                    ))
+                        Ok::<_, Box<dyn std::error::Error>>((
+                            pending,
+                            measured_intervals,
+                            indexed,
+                            occupant_streams,
+                            row_indexes,
+                        ))
+                    })
                 })?;
 
             // Phase two: parse the footers. One probe per table, independent.
@@ -2242,17 +2226,10 @@ impl ArchiveReader {
                         .contains(&crate::occupants::stream_of(&sampler))
                         .then(|| crate::occupants::stream_of(&sampler)),
                     index: index.clone(),
-                    segments: match &reopen {
-                        Some(reopen) => SegmentSource::Db {
-                            reopen: Arc::clone(reopen),
-                            recording_id: rec.id,
-                            sampler,
-                        },
-                        None => SegmentSource::SharedDb {
-                            db: Arc::clone(&shared),
-                            recording_id: rec.id,
-                            sampler,
-                        },
+                    segments: SegmentSource::Db {
+                        db: shared.clone(),
+                        recording_id: rec.id,
+                        sampler,
                     },
                     pool: Arc::clone(&pool),
                     reader: std::sync::OnceLock::new(),

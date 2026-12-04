@@ -107,6 +107,74 @@ const LIVE_WAL_PREDICATE: &str = "recording_id = ?1 AND sampler = ?2 \
             WHERE recording_id = ?1 AND sampler = ?2), \
            0)";
 
+/// [`dendro::archive::sniff`] with this module's error type.
+fn sniff(path: &Path) -> Result<dendro::archive::Sniff, String> {
+    dendro::archive::sniff(path).map_err(|e| e.to_string())
+}
+
+/// What the header of a file says about dendro.
+enum Stamp {
+    /// dendro's stamp, at any schema version.
+    Dendro,
+    /// A SQLite database without the stamp, such as a `.rez`.
+    NotDendro,
+    /// Not a SQLite database and not stamped (including a dendro format v6
+    /// file, which dendro 0.8.3's `sniff` does not recognise), with the error
+    /// SQLite gave.
+    NotADatabase(String),
+}
+
+/// Read dendro's stamp from the file at `path`, open in `conn`.
+///
+/// SQLite answers first, from the `application_id` pragma. Only when SQLite
+/// refuses the file as not a database is the header read with
+/// [`dendro::archive::sniff`], so that a stamped file SQLite cannot open,
+/// such as a dendro format v6 file, is still recognised. The order matters
+/// on unix: `sniff` opens and closes its own descriptor. Closing any
+/// descriptor of a file releases every POSIX advisory lock this process
+/// holds on it, including the locks of another SQLite connection in this
+/// process that has the file open (SQLite's "How To Corrupt An SQLite
+/// Database File", §2.2). SQLite's own open and close do not release them.
+/// A file SQLite refuses is not one this process has open in SQLite.
+fn read_stamp(conn: &Connection, path: &Path) -> Result<Stamp, String> {
+    match conn.pragma_query_value(None, "application_id", |row| row.get::<_, i64>(0)) {
+        Ok(id) if id == i64::from(dendro::archive::APPLICATION_ID) => Ok(Stamp::Dendro),
+        Ok(_) => Ok(Stamp::NotDendro),
+        Err(e) => {
+            let err = format!("failed to read {}'s application_id: {e}", path.display());
+            if e.sqlite_error_code() != Some(rusqlite::ErrorCode::NotADatabase) {
+                return Err(err);
+            }
+            if is_stamped(sniff(path)?) {
+                Ok(Stamp::Dendro)
+            } else {
+                Ok(Stamp::NotADatabase(err))
+            }
+        }
+    }
+}
+
+/// Whether the header carries dendro's stamp, at any schema version.
+fn is_stamped(sniff: dendro::archive::Sniff) -> bool {
+    matches!(sniff, dendro::archive::Sniff::Stamped { .. })
+}
+
+/// The error for a dendro archive handed to a `.rez` reader. Format
+/// detection can call a dendro v4 or v5 archive (a SQLite file) a v3 `.rez`,
+/// and without this the first query fails with `no such table: recordings`,
+/// which says nothing about why.
+fn dendro_refused(what: &str) -> String {
+    format!("{what} is a dendro archive, not a .rez; this command reads .rez archives only")
+}
+
+/// Refuse a dendro archive by name, from its header bytes alone.
+fn refuse_dendro(sniff: dendro::archive::Sniff, what: &str) -> Result<(), String> {
+    if is_stamped(sniff) {
+        return Err(dendro_refused(what));
+    }
+    Ok(())
+}
+
 /// An open handle on a `.rez` v3 file.
 pub struct RezDb {
     conn: Connection,
@@ -122,41 +190,27 @@ impl RezDb {
     pub fn open(path: &Path) -> Result<Self, String> {
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
             .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+        match read_stamp(&conn, path)? {
+            Stamp::Dendro => return Err(dendro_refused(&path.display().to_string())),
+            Stamp::NotADatabase(err) => return Err(err),
+            Stamp::NotDendro => {}
+        }
         let db = RezDb { conn };
-        db.refuse_dendro(&path.display().to_string())?;
         db.set_pragma("cache_size", READER_CACHE_SIZE_KIB)?;
         Ok(db)
     }
 
-    /// Refuse a dendro archive by name. Both are SQLite files, so format
-    /// detection calls a dendro archive a v3 `.rez`, and without this the
-    /// first query fails with `no such table: recordings`, which says nothing
-    /// about why. dendro stamps its `application_id` into the header; a
-    /// `.rez` leaves it zero.
-    fn refuse_dendro(&self, what: &str) -> Result<(), String> {
-        let id: i64 = self
-            .conn
-            .pragma_query_value(None, "application_id", |row| row.get(0))
-            .map_err(|e| format!("failed to read {what}'s application_id: {e}"))?;
-        if id == i64::from(dendro::archive::APPLICATION_ID) {
-            return Err(format!(
-                "{what} is a dendro archive, not a .rez; this command reads .rez archives \
-                 only"
-            ));
-        }
-        Ok(())
-    }
-
-    /// Whether `path` is a dendro archive rather than a `.rez`. Both are
-    /// SQLite files, told apart by the `application_id` dendro stamps into
-    /// the header.
+    /// Whether `path` is a dendro archive rather than a `.rez`: SQLite's
+    /// `application_id` pragma, or, for a file SQLite refuses as not a
+    /// database, [`dendro::archive::sniff`]. Any stamp counts, whatever its
+    /// version. A file that is neither SQLite nor stamped is not dendro. A
+    /// dendro format v6 file is not SQLite; dendro 0.8.3's `sniff` reports it
+    /// as not an archive, so this answers `false` for it until
+    /// metriken-storage builds against a dendro whose `sniff` reports v6.
     pub fn is_dendro(path: &Path) -> Result<bool, String> {
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
-        let id: i64 = conn
-            .pragma_query_value(None, "application_id", |row| row.get(0))
-            .map_err(|e| format!("failed to read {}'s application_id: {e}", path.display()))?;
-        Ok(id == i64::from(dendro::archive::APPLICATION_ID))
+        Ok(matches!(read_stamp(&conn, path)?, Stamp::Dendro))
     }
 
     /// Open a `.rez` that exists only as bytes — an upload in a browser,
@@ -189,6 +243,7 @@ impl RezDb {
         // that into a wrong answer rather than an error.
         const FILE_FORMAT_WAL: u8 = 2;
 
+        refuse_dendro(dendro::archive::sniff_bytes(&bytes), "the uploaded file")?;
         let mut bytes = bytes;
         if bytes.len() < 20 || !bytes.starts_with(HEADER) {
             return Err("not a v3 (SQLite) .rez archive".to_string());
@@ -209,7 +264,6 @@ impl RezDb {
         conn.deserialize_read_exact(rusqlite::MAIN_DB, &mut bytes.as_slice(), len, true)
             .map_err(|e| format!("failed to read the .rez archive: {e}"))?;
         let db = RezDb { conn };
-        db.refuse_dendro("the uploaded file")?;
         db.set_pragma("cache_size", READER_CACHE_SIZE_KIB)?;
 
         // A `.rez` always has a `recordings` table. Its absence has one
@@ -1253,6 +1307,245 @@ mod tests {
             clock_anchor_wall_ns: 1_700_000_000_000_000_000,
         })
         .unwrap()
+    }
+
+    /// A file whose first 100 bytes carry dendro's stamp at schema `version`
+    /// and whose page-size field (bytes 16..18) is 3, which no SQLite
+    /// database has, so SQLite refuses the file as "not a database". This
+    /// header is synthetic: a dendro v6 file does not start with the SQLite
+    /// magic (see `a_v6_file_is_not_dendro_to_dendro_0_8`). It checks that
+    /// detection falls back to the header when SQLite refuses the file.
+    fn stamped_non_sqlite(version: u32) -> Vec<u8> {
+        let mut bytes = vec![0xa5u8; 4096];
+        bytes[..16].copy_from_slice(b"SQLite format 3\0");
+        bytes[16..18].copy_from_slice(&3u16.to_be_bytes());
+        bytes[60..64].copy_from_slice(&version.to_be_bytes());
+        bytes[68..72].copy_from_slice(&dendro::archive::APPLICATION_ID.to_be_bytes());
+        bytes
+    }
+
+    /// Detection falls back to the header when SQLite refuses the file: a
+    /// stamped file SQLite cannot open is called dendro and refused as one,
+    /// by path and by bytes, rather than failing with SQLite's error.
+    #[test]
+    fn a_stamped_file_sqlite_cannot_open_is_dendro() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v6.dendro");
+        std::fs::write(&path, stamped_non_sqlite(6)).unwrap();
+
+        // The control: asking SQLite for the stamp, as detection used to,
+        // fails on this file.
+        let pragma = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .and_then(|c| c.pragma_query_value(None, "application_id", |r| r.get::<_, i64>(0)));
+        let err = pragma.expect_err("SQLite must refuse the crafted header");
+        assert!(err.to_string().contains("not a database"), "{err}");
+
+        assert!(RezDb::is_dendro(&path).unwrap());
+        let err = RezDb::open(&path).err().expect("a dendro file is refused");
+        assert!(err.contains("is a dendro archive"), "{err}");
+        let err = RezDb::open_bytes(stamped_non_sqlite(6))
+            .err()
+            .expect("dendro bytes are refused");
+        assert!(err.contains("is a dendro archive"), "{err}");
+    }
+
+    /// A file that starts with dendro format v6's magic (dendro's
+    /// `docs/FORMAT-v6.md` §2). dendro 0.8.3's `sniff` reports it as not an
+    /// archive, so `is_dendro` answers `false`. This test fails once
+    /// metriken-storage builds against a dendro whose `sniff` reports v6; then
+    /// assert `true` and that `open` refuses it as dendro.
+    #[test]
+    fn a_v6_file_is_not_dendro_to_dendro_0_8() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v6.dendro");
+        let mut bytes = vec![0u8; 4096];
+        bytes[..8].copy_from_slice(b"\x89DND\r\n\x1a\n");
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(!RezDb::is_dendro(&path).unwrap());
+        let err = RezDb::open(&path).err().expect("not a database");
+        assert_eq!(
+            err,
+            format!(
+                "failed to read {}'s application_id: file is not a database",
+                path.display()
+            )
+        );
+    }
+
+    /// What `is_dendro` and `open` answer for files that are not a `.rez`
+    /// and not dendro. `is_dendro` answers `false` for any of them that
+    /// exists. `open`'s errors are the ones it gave when it read the stamp
+    /// through SQLite alone: SQLite's refusal, and SQLite's open error for a
+    /// missing file.
+    #[test]
+    fn files_that_are_neither_rez_nor_dendro() {
+        let dir = tempfile::tempdir().unwrap();
+        let not_a_database = |path: &Path| {
+            format!(
+                "failed to read {}'s application_id: file is not a database",
+                path.display()
+            )
+        };
+        for (name, len) in [("short", 2usize), ("header", 99), ("long", 4096)] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, vec![0x07u8; len]).unwrap();
+            assert!(!RezDb::is_dendro(&path).unwrap(), "{len} bytes");
+            let err = RezDb::open(&path).err().expect("not a database");
+            assert_eq!(err, not_a_database(&path), "{len} bytes");
+        }
+        // SQLite treats a file of 0 or 1 bytes as an empty database.
+        for (name, len) in [("empty", 0usize), ("one", 1)] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, vec![0x07u8; len]).unwrap();
+            assert!(!RezDb::is_dendro(&path).unwrap(), "{len} bytes");
+            RezDb::open(&path).unwrap();
+        }
+        let path = dir.path().join("missing");
+        let missing = format!(
+            "failed to open {}: unable to open database file: {}",
+            path.display(),
+            path.display()
+        );
+        assert_eq!(RezDb::is_dendro(&path).err(), Some(missing.clone()));
+        assert_eq!(RezDb::open(&path).err(), Some(missing));
+    }
+
+    /// The variable that makes `locked_writer_child` act as the writer, set
+    /// to the path it writes to.
+    #[cfg(unix)]
+    const LOCKED_WRITER_PATH: &str = "METRIKEN_STORAGE_TEST_LOCKED_WRITER_PATH";
+
+    /// Exit code of `locked_writer_child` when its write is refused as
+    /// locked.
+    #[cfg(unix)]
+    const WRITER_LOCKED: i32 = 17;
+
+    /// Not a test on its own: without `LOCKED_WRITER_PATH` it returns at
+    /// once. With it, this process is the writer for
+    /// `checking_a_file_held_in_sqlite_keeps_its_locks` and
+    /// `a_locked_file_is_not_sniffed`: it writes to the file without waiting
+    /// for a lock and exits 0 on success, `WRITER_LOCKED` when SQLite reports
+    /// the file busy or locked, and 1 on any other error.
+    #[cfg(unix)]
+    #[test]
+    fn locked_writer_child() {
+        let Some(path) = std::env::var_os(LOCKED_WRITER_PATH) else {
+            return;
+        };
+        let result = Connection::open(&path).and_then(|conn| {
+            conn.busy_timeout(std::time::Duration::ZERO)?;
+            conn.execute("INSERT INTO t VALUES (2)", [])
+        });
+        std::process::exit(match result {
+            Ok(_) => 0,
+            Err(e)
+                if matches!(
+                    e.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                ) =>
+            {
+                WRITER_LOCKED
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        });
+    }
+
+    /// Runs `locked_writer_child` in another process, by re-running this
+    /// test binary, and returns its exit code.
+    #[cfg(unix)]
+    fn write_from_another_process(path: &Path) -> i32 {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "rez::rez_sqlite::tests::locked_writer_child",
+                "--test-threads=1",
+            ])
+            .env(LOCKED_WRITER_PATH, path)
+            .status()
+            .unwrap();
+        status.code().expect("the writer exited, not killed")
+    }
+
+    /// `is_dendro` and `open` of a file that a connection in this process
+    /// holds a write transaction on leave that transaction's lock in
+    /// place. On unix, closing any descriptor of a file releases every
+    /// POSIX lock the process holds on it, so a check that opened the file
+    /// outside SQLite would let another process write inside the
+    /// transaction.
+    #[cfg(unix)]
+    #[test]
+    fn checking_a_file_held_in_sqlite_keeps_its_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("held.db");
+        let holder = Connection::open(&path).unwrap();
+        holder
+            .execute_batch("PRAGMA journal_mode = DELETE; CREATE TABLE t (x INTEGER);")
+            .unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        // The control: the transaction's lock refuses the other process.
+        assert_eq!(write_from_another_process(&path), WRITER_LOCKED);
+
+        assert!(!RezDb::is_dendro(&path).unwrap());
+        assert_eq!(
+            write_from_another_process(&path),
+            WRITER_LOCKED,
+            "is_dendro released this process's lock"
+        );
+
+        drop(RezDb::open(&path).unwrap());
+        assert_eq!(
+            write_from_another_process(&path),
+            WRITER_LOCKED,
+            "open released this process's lock"
+        );
+
+        holder.execute_batch("COMMIT").unwrap();
+        assert_eq!(write_from_another_process(&path), 0);
+    }
+
+    /// `is_dendro` of a file that a connection in this process holds an
+    /// exclusive lock on fails with SQLite's error and leaves the lock in
+    /// place. SQLite cannot read the `application_id` pragma under that
+    /// lock, so this is the case in which only an error other than "not a
+    /// database" keeps `sniff` from opening the file outside SQLite.
+    #[cfg(unix)]
+    #[test]
+    fn a_locked_file_is_not_sniffed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("held.db");
+        let holder = Connection::open(&path).unwrap();
+        holder
+            .execute_batch(
+                "PRAGMA journal_mode = DELETE; CREATE TABLE t (x INTEGER);
+                 BEGIN EXCLUSIVE; INSERT INTO t VALUES (1);",
+            )
+            .unwrap();
+        assert_eq!(write_from_another_process(&path), WRITER_LOCKED);
+
+        let err = RezDb::is_dendro(&path).unwrap_err();
+        assert!(err.contains("database is locked"), "{err}");
+        assert_eq!(
+            write_from_another_process(&path),
+            WRITER_LOCKED,
+            "is_dendro released this process's lock"
+        );
+
+        holder.execute_batch("COMMIT").unwrap();
+        assert_eq!(write_from_another_process(&path), 0);
+    }
+
+    /// A `.rez` carries no stamp, and is not called dendro.
+    #[test]
+    fn a_rez_is_not_dendro() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.rez");
+        drop(RezDb::create(&path).unwrap());
+        assert!(!RezDb::is_dendro(&path).unwrap());
+        RezDb::open(&path).unwrap();
     }
 
     /// The blob is the caller's and stays the caller's: the container stores
