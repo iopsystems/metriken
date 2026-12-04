@@ -81,7 +81,10 @@ treatment of the overflow (#388 D3).
      query references (`referenced_metrics`, parse only), then prunes
      recordings by scope and by recording labels. A name no table holds is
      "query references no metric present"; a name held only by pruned
-     recordings answers empty (`missing`).
+     recordings answered empty (`missing`). Later correction: `missing` is
+     gone; such a name is listed on the engine's source
+     (`metriken-query/src/listed.rs`), so it has no series and the rest of
+     the query is evaluated.
   2. The engine (`QueryEngine`, used directly by `MemoryStore`, `Tsdb`,
      the union and segmented sources) evaluates against one
      `&dyn DataSource`; `held_somewhere`
