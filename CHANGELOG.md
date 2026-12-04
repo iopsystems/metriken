@@ -76,16 +76,19 @@ Requires metriken-storage 0.14.2.
 
 ### metriken-storage (unreleased)
 
-- **Changed:** `RezDb::is_dendro`, `RezDb::open` and `RezDb::open_bytes`
-  read dendro's stamp with `dendro::archive::sniff` before SQLite opens
-  the file, where they asked SQLite for the `application_id` pragma. They
-  will recognize a dendro format v6 file (which is not SQLite) once
-  metriken-storage builds against a dendro whose `sniff` reports v6.
-  `is_dendro` returns `false` for any file that is not SQLite or is
-  shorter than its 100-byte header (a v6 file included), where it returned
-  an error. `RezDb::open`'s error for a file that is not SQLite changes
-  from `failed to read <path>'s application_id: file is not a database` to
-  `failed to set pragma cache_size: file is not a database`.
+- **Changed:** `RezDb::is_dendro` and `RezDb::open` identify a file that
+  carries dendro's stamp but that SQLite refuses as not a database as a
+  dendro archive, where they failed with `failed to read <path>'s
+  application_id: file is not a database`. Both still read `application_id`
+  through SQLite first, and read the header with `dendro::archive::sniff`
+  only when SQLite refuses the file. `RezDb::open_bytes` reads the stamp
+  with `dendro::archive::sniff_bytes` before SQLite. They will recognize a
+  dendro format v6 file (which is not SQLite) once metriken-storage builds
+  against a dendro whose `sniff` reports v6. `is_dendro` returns `false`
+  for any non-empty file that is not SQLite, including one shorter than its
+  100-byte header and a v6 file, where it returned an error. `open`'s
+  errors for a missing file and for a file that is neither SQLite nor
+  stamped are unchanged.
 - **Changed:** `ArchiveReader::from_catalog` (and so `open_read_groups`
   and `rez::open_recordings`) reads every table through the catalog the
   archive was opened with. A file's tables used to reopen it once per
@@ -96,11 +99,15 @@ Requires metriken-storage 0.14.2.
   the rename used to fail. Segment fetches and catalog reads of tables
   queried in parallel take one lock, where each table of a file archive
   had its own connection; the cost is not measured.
-- **Changed (breaking):** a reader opened by path holds its connection
-  from the open until it is dropped, so
-  `dendro::archive::ArchiveMut::open` of the file is refused as in use
-  while a reader is held, queried or not. Before, it was refused only
-  after a query.
+- **Breaking:** a reader opened by path holds its connection to the file
+  from the open until it is dropped, queried or not. This covers
+  `ArchiveReader::open_read_groups`,
+  `ArchiveReader::open_read_groups_overlaid`, `rez::open_recordings`,
+  `rez::open_with_pool`, and `ArchiveReader::from_catalog` over a
+  `DendroCatalog::open`. `dendro::archive::ArchiveMut::open` of the file is
+  refused as in use while such a reader is held; before, it was refused
+  only after a query. Drop every reader of the file before calling
+  `dendro::archive::ArchiveMut::open` on it.
 - **Added:** `catalog::evicted_error` and `catalog::is_evicted`. The
   reader asks a catalog read again, up to three times in all, when it
   fails with an eviction (rows removed by retention after the read's view
