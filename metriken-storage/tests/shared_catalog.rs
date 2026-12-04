@@ -1,9 +1,8 @@
-//! A dendro archive opened through `ArchiveReader::from_catalog` is opened
-//! once: every table of every source reads through the catalog it was
-//! opened with. Through 0.14.2 a file's tables reopened it through the
-//! `Reopen` hook, once per table on its first query and once per catalog question
-//! (occupants, an identity index, `has_row_in`). The hook here counts its
-//! calls, so the count is the number of opens beyond the first.
+//! A dendro archive opened through `ArchiveReader::from_catalog` is read
+//! through the one catalog it was opened with: opening every table of two
+//! recordings, asking each `has_row_in` and querying every counter calls
+//! the `Reopen` hook zero times. The hook counts its calls, so the count is
+//! the number of opens beyond the first.
 #![cfg(feature = "write")]
 
 use std::collections::{BTreeMap, HashMap};

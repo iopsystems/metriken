@@ -453,16 +453,21 @@ const EVICTED_ATTEMPTS: usize = 3;
 ///
 /// On a live archive, retention can remove rows between the catalog read
 /// that listed them and the read of their bytes. A catalog may refresh its
-/// view only between [`read_snapshot`](Catalog::read_snapshot)s (dendro
-/// format v6 does), so a retry reads the archive as it is now only if each
-/// run is in a new snapshot. Every caller here runs `f` that way: opening
-/// the archive (the source lists and each recording's catalog read),
-/// building a table's store, an occupant stream's read, a sealed segment's
-/// fetch ([`DbSegmentStore`]'s `bytes`) and `has_row_in`'s read each open a
-/// snapshot inside `f`. The one exception is an [`IndexRelabel`] hook,
-/// which is handed the catalog as is; its retry reads a new view only if
-/// the hook opens its own snapshot. A run that fails otherwise, or the last
-/// run, returns its error.
+/// view only between [`read_snapshot`](Catalog::read_snapshot)s (dendro's
+/// format v6 reader does; dendro's `docs/FORMAT-v6.md` §12.1), so a retry
+/// reads the archive as it is now only if each run is in a new snapshot.
+/// Every caller here runs `f` that way, opening a snapshot inside `f`:
+///
+/// - opening the archive: the source lists;
+/// - opening the archive: each recording's catalog read;
+/// - building a table's store;
+/// - an occupant stream's read;
+/// - a sealed segment's fetch ([`DbSegmentStore`]'s `bytes`);
+/// - `has_row_in`'s read.
+///
+/// The one exception is an [`IndexRelabel`] hook, which is handed the
+/// catalog as is; its retry reads a new view only if the hook opens its own
+/// snapshot. A run that fails otherwise, or the last run, returns its error.
 fn retry_evicted<T, E: std::fmt::Display>(mut f: impl FnMut() -> Result<T, E>) -> Result<T, E> {
     let mut attempt = 1;
     loop {
@@ -684,8 +689,9 @@ impl crate::SegmentStore for DbSegmentStore {
                 // since the listing names a segment whose rows may already be
                 // in this view's tail. That segment reads as gone.
                 // Each attempt in a new snapshot: under a catalog that refreshes
-                // its view only between snapshots, an eviction retried in the
-                // same view would read the same stale listing.
+                // its view only between snapshots (dendro's `docs/FORMAT-v6.md`
+                // §12.1), an eviction retried in the same view would read the
+                // same stale listing.
                 let bytes = self.db.with(|db| {
                     in_snapshot(db, || {
                         db.segment_bytes_matching(self.recording_id, &self.sampler, seq, &meta)
@@ -2020,9 +2026,9 @@ impl ArchiveReader {
     /// query asks for that table.
     ///
     /// Every table of every source reads through `db`, shared behind a
-    /// lock, for as long as the readers are held: the archive is opened once,
-    /// whether it is a file or bytes. `index` reads a table that has caller
-    /// rows under its name into a relabelling.
+    /// lock, for as long as the readers are held; nothing opens the archive
+    /// again. `index` reads a table that has caller rows under its name into
+    /// a relabelling.
     ///
     /// `reopen` is ignored.
     pub fn from_catalog(

@@ -283,16 +283,12 @@ fn err(e: dendro::Error) -> String {
 
 /// Whether dendro reports `e` as rows evicted under the read.
 ///
-/// dendro 0.8.3 has no such error, so this is always false there. On 0.8.3
-/// a sealed segment retention removed after the listing reads as gone
+/// dendro 0.8.3 has no such error, so this is always false. On 0.8.3 a
+/// sealed segment retention removed after the listing reads as gone
 /// (`Ok(None)` from `segment_bytes_matching`), which the reader skips, and a
 /// read snapshot keeps evicted rows readable until it ends. dendro's format
-/// v6 reader adds `Error::Evicted` for both cases (FORMAT-v6 §12.3); its arm
-/// goes here. The reader retries such a read on the same catalog without
-/// calling a refresh, so when the arm lands, check that a v6 blob read that
-/// failed `Evicted` answers from a refreshed view when asked again (`Ok(None)`
-/// for a segment no longer listed); if it does not, the retry needs to
-/// refresh first.
+/// v6 reader returns `Error::Evicted` (dendro's `docs/FORMAT-v6.md` §12.3);
+/// match it here when metriken-storage builds against that reader.
 fn dendro_evicted(e: &dendro::Error) -> bool {
     let _ = e;
     false
