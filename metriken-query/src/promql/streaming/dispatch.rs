@@ -995,8 +995,9 @@ enum Built<'a> {
     Scalar(f64),
     /// A scalar with a value of its own at each evaluation time (`scalar(v)`,
     /// `time()`), in time order, without timing points. In grid mode it has
-    /// a point at every evaluation time ([`eval_times`]); in raw mode, also
-    /// at the times of the points it was computed from.
+    /// a point at every evaluation time ([`eval_times`]); in raw mode,
+    /// `scalar()`'s points are at the times of the points it was computed
+    /// from, and `time()`'s at the evaluation times.
     ScalarAt(Vec<Point>),
     Materialized {
         result: Vec<MatrixSample>,
@@ -2418,9 +2419,10 @@ where
 /// of `v` when `v` is a selector; otherwise it has none. A metric the
 /// source does not hold, anywhere in `v`, leaves `v` with no series, so
 /// `absent(nosuch)` and `absent(sum(nosuch))` are 1 at every evaluation
-/// time, as in Prometheus; outside `absent` such a metric is an error. Combined with a series,
-/// that 1 is an ordinary operand: `x * on() group_left absent(nosuch)` is
-/// `x`'s points with `x`'s labels (less `__name__`).
+/// time, as in Prometheus; outside `absent` such a metric is an error.
+/// Combined with a series, that 1 is an ordinary operand:
+/// `x * on() group_left absent(nosuch)` is `x`'s points with `x`'s labels
+/// (less `__name__`).
 fn build_absent<'a, 'expr>(
     ctx: &'a Ctx<'a>,
     call: &'expr parser::Call,

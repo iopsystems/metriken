@@ -67,13 +67,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   error.
 - **Added:** the PromQL function `scalar(v)`. At each step it is the value
   of `v` where `v` has exactly one series, and NaN where it has none or
-  several. `x / scalar(sum(x))` is each series' share of the total. A range
+  several (in raw mode, where it has none there is no point). `x / scalar(sum(x))` is each series' share of the total. A range
   query of it gives one series without labels; an instant query gives a
   scalar. In raw mode `scalar(v)` takes `v`'s value at a time as an
   aggregation join does, and `x OP scalar(v)` has points at `x`'s times
   only. With a `histogram_quantile` argument it returns an error. Before, it
   failed with `function scalar requires a matrix-selector argument`.
-  metriken-query before 0.24.0 had `scalar()` and `vector()`; 0.24.0
+  metriken-query before 0.10.0 had `scalar()` and `vector()`; 0.10.0
   through 0.52.2 refused both.
 - **Added:** the PromQL function `vector(s)`: one series without labels
   holding `s` at every step. `sum(x) or vector(0)` draws the steps where `x`
@@ -90,7 +90,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `absent(nosuch)` is 1 at every step, as in Prometheus. In raw mode it is 1
   where no series of `v` has a value held at that time, as in an aggregation
   join. With a `histogram_quantile` argument it returns an error. Before, it
-  failed with `function absent requires a matrix-selector argument`.
+  failed with `function absent requires a matrix-selector argument`. As
+  elsewhere, a counter is read through `rate()`: `absent(rate(c[1m]))`.
 - **Changed:** a `.rez` query with no selector (`vector(1)`, `time()`,
   `1 + 2`) is evaluated over the range and step asked for, and an instant
   one at the archive's end. Before, it failed with `query references no
@@ -100,8 +101,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whose matchers leave out the recording holding its metric gives no series:
   `absent(x{source="b"})`, with `x` only in recording `a`, is 1. Outside
   `absent`, a selector naming a metric the archive does not hold is still
-  refused with that error, so `nope` and `nope or vector(0)` fail.
-- **Fixed:** in metriken-query 0.24.0 through 0.52.2 a division by zero
+  refused: `nope` and `nope or vector(0)` with that error, `x + nope` with
+  `Metric not found: nope`.
+- **Fixed:** in metriken-query 0.37.0 through 0.52.2, a `.rez` query with
+  a selector naming a metric that no recording it reaches holds, because a
+  label matcher or the query's scope leaves out every recording holding
+  it, was empty as a whole. That selector now has no series and the rest of
+  the query is evaluated: with `x` only in recording `a`,
+  `x{source="b"} or y` gives `y`, `sum(x{source="b"}) or vector(0)` is 0,
+  and `x{source="b"} + y` is still empty. Scoped to recordings that do not
+  hold `x`, `sum(x) or vector(0)` is 0 and a plain `x` is empty.
+- **Fixed:** in metriken-query 0.10.0 through 0.52.2 a division by zero
   between two scalars (`1 / 0`) gave NaN; it is now ±Inf (NaN for `0 / 0`),
   as in Prometheus. This includes `scalar(...)` and `time()` operands, as
   in `scalar(v) / 0`. A division with a vector operand (`x / 0`,
