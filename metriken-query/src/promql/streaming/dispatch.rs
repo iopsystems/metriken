@@ -2894,6 +2894,43 @@ impl QuantileGrouping {
     }
 }
 
+/// An error for `histogram_quantile`'s selector with an `offset` or `@`,
+/// which the quantile's read does not apply.
+fn refuse_modifiers(sel: &parser::VectorSelector) -> Result<(), QueryError> {
+    let modifier = if sel.offset.is_some() {
+        "offset"
+    } else if sel.at.is_some() {
+        "@"
+    } else {
+        return Ok(());
+    };
+    Err(QueryError::Unsupported(format!(
+        "histogram_quantile does not support `{modifier}` on its selector"
+    )))
+}
+
+/// An error when a series in `series` keeps a label `quantile` in its
+/// group under `group_by`: `histogram_quantile` labels each result with
+/// `quantile`, and the group's label would replace it. `sum without (...)`
+/// keeps every label it does not name.
+fn refuse_quantile_group<'l>(
+    series: impl IntoIterator<Item = &'l crate::Labels>,
+    group_by: GroupBy<'_>,
+) -> Result<(), QueryError> {
+    if series.into_iter().any(|l| {
+        aggregate::derive_group_labels(l, group_by)
+            .inner
+            .contains_key("quantile")
+    }) {
+        return Err(QueryError::Unsupported(
+            "histogram_quantile labels each result with `quantile`, so its `sum without (...)` \
+             must drop the series label `quantile`, as in `sum without (quantile) (h)`"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// `histogram_quantile`'s second argument: a histogram selector, or `sum`
 /// of one with an optional `by`/`without` clause, parenthesized or not. The
 /// selector and the grouping of its series; a bare selector and `sum` with
@@ -2917,7 +2954,10 @@ fn quantile_operand(
         without: false,
     };
     match unparen(expr) {
-        Expr::VectorSelector(sel) => Ok((sel, all())),
+        Expr::VectorSelector(sel) => {
+            refuse_modifiers(sel)?;
+            Ok((sel, all()))
+        }
         Expr::Aggregate(agg) => {
             let op = agg.op.to_string();
             if op != "sum" {
@@ -2934,12 +2974,22 @@ fn quantile_operand(
                         .to_string(),
                 ));
             };
+            refuse_modifiers(sel)?;
             let grouping = match &agg.modifier {
                 None => all(),
-                Some(parser::LabelModifier::Include(ls)) => QuantileGrouping {
-                    labels: ls.labels.clone(),
-                    without: false,
-                },
+                Some(parser::LabelModifier::Include(ls)) => {
+                    if ls.labels.iter().any(|l| l == "quantile") {
+                        return Err(QueryError::Unsupported(
+                            "histogram_quantile labels each result with `quantile`, so its `sum` \
+                             cannot group by a series label `quantile`, as in `sum by (quantile)`"
+                                .to_string(),
+                        ));
+                    }
+                    QuantileGrouping {
+                        labels: ls.labels.clone(),
+                        without: false,
+                    }
+                }
                 Some(parser::LabelModifier::Exclude(ls)) => QuantileGrouping {
                     labels: ls.labels.clone(),
                     without: true,
@@ -3008,6 +3058,7 @@ where
         );
         let result = match read {
             Some((parts, times)) => {
+                refuse_quantile_group(parts.iter().flat_map(|(s, _)| &s.meta.series), group_by)?;
                 super::gauge_histogram::quantiles(parts, &[quantile], group_by, &times, metric_name)
             }
             None => {
@@ -3033,6 +3084,7 @@ where
             name: metric_name.to_string(),
         });
     };
+    refuse_quantile_group(&stream.meta.series, group_by)?;
     let (stream, scales) = crate::promql::scale::Scales::watch(stream);
     let mut result =
         stream.quantiles_by(&[quantile], group_by, ctx.start_ns, ctx.end_ns, metric_name);

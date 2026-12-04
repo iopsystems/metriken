@@ -33,7 +33,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   different grouping powers are summed under the coarsest one among the
   series read, in every group. Other aggregations (`avg`, `max`, ...) of a
   histogram, and `sum` of anything but a histogram selector, are refused with
-  an error naming the `sum` form.
+  an error naming the `sum` form. A group that would keep a series label
+  named `quantile` (`sum by (quantile)`, or `sum without (...)` not naming
+  it) is refused, since the result's own `quantile` label would be replaced.
+- **Fixed:** `offset` and `@` on `histogram_quantile`'s selector, bare or
+  under `sum`, are refused with an error naming the modifier. Before, they
+  were ignored and the query returned the un-shifted values.
 - **Added:** functions of an instant vector: `abs`, `ceil`, `floor`,
   `round` (with `to_nearest`), `clamp`, `clamp_min`, `clamp_max`, `sqrt`,
   `exp`, `ln`, `log2`, `log10`, `sgn`, `timestamp`, `sort`, `sort_desc` and

@@ -8505,8 +8505,8 @@ fn quantile_range(engine: &QueryEngine, q: &str) -> Vec<crate::promql::MatrixSam
 /// The one value every point of `samples` (one sample) has.
 fn constant_value(q: &str, samples: &[crate::promql::MatrixSample]) -> f64 {
     assert_eq!(samples.len(), 1, "{q}: {samples:?}");
-    let v = samples[0].values[0].1;
     assert!(!samples[0].values.is_empty(), "{q}");
+    let v = samples[0].values[0].1;
     assert!(
         samples[0].values.iter().all(|(_, x)| *x == v),
         "{q}: {samples:?}"
@@ -8806,4 +8806,124 @@ fn histogram_quantile_of_a_sum_across_bucket_layouts_uses_the_coarser() {
         .collect();
     assert_eq!(cpu0.len(), 1, "{grouped:?}");
     assert!(cpu0[0].values.iter().all(|(_, v)| *v == 23.0), "{cpu0:?}");
+}
+
+/// A grouped quantile is unscaled per group: cpu 0's rows are stored at
+/// scale 1000 and cpu 1's at scale 1, so each cpu's quantile is divided by
+/// its own scale. A group that pools the two scales is refused.
+#[test]
+fn histogram_quantile_of_a_grouped_sum_unscales_each_group() {
+    let mut source = Memory::new(1000);
+    add_hist_series(
+        &mut source,
+        "lat",
+        &[("cpu", "0"), ("dev", "a")],
+        &[(2, 10)],
+    );
+    add_hist_series(&mut source, "lat", &[("cpu", "1"), ("dev", "a")], &[(5, 3)]);
+    source.set_histogram_scale("lat", make_labels(&[("cpu", "0"), ("dev", "a")]), 0, 1000.0);
+    let engine = QueryEngine::new(Arc::new(source));
+
+    let got = quantile_range(&engine, "histogram_quantile(0.5, sum by (cpu) (lat))");
+    assert_eq!(got.len(), 2, "{got:?}");
+    for s in &got {
+        let want = match s.metric.get("cpu").map(String::as_str) {
+            Some("0") => 0.002,
+            Some("1") => 5.0,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(s.metric.get("quantile").map(String::as_str), Some("0.5"));
+        assert!(!s.values.is_empty());
+        assert!(s.values.iter().all(|(_, v)| *v == want), "{s:?}");
+    }
+    let q = r#"histogram_quantile(0.5, lat{cpu="0"})"#;
+    assert_eq!(constant_value(q, &quantile_range(&engine, q)), 0.002);
+
+    for q in [
+        "histogram_quantile(0.5, sum(lat))",
+        "histogram_quantile(0.5, sum by (dev) (lat))",
+    ] {
+        let err = engine
+            .query_range(q, 1002.0, 1008.0, 1.0)
+            .expect_err(q)
+            .to_string();
+        assert!(err.contains("different scales"), "{q}: {err}");
+    }
+}
+
+/// `histogram_quantile` labels its results `quantile`, so a group key
+/// holding a series label `quantile` is refused, for a counting and a gauge
+/// histogram: `sum by (quantile)`, and `sum without (...)` that keeps it.
+/// Dropping the label, or summing every series, is accepted.
+#[test]
+fn histogram_quantile_refuses_a_group_with_a_quantile_label() {
+    let mut source = Memory::new(1000);
+    let ts: Vec<u64> = (0u64..=10).map(|s| (1000 + s) * 1_000_000_000).collect();
+    for (label, value) in [("x", 2u32), ("y", 5)] {
+        add_hist_series(&mut source, "lat", &[("quantile", label)], &[(value, 1)]);
+        source.push_gauge_histogram_series(
+            "free",
+            Histogram {
+                labels: make_labels(&[("quantile", label)]),
+                config: ::histogram::Config::new(4, 16).unwrap(),
+                timestamps: ts.clone(),
+                snapshots: ts
+                    .iter()
+                    .map(|_| hist_snap_buckets(&[(value, 1)], 1))
+                    .collect(),
+            },
+        );
+    }
+    let engine = QueryEngine::new(Arc::new(source));
+    for h in ["lat", "free"] {
+        for (q, want) in [
+            (
+                format!("histogram_quantile(0.5, sum by (quantile) ({h}))"),
+                "`sum by (quantile)`",
+            ),
+            (
+                format!("histogram_quantile(0.5, sum without () ({h}))"),
+                "must drop the series label `quantile`",
+            ),
+        ] {
+            let err = engine
+                .query_range(&q, 1002.0, 1008.0, 1.0)
+                .expect_err(&q)
+                .to_string();
+            assert!(err.contains(want), "{q}: {err}");
+        }
+        for q in [
+            format!("histogram_quantile(0.5, sum without (quantile) ({h}))"),
+            format!("histogram_quantile(0.5, {h})"),
+        ] {
+            let got = quantile_range(&engine, &q);
+            assert_eq!(got.len(), 1, "{q}: {got:?}");
+            assert_eq!(
+                got[0].metric.get("quantile").map(String::as_str),
+                Some("0.5"),
+                "{q}"
+            );
+            assert_eq!(constant_value(&q, &got), 2.0, "{q}");
+        }
+    }
+}
+
+/// `offset` and `@` on `histogram_quantile`'s selector are refused, bare
+/// and under `sum`, rather than ignored.
+#[test]
+fn histogram_quantile_refuses_offset_and_at() {
+    let engine = QueryEngine::new(Arc::new(quantile_sum_source()));
+    for (q, want) in [
+        ("histogram_quantile(0.5, lat offset 100s)", "`offset`"),
+        ("histogram_quantile(0.5, lat @ 1005)", "`@`"),
+        (
+            "histogram_quantile(0.5, sum by (cpu) (lat offset 100s))",
+            "`offset`",
+        ),
+        ("histogram_quantile(0.5, sum by (cpu) (lat @ 1005))", "`@`"),
+    ] {
+        let err = engine.query_range(q, 1002.0, 1008.0, 1.0).expect_err(q);
+        assert!(matches!(err, QueryError::Unsupported(_)), "{q}: {err}");
+        assert!(err.to_string().contains(want), "{q}: {err}");
+    }
 }
