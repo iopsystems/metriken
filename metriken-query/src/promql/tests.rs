@@ -6583,3 +6583,1007 @@ fn subqueries_over_histograms_nested_and_bounded() {
         .to_string();
     assert!(err.contains("points per series"), "{err}");
 }
+
+// -- topk / bottomk --
+
+/// Gauge `busy` over three series whose order changes between steps, at
+/// t = 1000..1003:
+///
+/// | id | g | 1000 | 1001 | 1002 | 1003 |
+/// |----|---|------|------|------|------|
+/// | a  | x |    1 |    5 |    9 |    2 |
+/// | b  | x |    5 |    1 |    1 |    8 |
+/// | c  | y |    3 |    3 |    4 |    3 |
+fn create_ranking_source() -> Memory {
+    let mut source = Memory::new(1000);
+    for (id, g, values) in [
+        ("a", "x", [1i64, 5, 9, 2]),
+        ("b", "x", [5, 1, 1, 8]),
+        ("c", "y", [3, 3, 4, 3]),
+    ] {
+        source.add_gauge(
+            "busy",
+            Gauge {
+                labels: make_labels(&[("id", id), ("g", g)]),
+                timestamps: (0u64..4).map(|s| (1000 + s) * 1_000_000_000).collect(),
+                values: values.into_iter().collect(),
+                windows: None,
+            },
+        );
+    }
+    source
+}
+
+/// Each returned series as `(id, [(t, v)])`, sorted by id.
+fn ranked(query: &str) -> Vec<(String, Vec<(f64, f64)>)> {
+    let engine = QueryEngine::new(Arc::new(create_ranking_source()));
+    let result = engine
+        .query_range(query, 1000.0, 1003.0, 1.0)
+        .unwrap_or_else(|e| panic!("{query}: {e:?}"));
+    let QueryResult::Matrix { result, .. } = result else {
+        panic!("{query}: not a matrix");
+    };
+    let mut out: Vec<(String, Vec<(f64, f64)>)> = result
+        .into_iter()
+        .map(|s| (s.metric["id"].clone(), s.values))
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// topk picks per step: a series appears only at the steps it was among the
+/// k largest, so the selected set changes over the range.
+#[test]
+fn topk_selects_per_step() {
+    assert_eq!(
+        ranked("topk(1, busy)"),
+        vec![
+            ("a".to_string(), vec![(1001.0, 5.0), (1002.0, 9.0)]),
+            ("b".to_string(), vec![(1000.0, 5.0), (1003.0, 8.0)]),
+        ]
+    );
+    assert_eq!(
+        ranked("topk(2, busy)"),
+        vec![
+            ("a".to_string(), vec![(1001.0, 5.0), (1002.0, 9.0)]),
+            ("b".to_string(), vec![(1000.0, 5.0), (1003.0, 8.0)]),
+            (
+                "c".to_string(),
+                vec![(1000.0, 3.0), (1001.0, 3.0), (1002.0, 4.0), (1003.0, 3.0)]
+            ),
+        ]
+    );
+}
+
+/// bottomk is the same selection from the other end.
+#[test]
+fn bottomk_selects_per_step() {
+    assert_eq!(
+        ranked("bottomk(1, busy)"),
+        vec![
+            ("a".to_string(), vec![(1000.0, 1.0), (1003.0, 2.0)]),
+            ("b".to_string(), vec![(1001.0, 1.0), (1002.0, 1.0)]),
+        ]
+    );
+}
+
+/// With `by`, k series are kept per group; `without` groups the same way
+/// when it names the other labels.
+#[test]
+fn topk_and_bottomk_by_group() {
+    let c_all = (
+        "c".to_string(),
+        vec![(1000.0, 3.0), (1001.0, 3.0), (1002.0, 4.0), (1003.0, 3.0)],
+    );
+    let top = vec![
+        ("a".to_string(), vec![(1001.0, 5.0), (1002.0, 9.0)]),
+        ("b".to_string(), vec![(1000.0, 5.0), (1003.0, 8.0)]),
+        c_all.clone(),
+    ];
+    assert_eq!(ranked("topk by (g) (1, busy)"), top);
+    assert_eq!(ranked("topk without (id) (1, busy)"), top);
+    assert_eq!(
+        ranked("bottomk by (g) (1, busy)"),
+        vec![
+            ("a".to_string(), vec![(1000.0, 1.0), (1003.0, 2.0)]),
+            ("b".to_string(), vec![(1001.0, 1.0), (1002.0, 1.0)]),
+            c_all,
+        ]
+    );
+}
+
+/// A k larger than the number of series keeps every series at every step.
+#[test]
+fn topk_with_k_past_the_series_count_keeps_all() {
+    let all = ranked("busy");
+    assert_eq!(all.len(), 3);
+    assert_eq!(ranked("topk(10, busy)"), all);
+    assert_eq!(ranked("bottomk(10, busy)"), all);
+}
+
+/// k below 1 returns no series, and is not an error.
+#[test]
+fn topk_with_k_below_one_returns_nothing() {
+    for q in [
+        "topk(0, busy)",
+        "bottomk(0, busy)",
+        "topk(-1, busy)",
+        "topk(0.5, busy)",
+    ] {
+        assert_eq!(ranked(q), vec![], "{q}");
+    }
+    // A fractional k is truncated, as Prometheus does.
+    assert_eq!(ranked("topk(1.9, busy)"), ranked("topk(1, busy)"));
+}
+
+/// The output series keep their input labels, `__name__` included.
+#[test]
+fn topk_keeps_labels_and_name() {
+    let engine = QueryEngine::new(Arc::new(create_ranking_source()));
+    for q in ["topk(1, busy)", "bottomk by (g) (1, busy)"] {
+        let QueryResult::Matrix { result, .. } =
+            engine.query_range(q, 1000.0, 1003.0, 1.0).unwrap()
+        else {
+            panic!("not a matrix");
+        };
+        assert!(!result.is_empty());
+        for s in &result {
+            let id = s.metric["id"].as_str();
+            let g = if id == "c" { "y" } else { "x" };
+            let want: std::collections::HashMap<String, String> =
+                [("__name__", "busy"), ("id", id), ("g", g)]
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect();
+            assert_eq!(s.metric, want, "{q}");
+        }
+    }
+}
+
+/// Equal values are broken by label set, the smaller first: `busy * 0` is 0
+/// for every series, and `a` is kept by both operators at every step.
+#[test]
+fn topk_breaks_a_tie_by_label_set() {
+    let a_zero = vec![(
+        "a".to_string(),
+        vec![(1000.0, 0.0), (1001.0, 0.0), (1002.0, 0.0), (1003.0, 0.0)],
+    )];
+    assert_eq!(ranked("topk(1, busy * 0)"), a_zero);
+    assert_eq!(ranked("bottomk(1, busy * 0)"), a_zero);
+}
+
+/// NaN is never selected ahead of a number, by either operator. The float
+/// gauge `f` holds NaN for `a` at both steps; `b` and `c` are numbers.
+#[test]
+fn topk_never_selects_nan_ahead_of_a_number() {
+    let mut source = Memory::new(1000);
+    for (id, values) in [
+        ("a", [f64::NAN, f64::NAN]),
+        ("b", [1.0, 2.0]),
+        ("c", [3.0, 1.0]),
+    ] {
+        source.add_gauge(
+            "f",
+            Gauge {
+                labels: make_labels(&[("id", id)]),
+                timestamps: vec![1_000_000_000_000, 1_001_000_000_000],
+                values: crate::types::GaugeValues::Float(values.to_vec()),
+                windows: None,
+            },
+        );
+    }
+    let engine = QueryEngine::new(Arc::new(source));
+    let ids = |q: &str| -> Vec<(String, usize)> {
+        let QueryResult::Matrix { result, .. } =
+            engine.query_range(q, 1000.0, 1001.0, 1.0).unwrap()
+        else {
+            panic!("not a matrix");
+        };
+        let mut v: Vec<(String, usize)> = result
+            .iter()
+            .map(|s| (s.metric["id"].clone(), s.values.len()))
+            .collect();
+        v.sort();
+        v
+    };
+    let s = |id: &str, n: usize| (id.to_string(), n);
+    // Each of `b` and `c` is the largest at one step and the smallest at
+    // the other; `a` is never picked.
+    assert_eq!(ids("topk(1, f)"), vec![s("b", 1), s("c", 1)]);
+    assert_eq!(ids("bottomk(1, f)"), vec![s("b", 1), s("c", 1)]);
+    // With room for every series the NaN is selected too.
+    assert_eq!(ids("topk(3, f)"), vec![s("a", 2), s("b", 2), s("c", 2)]);
+}
+
+/// k is a number, or arithmetic on numbers; any other scalar expression is
+/// refused.
+#[test]
+fn topk_takes_k_as_a_number() {
+    assert_eq!(ranked("topk(1 + 1, busy)"), ranked("topk(2, busy)"));
+    assert_eq!(ranked("topk((2), busy)"), ranked("topk(2, busy)"));
+    let engine = QueryEngine::new(Arc::new(create_ranking_source()));
+    match engine.query_range("topk(scalar(busy), busy)", 1000.0, 1003.0, 1.0) {
+        Err(QueryError::Unsupported(msg)) => assert!(msg.contains("k must be a number"), "{msg}"),
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
+}
+
+/// An aggregation over a raw counter says to read it through a rate
+/// function, as a bare selector does, rather than reporting the metric
+/// missing.
+#[test]
+fn an_aggregation_over_a_bare_counter_names_the_fix() {
+    let engine = QueryEngine::new(Arc::new(create_rate_source()));
+    for q in ["count(test_counter)", "topk(1, test_counter)"] {
+        match engine.query_range(q, 1000.0, 1004.0, 1.0) {
+            Err(QueryError::Unsupported(msg)) => {
+                assert!(
+                    msg.contains("is a counter") && msg.contains("rate("),
+                    "{q}: {msg}"
+                )
+            }
+            other => panic!("{q}: expected Unsupported, got {other:?}"),
+        }
+    }
+}
+
+// -- group / stddev / stdvar / quantile / count_values --
+
+/// Each returned series as `(labels without __name__, [(t, v)])`.
+type Reduced = Vec<(Vec<(String, String)>, Vec<(f64, f64)>)>;
+
+/// Each returned series as `(labels without __name__, [(t, v)])`, sorted.
+fn reduced(source: Memory, query: &str, end: f64) -> Reduced {
+    let engine = QueryEngine::new(Arc::new(source));
+    let result = engine
+        .query_range(query, 1000.0, end, 1.0)
+        .unwrap_or_else(|e| panic!("{query}: {e:?}"));
+    let QueryResult::Matrix { result, .. } = result else {
+        panic!("{query}: not a matrix");
+    };
+    let mut out: Vec<_> = result
+        .into_iter()
+        .map(|s| {
+            assert!(
+                !s.metric.contains_key("__name__"),
+                "{query}: {:?}",
+                s.metric
+            );
+            let mut labels: Vec<(String, String)> = s.metric.into_iter().collect();
+            labels.sort();
+            (labels, s.values)
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn ranking(query: &str) -> Reduced {
+    reduced(create_ranking_source(), query, 1003.0)
+}
+
+fn lbl(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+fn at_steps(values: [f64; 4]) -> Vec<(f64, f64)> {
+    (0..4).map(|i| (1000.0 + i as f64, values[i])).collect()
+}
+
+/// `group` is 1 for each group with a value, and drops `__name__`.
+#[test]
+fn group_is_one_per_group() {
+    assert_eq!(ranking("group(busy)"), vec![(vec![], at_steps([1.0; 4]))]);
+    assert_eq!(
+        ranking("group by (g) (busy)"),
+        vec![
+            (lbl(&[("g", "x")]), at_steps([1.0; 4])),
+            (lbl(&[("g", "y")]), at_steps([1.0; 4])),
+        ]
+    );
+}
+
+/// `stdvar` and `stddev` are the population variance and standard deviation
+/// across the series at each step.
+#[test]
+fn stddev_and_stdvar_across_series() {
+    // {1,5,3} {5,1,3} {9,1,4} {2,8,3}
+    let var = [8.0 / 3.0, 8.0 / 3.0, 98.0 / 9.0, 62.0 / 9.0];
+    let close = |got: Vec<(f64, f64)>, want: [f64; 4]| {
+        assert_eq!(got.len(), 4);
+        for (i, (t, v)) in got.into_iter().enumerate() {
+            assert_eq!(t, 1000.0 + i as f64);
+            assert!((v - want[i]).abs() < 1e-12, "step {i}: {v} != {}", want[i]);
+        }
+    };
+    let mut r = ranking("stdvar(busy)");
+    assert_eq!(r.len(), 1);
+    close(r.remove(0).1, var);
+    let mut r = ranking("stddev(busy)");
+    close(r.remove(0).1, var.map(f64::sqrt));
+    // By group: x is {a, b}, y is {c} alone.
+    assert_eq!(
+        ranking("stdvar by (g) (busy)"),
+        vec![
+            (lbl(&[("g", "x")]), at_steps([4.0, 4.0, 16.0, 9.0])),
+            (lbl(&[("g", "y")]), at_steps([0.0; 4])),
+        ]
+    );
+    assert_eq!(
+        ranking("stddev without (id) (busy)"),
+        vec![
+            (lbl(&[("g", "x")]), at_steps([2.0, 2.0, 4.0, 3.0])),
+            (lbl(&[("g", "y")]), at_steps([0.0; 4])),
+        ]
+    );
+}
+
+/// Three float gauges `f` holding `values[i]` at t=1000.
+fn float_gauges(values: [f64; 3]) -> Memory {
+    let mut source = Memory::new(1000);
+    for (i, v) in values.into_iter().enumerate() {
+        source.add_gauge(
+            "f",
+            Gauge {
+                labels: make_labels(&[("id", &i.to_string())]),
+                timestamps: vec![1_000_000_000_000],
+                values: crate::types::GaugeValues::Float(vec![v]),
+                windows: None,
+            },
+        );
+    }
+    source
+}
+
+/// The variance is taken as `stdvar_over_time` takes it (Welford's method
+/// with compensated sums): equal values give exactly 0, where the mean of
+/// squares less the squared mean gives -1.7e-18 for three 0.1s, and a large
+/// offset does not swamp the spread.
+#[test]
+fn stdvar_is_computed_with_compensated_sums() {
+    let one = |values, q: &str| -> f64 {
+        let r = reduced(float_gauges(values), q, 1000.0);
+        assert_eq!(r.len(), 1, "{q}");
+        assert_eq!(r[0].1.len(), 1, "{q}");
+        r[0].1[0].1
+    };
+    assert_eq!(one([0.1; 3], "stdvar(f)"), 0.0);
+    assert_eq!(one([0.1; 3], "stddev(f)"), 0.0);
+    let v = one([1e9 + 0.1, 1e9 + 0.2, 1e9 + 0.3], "stdvar(f)");
+    assert!((v - 0.02 / 3.0).abs() < 1e-6, "{v}");
+}
+
+/// `quantile(φ, v)` interpolates between the series' values at each step,
+/// as `quantile_over_time` does over time.
+#[test]
+fn quantile_across_series() {
+    assert_eq!(
+        ranking("quantile(0.5, busy)"),
+        vec![(vec![], at_steps([3.0, 3.0, 4.0, 3.0]))]
+    );
+    // Rank 0.25 × 2 = 0.5, halfway between the two smallest.
+    assert_eq!(
+        ranking("quantile(0.25, busy)"),
+        vec![(vec![], at_steps([2.0, 2.0, 2.5, 2.5]))]
+    );
+    assert_eq!(
+        ranking("quantile by (g) (0.5, busy)"),
+        vec![
+            (lbl(&[("g", "x")]), at_steps([3.0, 3.0, 5.0, 5.0])),
+            (lbl(&[("g", "y")]), at_steps([3.0, 3.0, 4.0, 3.0])),
+        ]
+    );
+    // Outside [0, 1] gives ±Inf, as in Prometheus.
+    assert_eq!(
+        ranking("quantile(2, busy)"),
+        vec![(vec![], at_steps([f64::INFINITY; 4]))]
+    );
+    let engine = QueryEngine::new(Arc::new(create_ranking_source()));
+    match engine.query_range("quantile(scalar(busy), busy)", 1000.0, 1003.0, 1.0) {
+        Err(QueryError::Unsupported(msg)) => assert!(msg.contains("must be a number"), "{msg}"),
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
+}
+
+/// Gauge `state` at t = 1000, 1001:
+///
+/// | id | g | 1000 | 1001 |
+/// |----|---|------|------|
+/// | a  | x |    1 |    1 |
+/// | b  | x |    1 |  2.5 |
+/// | c  | y |  2.5 |  2.5 |
+fn create_state_source() -> Memory {
+    let mut source = Memory::new(1000);
+    for (id, g, values) in [
+        ("a", "x", [1.0, 1.0]),
+        ("b", "x", [1.0, 2.5]),
+        ("c", "y", [2.5, 2.5]),
+    ] {
+        source.add_gauge(
+            "state",
+            Gauge {
+                labels: make_labels(&[("id", id), ("g", g)]),
+                timestamps: vec![1_000_000_000_000, 1_001_000_000_000],
+                values: crate::types::GaugeValues::Float(values.to_vec()),
+                windows: None,
+            },
+        );
+    }
+    source
+}
+
+/// `count_values("v", ..)` gives one series per distinct value, labelled
+/// with it, counting the series that hold it at each step.
+#[test]
+fn count_values_counts_each_value() {
+    assert_eq!(
+        reduced(create_state_source(), r#"count_values("v", state)"#, 1001.0),
+        vec![
+            (lbl(&[("v", "1")]), vec![(1000.0, 2.0), (1001.0, 1.0)]),
+            (lbl(&[("v", "2.5")]), vec![(1000.0, 1.0), (1001.0, 2.0)]),
+        ]
+    );
+    assert_eq!(
+        reduced(
+            create_state_source(),
+            r#"count_values by (g) ("v", state)"#,
+            1001.0
+        ),
+        vec![
+            (
+                lbl(&[("g", "x"), ("v", "1")]),
+                vec![(1000.0, 2.0), (1001.0, 1.0)]
+            ),
+            (lbl(&[("g", "x"), ("v", "2.5")]), vec![(1001.0, 1.0)]),
+            (
+                lbl(&[("g", "y"), ("v", "2.5")]),
+                vec![(1000.0, 1.0), (1001.0, 1.0)]
+            ),
+        ]
+    );
+    let engine = QueryEngine::new(Arc::new(create_state_source()));
+    match engine.query_range(r#"count_values("1x", state)"#, 1000.0, 1001.0, 1.0) {
+        Err(QueryError::Unsupported(msg)) => assert!(msg.contains("invalid label name"), "{msg}"),
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
+}
+
+/// Gauges for the set operators, sampled each second from 1000 to 1009:
+/// `a` for hosts x and y over the whole range, `b` for host x sampled at 1003
+/// to 1005 and host z at 1000 to 1002, and `c` (no labels) at 1004 to 1006.
+/// A gauge is held one step past its last sample, so `b{x}` has points at
+/// 1003 to 1006, `b{z}` at 1000 to 1003 and `c` at 1004 to 1007.
+fn create_set_source() -> Memory {
+    let mut source = Memory::new(1000);
+    let mut add = |name: &str, labels: &[(&str, &str)], from: u64, to: u64, v: i64| {
+        source.add_gauge(
+            name,
+            Gauge {
+                labels: make_labels(labels),
+                timestamps: (from..=to).map(|s| s * 1_000_000_000).collect(),
+                values: vec![v; (to - from + 1) as usize].into(),
+                windows: None,
+            },
+        );
+    };
+    add("a", &[("host", "x"), ("kind", "p")], 1000, 1009, 1);
+    add("a", &[("host", "y"), ("kind", "p")], 1000, 1009, 2);
+    add("b", &[("host", "x"), ("kind", "q")], 1003, 1005, 10);
+    add("b", &[("host", "z"), ("kind", "q")], 1000, 1002, 20);
+    add("c", &[], 1004, 1006, 30);
+    source
+}
+
+/// `query` over 1000 to 1009 as `(host label, timestamps)` per series,
+/// sorted, with the value of each series' first point.
+fn set_query(query: &str) -> Vec<(String, Vec<u64>, f64)> {
+    let engine = QueryEngine::new(Arc::new(create_set_source()));
+    let QueryResult::Matrix { result, .. } = engine
+        .query_range(query, 1000.0, 1009.0, 1.0)
+        .unwrap_or_else(|e| panic!("{query}: {e}"))
+    else {
+        panic!("{query}: not a matrix");
+    };
+    let mut out: Vec<_> = result
+        .iter()
+        .map(|s| {
+            (
+                s.metric.get("host").cloned().unwrap_or_default(),
+                s.values.iter().map(|(t, _)| *t as u64).collect(),
+                s.values[0].1,
+            )
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn steps(from: u64, to: u64) -> Vec<u64> {
+    (from..=to).collect()
+}
+
+fn series(host: &str, from: u64, to: u64, v: f64) -> (String, Vec<u64>, f64) {
+    (host.to_string(), steps(from, to), v)
+}
+
+#[test]
+fn and_keeps_left_points_where_a_matching_right_series_has_one() {
+    // No modifier: the full label sets (kind differs) never match.
+    assert!(set_query("a and b").is_empty());
+    // on(host): x matches b{x} at 1003 to 1005; y has no match.
+    assert_eq!(
+        set_query("a and on(host) b"),
+        vec![series("x", 1003, 1006, 1.0)]
+    );
+    // ignoring(kind) is the same match here.
+    assert_eq!(
+        set_query("a and ignoring(kind) b"),
+        vec![series("x", 1003, 1006, 1.0)]
+    );
+    // on() matches every series to every other: b's steps are the union of
+    // both hosts' (1000 to 1006), and the left labels survive.
+    assert_eq!(
+        set_query("a and on() b"),
+        vec![series("x", 1000, 1006, 1.0), series("y", 1000, 1006, 2.0)]
+    );
+    // A right series with no label shared with a left one drops everything.
+    assert!(set_query("a and on(host) c").is_empty());
+}
+
+#[test]
+fn and_on_no_labels_restricts_to_the_steps_the_other_covers() {
+    // The coverage case: a sub-window series and on() a whole-range one.
+    assert_eq!(
+        set_query("c and on() a"),
+        vec![series("", 1004, 1007, 30.0)]
+    );
+    assert_eq!(
+        set_query("a and on() count(c)"),
+        vec![series("x", 1004, 1007, 1.0), series("y", 1004, 1007, 2.0)]
+    );
+    assert_eq!(
+        set_query("sum(a) and on() c"),
+        vec![series("", 1004, 1007, 3.0)]
+    );
+}
+
+#[test]
+fn unless_keeps_left_points_where_no_matching_right_series_has_one() {
+    // No modifier: nothing matches, so everything is kept.
+    assert_eq!(
+        set_query("a unless b"),
+        vec![series("x", 1000, 1009, 1.0), series("y", 1000, 1009, 2.0)]
+    );
+    // on(host): x loses 1003 to 1006 (a gap in the middle); y is whole.
+    let got = set_query("a unless on(host) b");
+    assert_eq!(got[0].1, [1000, 1001, 1002, 1007, 1008, 1009]);
+    assert_eq!(got[1], series("y", 1000, 1009, 2.0));
+    let got = set_query("a unless ignoring(kind) b");
+    assert_eq!(got[0].1, [1000, 1001, 1002, 1007, 1008, 1009]);
+    // on(): every series loses the steps b has at all (1000 to 1006).
+    assert_eq!(
+        set_query("a unless on() b"),
+        vec![series("x", 1007, 1009, 1.0), series("y", 1007, 1009, 2.0)]
+    );
+    // A right series on no shared label leaves the left whole.
+    assert_eq!(
+        set_query("a unless on(host) c"),
+        vec![series("x", 1000, 1009, 1.0), series("y", 1000, 1009, 2.0)]
+    );
+}
+
+#[test]
+fn or_adds_right_points_where_no_left_series_of_the_key_has_one() {
+    // No modifier: no key is shared, so both sides pass whole.
+    assert_eq!(
+        set_query("a or b"),
+        vec![
+            series("x", 1000, 1009, 1.0),
+            series("x", 1003, 1006, 10.0),
+            series("y", 1000, 1009, 2.0),
+            series("z", 1000, 1003, 20.0),
+        ]
+    );
+    // on(host): b{x} is covered by a{x} at every step it has; b{z} has no
+    // host in a, so it stays.
+    assert_eq!(
+        set_query("a or on(host) b"),
+        vec![
+            series("x", 1000, 1009, 1.0),
+            series("y", 1000, 1009, 2.0),
+            series("z", 1000, 1003, 20.0),
+        ]
+    );
+    assert_eq!(set_query("a or ignoring(kind) b").len(), 3);
+    // The left side has points at different steps from the right: the right
+    // contributes only the steps the left lacks.
+    assert_eq!(
+        set_query("c or on() a"),
+        vec![
+            ("".to_string(), steps(1004, 1007), 30.0),
+            (
+                "x".to_string(),
+                vec![1000, 1001, 1002, 1003, 1008, 1009],
+                1.0
+            ),
+            (
+                "y".to_string(),
+                vec![1000, 1001, 1002, 1003, 1008, 1009],
+                2.0
+            ),
+        ]
+    );
+}
+
+/// A series as its sorted labels and its points.
+type LabeledValues = (Vec<(String, String)>, Vec<(f64, f64)>);
+
+/// The series of `query` over 1000 to 1009 under `opts`, sorted by labels.
+fn set_matrix(source: Memory, query: &str, opts: &QueryOptions) -> Vec<LabeledValues> {
+    let engine = QueryEngine::new(Arc::new(source));
+    let QueryResult::Matrix { result, .. } = engine
+        .query_range_opts(query, 1000.0, 1009.0, 1.0, opts)
+        .unwrap_or_else(|e| panic!("{query}: {e}"))
+    else {
+        panic!("{query}: not a matrix");
+    };
+    let mut out: Vec<_> = result
+        .iter()
+        .map(|s| {
+            let mut labels: Vec<(String, String)> = s
+                .metric
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            labels.sort();
+            (labels, s.values.clone())
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn labels_of(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+#[test]
+fn or_merges_a_right_series_into_the_left_series_with_its_labels() {
+    let grid = QueryOptions::with_rate_mode(RateMode::Grid);
+    // `v` is 0 to 9 over 1000 to 1009; `v > 5` has 1006 to 1009, and `v`
+    // fills 1000 to 1005 into the same series.
+    let mut source = create_set_source();
+    source.add_gauge(
+        "v",
+        Gauge {
+            labels: make_labels(&[("host", "x")]),
+            timestamps: (1000..=1009u64).map(|s| s * 1_000_000_000).collect(),
+            values: (0..10i64).collect::<Vec<_>>().into(),
+            windows: None,
+        },
+    );
+    let want: Vec<(f64, f64)> = (0..10).map(|i| (1000.0 + i as f64, i as f64)).collect();
+    assert_eq!(
+        set_matrix(source, "(v > 5) or v", &grid),
+        vec![(labels_of(&[("__name__", "v"), ("host", "x")]), want)]
+    );
+    // Two unnamed sums with the same (empty) labels: one series, c's sum
+    // where c has a point and a's elsewhere.
+    let got = set_matrix(create_set_source(), "sum(c) or on() sum(a)", &grid);
+    assert_eq!(got.len(), 1, "{got:?}");
+    let want: Vec<(f64, f64)> = (1000..=1009)
+        .map(|t| {
+            (
+                t as f64,
+                if (1004..=1007).contains(&t) {
+                    30.0
+                } else {
+                    3.0
+                },
+            )
+        })
+        .collect();
+    assert_eq!(got[0], (vec![], want));
+}
+
+#[test]
+fn or_of_two_metric_names_gives_no_name() {
+    let grid = QueryOptions::with_rate_mode(RateMode::Grid);
+    let names = |query: &str| -> Vec<Option<String>> {
+        set_matrix(create_set_source(), query, &grid)
+            .into_iter()
+            .map(|(labels, _)| {
+                labels
+                    .into_iter()
+                    .find(|(k, _)| k == "__name__")
+                    .map(|(_, v)| v)
+            })
+            .collect()
+    };
+    let named = |n: &str| Some(n.to_string());
+    assert_eq!(names("a or b"), vec![None; 4]);
+    assert_eq!(names("a or a"), vec![named("a"), named("a")]);
+    // `and` and `unless` keep the left name.
+    assert_eq!(names("a and on(host) b"), vec![named("a")]);
+    assert_eq!(names("a unless on(host) b"), vec![named("a"), named("a")]);
+}
+
+/// In raw mode each series has points at its own sample times, so a right
+/// series sampled half a second after the left one has no point at the left
+/// one's times: it counts as present where its points are held, as an
+/// arithmetic operand is.
+#[test]
+fn raw_set_operators_match_the_points_a_series_holds() {
+    const S: u64 = 1_000_000_000;
+    let source = || {
+        let mut source = Memory::new(1000);
+        source.add_gauge(
+            "a",
+            Gauge {
+                labels: make_labels(&[("host", "x")]),
+                timestamps: (1000..=1009u64).map(|s| s * S).collect(),
+                values: vec![1; 10].into(),
+                windows: None,
+            },
+        );
+        // `b` at 1003.5, 1004.5 and 1005.5, each held to the next and the
+        // last for a second, so a's points at 1004, 1005 and 1006 have one.
+        source.add_gauge(
+            "b",
+            Gauge {
+                labels: make_labels(&[("host", "x")]),
+                timestamps: (1003..=1005u64).map(|s| s * S + S / 2).collect(),
+                values: vec![10; 3].into(),
+                windows: None,
+            },
+        );
+        source
+    };
+    let raw = QueryOptions::with_rate_mode(RateMode::Raw);
+    let times = |query: &str| -> Vec<Vec<f64>> {
+        set_matrix(source(), query, &raw)
+            .into_iter()
+            .map(|(_, points)| points.into_iter().map(|(t, _)| t).collect())
+            .collect()
+    };
+    // The control: arithmetic joins them at the same times.
+    let sum_times: Vec<f64> = times("a + b").concat();
+    assert!(sum_times.contains(&1004.0), "{sum_times:?}");
+    assert_eq!(times("a and b"), vec![vec![1004.0, 1005.0, 1006.0]]);
+    assert_eq!(
+        times("a unless b"),
+        vec![vec![1000.0, 1001.0, 1002.0, 1003.0, 1007.0, 1008.0, 1009.0]]
+    );
+    // A point `unless` drops leaves a timing point, so a join of the result
+    // does not hold a's point at 1003 to 1004.
+    assert_eq!(
+        times("(a unless b) + a"),
+        vec![vec![1000.0, 1001.0, 1002.0, 1003.0, 1007.0, 1008.0, 1009.0]]
+    );
+    // `or`: a is held at each of b's points, so the merged series has a's
+    // values at a's and b's times, as a raw join's result does.
+    assert_eq!(
+        times("a or b"),
+        vec![vec![
+            1000.0, 1001.0, 1002.0, 1003.0, 1003.5, 1004.0, 1004.5, 1005.0, 1005.5, 1006.0, 1007.0,
+            1008.0, 1009.0
+        ]]
+    );
+}
+
+// The parser refuses these before the engine sees them.
+#[test]
+fn set_operators_are_refused_against_a_scalar() {
+    let engine = QueryEngine::new(Arc::new(create_set_source()));
+    for q in ["a and 1", "1 or a", "a unless 2"] {
+        let err = engine
+            .query_range(q, 1000.0, 1009.0, 1.0)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("scalar"), "{q}: {err}");
+    }
+}
+
+/// `f` at 1000 to 1002 and `e` at 1006 to 1009 with the same labels, `g`
+/// with them over the whole range, and in raw mode `v` (0 to 9) each second
+/// with `w` half a second after it.
+fn create_merge_source() -> Memory {
+    const S: u64 = 1_000_000_000;
+    let mut source = Memory::new(1000);
+    let mut add = |name: &str, times: Vec<u64>, v: Vec<i64>| {
+        source.add_gauge(
+            name,
+            Gauge {
+                labels: make_labels(&[("host", "x")]),
+                timestamps: times,
+                values: v.into(),
+                windows: None,
+            },
+        );
+    };
+    add("f", (1000..=1002).map(|s| s * S).collect(), vec![1; 3]);
+    add("e", (1006..=1009).map(|s| s * S).collect(), vec![2; 4]);
+    add("g", (1000..=1009).map(|s| s * S).collect(), vec![100; 10]);
+    add(
+        "v",
+        (1000..=1009).map(|s| s * S).collect(),
+        (0..10).collect(),
+    );
+    add(
+        "w",
+        (1000..=1009).map(|s| s * S + S / 2).collect(),
+        vec![10; 10],
+    );
+    source
+}
+
+/// An `or` of two metrics with the same labels is one series, so a join or a
+/// subquery over it has one series per label set.
+#[test]
+fn or_of_two_metrics_with_the_same_labels_is_one_series() {
+    let grid = QueryOptions::with_rate_mode(RateMode::Grid);
+    let host = labels_of(&[("host", "x")]);
+    // `f` is held to 1003.
+    let ft: Vec<f64> = [1000, 1001, 1002, 1003, 1006, 1007, 1008, 1009]
+        .iter()
+        .map(|t| *t as f64)
+        .collect();
+    for query in ["f or e", "(f or e) * 2", "(f or e) + g", "g + (f or e)"] {
+        let got = set_matrix(create_merge_source(), query, &grid);
+        assert_eq!(got.len(), 1, "{query}: {got:?}");
+        assert_eq!(got[0].0, host, "{query}");
+        assert_eq!(
+            got[0].1.iter().map(|p| p.0).collect::<Vec<_>>(),
+            ft,
+            "{query}"
+        );
+    }
+    let got = set_matrix(create_merge_source(), "(f or e) + g", &grid);
+    assert_eq!(got[0].1[0], (1000.0, 101.0));
+    assert_eq!(got[0].1[4], (1006.0, 102.0));
+    let got = set_matrix(
+        create_merge_source(),
+        "max_over_time((f or e)[1s:1s])",
+        &grid,
+    );
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].0, host);
+}
+
+/// In raw mode `(v > 5)` leaves timing points where it drops `v`'s; `or v`
+/// fills `v`'s values in at them, and a join holds those values as it holds
+/// `v`'s.
+#[test]
+fn a_raw_or_merge_holds_the_points_it_fills_in() {
+    let raw = QueryOptions::with_rate_mode(RateMode::Raw);
+    let points = |q: &str| set_matrix(create_merge_source(), q, &raw);
+    let want = points("v + w");
+    assert!(!want.is_empty());
+    assert_eq!(points("((v > 5) or v) + w"), want);
+}
+
+/// In raw mode, a merged `or` series of two metrics whose sample times
+/// interleave is not held across a point the right side dropped: `(w > 5)`
+/// drops w's 0s.
+#[test]
+fn a_raw_or_merge_of_interleaved_series_does_not_hold_past_a_drop() {
+    const S: u64 = 1_000_000_000;
+    let source = || {
+        let mut source = Memory::new(1000);
+        let mut add = |name: &str, times: Vec<u64>, v: Vec<i64>| {
+            source.add_gauge(
+                name,
+                Gauge {
+                    labels: make_labels(&[("host", "x")]),
+                    timestamps: times,
+                    values: v.into(),
+                    windows: None,
+                },
+            );
+        };
+        add("sv", vec![1000 * S, 1009 * S], vec![0, 0]);
+        add(
+            "w",
+            (1000..=1009).map(|s| s * S + S / 4).collect(),
+            (0..10).map(|i| if i % 2 == 0 { 9 } else { 0 }).collect(),
+        );
+        add(
+            "z",
+            (1000..=1009).map(|s| s * S + 3 * S / 4).collect(),
+            vec![1; 10],
+        );
+        source
+    };
+    let raw = QueryOptions::with_rate_mode(RateMode::Raw);
+    let times = |q: &str| -> Vec<f64> {
+        set_matrix(source(), q, &raw)
+            .into_iter()
+            .flat_map(|(_, points)| points.into_iter().map(|(t, _)| t))
+            .collect()
+    };
+    let merged = times("((sv > 100) or (w > 5)) + z");
+    // w's 9s at 1002.25, 1004.25 and 1006.25 are held to z's next point, and
+    // not across w's 0s a second later.
+    for t in [1002.75, 1004.75, 1006.75] {
+        assert!(merged.contains(&t), "{t}: {merged:?}");
+    }
+    for t in [1003.75, 1005.75, 1007.75] {
+        assert!(!merged.contains(&t), "{t}: {merged:?}");
+    }
+}
+
+/// In raw mode, an `or` of two series present the whole time, sampled at
+/// interleaved times, joins wherever its left series does: `px` each
+/// second, `py` half a second after it and `pz` 0.7 s after it.
+#[test]
+fn a_raw_or_of_interleaved_series_joins_as_its_left_series() {
+    const S: u64 = 1_000_000_000;
+    let source = || {
+        let mut source = Memory::new(1000);
+        for (name, offset) in [("px", 0), ("py", S / 2), ("pz", 7 * S / 10)] {
+            source.add_gauge(
+                name,
+                Gauge {
+                    labels: make_labels(&[("host", "x")]),
+                    timestamps: (1000..=1009).map(|s| s * S + offset).collect(),
+                    values: vec![1; 10].into(),
+                    windows: None,
+                },
+            );
+        }
+        source
+    };
+    let raw = QueryOptions::with_rate_mode(RateMode::Raw);
+    let times = |q: &str| -> Vec<f64> {
+        set_matrix(source(), q, &raw)
+            .into_iter()
+            .flat_map(|(_, points)| points.into_iter().map(|(t, _)| t))
+            .collect()
+    };
+    let want = times("pz and px");
+    assert_eq!(want.len(), 9, "{want:?}");
+    assert_eq!(times("pz and (px or py)"), want);
+    // The merged series has px's values at px's and py's times, so a join of
+    // it has every point a join of px has, and points at py's times.
+    let px = times("px + pz");
+    let merged = times("(px or py) + pz");
+    for t in &px {
+        assert!(merged.contains(t), "{t}: {merged:?}");
+    }
+    for t in merged.iter().filter(|t| !px.contains(t)) {
+        assert_eq!(t.fract(), 0.5, "{t}: {merged:?}");
+    }
+}
+
+/// In raw mode, where both sides of an `or` hold a value, the merged series
+/// has the left one: `a` at 1000 and 1004.5, `b` at 1003 and 1004.
+#[test]
+fn a_raw_or_merge_gives_the_left_value_where_both_have_one() {
+    const S: u64 = 1_000_000_000;
+    let mut source = Memory::new(1000);
+    for (name, times, v) in [
+        ("a", vec![1000 * S, 1004 * S + S / 2], 1),
+        ("b", vec![1003 * S, 1004 * S], 10),
+    ] {
+        source.add_gauge(
+            name,
+            Gauge {
+                labels: make_labels(&[("host", "x")]),
+                timestamps: times,
+                values: vec![v; 2].into(),
+                windows: None,
+            },
+        );
+    }
+    let raw = QueryOptions::with_rate_mode(RateMode::Raw);
+    let got = set_matrix(source, "a or b", &raw);
+    assert_eq!(got.len(), 1, "{got:?}");
+    let at = got[0].1.iter().find(|(t, _)| *t == 1004.5).copied();
+    assert_eq!(at, Some((1004.5, 1.0)), "{got:?}");
+}

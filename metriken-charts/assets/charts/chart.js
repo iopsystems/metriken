@@ -20,7 +20,7 @@ import {
 import globalColorMapper, { COLORS } from './util/colormap.js';
 import { resolveStyle, resolvedStyle } from './metric_types.js';
 import { buildMarkLine, buildRangeSpans, formatDuration, isRangeEvent } from './event_markers.js';
-import { buildFreezeFooterContent, defaultYAxisBounds, minSpanBounds } from './base.js';
+import { buildFreezeFooterContent, defaultYAxisBounds, minSpanBounds, timeRangeMs } from './base.js';
 import { chartHost } from './host.js';
 
 
@@ -345,6 +345,18 @@ export function specTimeAxis(spec) {
     return Array.isArray(spec.data?.[0]) ? spec.data[0] : null;
 }
 
+/**
+ * The extent of a chart's x-axis in epoch milliseconds: `spec.time_range`
+ * when set (base.js `timeRangeMs`), else the first and last of `timeData`
+ * (seconds). Null when neither gives a range.
+ */
+export function axisExtentMs(spec, timeData) {
+    const range = timeRangeMs(spec);
+    if (range) return range;
+    if (!timeData || timeData.length < 2) return null;
+    return [timeData[0] * 1000, timeData[timeData.length - 1] * 1000];
+}
+
 // One chart, drawn with echarts. The page creates the element, then calls
 // mount(element) once, update({ spec, interval }) when the spec changes, and
 // destroy() when the element goes away. ui/chart_view.js wraps this for
@@ -443,7 +455,13 @@ export class Chart {
         // configured, so a spec that gains or drops its total query
         // reconfigures even over the same data.
         const totalChanged = oldSpec.promql_query_total !== this.spec.promql_query_total;
-        if (this.echart && (dataChanged || timeDataChanged || multiSeriesChanged || formatChanged || themeChanged || seriesNamesChanged || familyBandChanged || totalChanged)) {
+        // A refetch over a longer window can return the same data (a
+        // recording that has stopped, inside a run that has not), changing
+        // only the axis `time_range` pins.
+        const oldRange = timeRangeMs(oldSpec);
+        const newRange = timeRangeMs(this.spec);
+        const timeRangeChanged = oldRange?.[0] !== newRange?.[0] || oldRange?.[1] !== newRange?.[1];
+        if (this.echart && (dataChanged || timeDataChanged || multiSeriesChanged || formatChanged || themeChanged || seriesNamesChanged || familyBandChanged || totalChanged || timeRangeChanged)) {
             this._themeVersion = themeVersion;
             this.configureChartByType();
             this._applyEventMarkers({ reconfigured: true });
@@ -619,11 +637,12 @@ export class Chart {
         // The narrowest zoom: five samples at the recording's interval, or
         // at the chart's own point spacing when the interval is unknown. A
         // zoom refetches finer data, so the points drawn are not the limit.
-        if (timeData && timeData.length >= 2) {
+        const extent = axisExtentMs(this.spec, timeData);
+        if (extent && (this.interval > 0 || (timeData && timeData.length >= 2))) {
             const sampleInterval = this.interval > 0
                 ? this.interval
                 : timeData[1] - timeData[0]; // in seconds
-            const totalDuration = timeData[timeData.length - 1] - timeData[0];
+            const totalDuration = (extent[1] - extent[0]) / 1000;
             const minVisibleDuration = sampleInterval * 5;
             // Convert to percentage of total duration
             this.minZoomPercent = Math.max(0.1, (minVisibleDuration / totalDuration) * 100);
@@ -706,9 +725,9 @@ export class Chart {
                 if (!td && Array.isArray(this.spec.data)) {
                     td = this.spec.data[0];
                 }
-                if (td && td.length >= 2) {
-                    const axisMin = td[0] * 1000;
-                    const axisMax = td[td.length - 1] * 1000;
+                const extent = axisExtentMs(this.spec, td);
+                if (extent) {
+                    const [axisMin, axisMax] = extent;
                     const total = axisMax - axisMin;
                     if (total > 0) {
                         start = Math.max(0, Math.min(100, ((startValue - axisMin) / total) * 100));
@@ -889,6 +908,9 @@ export class Chart {
         const format = this.spec.opts.format || {};
         const option = this.echart.getOption();
         const isLog = option?.yAxis?.[0]?.type === 'log';
+        // A percentile chart on a log axis sets its own min and draws values of
+        // 0 or less there (scatter.js, util/log_axis.js).
+        const logMin = isLog ? (this._logAxisMin ?? null) : null;
 
         // When percentile series are pinned, rescale Y to pinned subset only.
         const hasPins = this.pinnedSet && this.pinnedSet.size > 0;
@@ -898,7 +920,7 @@ export class Chart {
         if (this.chartsState.isDefaultZoom() && !(hasPins && labels)) {
             const bounds = defaultYAxisBounds(isLog, format);
             this.echart.setOption({
-                yAxis: { min: bounds.min, max: this._oobAxisMax ?? bounds.max }
+                yAxis: { min: logMin ?? bounds.min, max: this._oobAxisMax ?? bounds.max }
             });
             return;
         }
@@ -912,16 +934,16 @@ export class Chart {
         );
         const zoom = this.chartsState.zoomLevel;
 
+        const [totalMinMs, totalMaxMs] = axisExtentMs(this.spec, refTimeData)
+            ?? [refTimeData[0] * 1000, refTimeData[refTimeData.length - 1] * 1000];
         let visibleMinMs, visibleMaxMs;
         if (!zoom) {
-            visibleMinMs = refTimeData[0] * 1000;
-            visibleMaxMs = refTimeData[refTimeData.length - 1] * 1000;
+            visibleMinMs = totalMinMs;
+            visibleMaxMs = totalMaxMs;
         } else if (zoom.startValue !== undefined && zoom.endValue !== undefined) {
             visibleMinMs = zoom.startValue;
             visibleMaxMs = zoom.endValue;
         } else {
-            const totalMinMs = refTimeData[0] * 1000;
-            const totalMaxMs = refTimeData[refTimeData.length - 1] * 1000;
             const totalRange = totalMaxMs - totalMinMs;
             visibleMinMs = totalMinMs + (zoom.start / 100) * totalRange;
             visibleMaxMs = totalMinMs + (zoom.end / 100) * totalRange;
@@ -947,7 +969,10 @@ export class Chart {
                 const tMs = timeData[i] * 1000;
                 if (tMs < visibleMinMs) continue;
                 if (tMs > visibleMaxMs) break;
-                const y = valueData[i];
+                let y = valueData[i];
+                // On a log axis a value of 0 or less is drawn at the chart's
+                // floor, or not at all when it has none.
+                if (isLog && Number.isFinite(y) && y <= 0) y = logMin ?? NaN;
                 if (Number.isFinite(y) && !(oobFrom != null && y > oobFrom)) {
                     if (y < yMin) yMin = y;
                     if (y > yMax) yMax = y;
@@ -1223,6 +1248,10 @@ export class Chart {
         // or infer from metric type/subtype before data arrives.
         const style = resolvedStyle(this.spec)
             || resolveStyle(this.spec.opts.type, this.spec.opts.subtype);
+
+        // Only the scatter configurators set a log floor; a chart that
+        // switches to another style must not keep the last one.
+        this._logAxisMin = null;
 
         // Clean up heatmap DOM legend bar when switching to a different chart type
         // (e.g. heatmap-mode toggle off). The legend lives inside chart.domNode

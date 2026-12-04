@@ -2759,25 +2759,48 @@ fn a_live_copy_builds_its_encoder_in_the_copys_snapshot() {
     writer.join().unwrap();
 }
 
-/// A V2 snapshot naming counter `x` of sampler `s` once, or twice with
-/// `twice`: two cells for one column in one row, which the encoder cannot
-/// write as a segment.
-fn sampler_snapshot(t: u64, twice: bool) -> metriken_exposition::Snapshot {
-    use metriken_exposition::{Counter, SnapshotV2};
-    let metadata: HashMap<String, String> = [("sampler".to_string(), "s".to_string())].into();
-    let mut counters = vec![Counter::new("x".into(), t, metadata.clone())];
-    if twice {
-        counters.push(Counter::new("x".into(), t + 1, metadata));
-    }
-    Snapshot::V2(SnapshotV2 {
-        systemtime: SystemTime::now(),
+/// A snapshot of one group `s/x` holding counter `x` at `t`, or with
+/// `unencodable` listing it twice in its schema: two cells for one column
+/// in one row, which the encoder cannot write as a segment.
+fn group_snapshot(t: u64, ts: u64, unencodable: bool) -> Snapshot {
+    let desc = MetricDesc {
+        name: "x".to_string(),
+        metadata: [("metric".to_string(), "x".to_string())].into(),
+    };
+    let columns = if unencodable { 2 } else { 1 };
+    let schema = GroupSchema {
+        counters: vec![desc; columns],
+        ..GroupSchema::default()
+    };
+    Snapshot::V3(SnapshotV3 {
+        systemtime: SystemTime::UNIX_EPOCH + Duration::from_nanos(ts),
         duration: Duration::ZERO,
         metadata: HashMap::new(),
-        counters,
-        gauges: Vec::new(),
-        histograms: Vec::new(),
-        gauge_histograms: Vec::new(),
+        groups: vec![GroupSnapshot {
+            name: "s/x".to_string(),
+            schema_hash: schema.hash(),
+            schema: Some(Arc::new(schema)),
+            window: Some(metriken::Window::new(ts - S / 2, ts)),
+            counters: vec![Some(t); columns],
+            gauges: Vec::new(),
+            histograms: Vec::new(),
+            gauge_histograms: Vec::new(),
+            float_counters: Vec::new(),
+            float_gauges: Vec::new(),
+        }],
     })
+}
+
+/// [`group_snapshot`] staged at `ts`.
+fn stage_group(
+    source: &mut SourceRecorder,
+    t: u64,
+    ts: u64,
+    unencodable: bool,
+) -> metriken_storage::writer::Staged {
+    source
+        .stage(&group_snapshot(t, ts, unencodable), ts, 0)
+        .unwrap()
 }
 
 /// `ArchiveWriter::create` or `ArchiveWriter::create_isolated`.
@@ -2819,8 +2842,8 @@ fn record_one_unencodable(
     for t in 1..=6 {
         let ts = BASE + t * S;
         let staged = vec![
-            good.stage(&sampler_snapshot(t, false), ts, 0).unwrap(),
-            bad.stage(&sampler_snapshot(t, true), ts, 0).unwrap(),
+            stage_group(&mut good, t, ts, false),
+            stage_group(&mut bad, t, ts, true),
         ];
         let committed = writer.commit(staged).is_ok();
         let sealed = good.maybe_seal().is_ok() && bad.maybe_seal().is_ok();
@@ -2851,7 +2874,7 @@ fn an_unencodable_stream_fails_only_its_source_in_an_isolated_archive() {
     let (good_id, bad_id) = (good.source_id(), bad.source_id());
     let failed = writer.encode_failures(bad_id);
     assert_eq!(failed.len(), 1, "{failed:?}");
-    assert_eq!(failed[0].stream, "s");
+    assert_eq!(failed[0].stream, "s/x");
     assert!(
         failed[0].error.contains("same length"),
         "{}",
@@ -2865,8 +2888,8 @@ fn an_unencodable_stream_fails_only_its_source_in_an_isolated_archive() {
     let catalog = DendroCatalog::open(&path).unwrap();
     for source in catalog.sources().unwrap() {
         assert!(source.complete, "{:?}", source.labels);
-        let sealed = catalog.segment_span(source.id, "s").unwrap().1;
-        let live = catalog.live_wal_span(source.id, "s").unwrap();
+        let sealed = catalog.segment_span(source.id, "s/x").unwrap().1;
+        let live = catalog.live_wal_span(source.id, "s/x").unwrap();
         let rows = if source.id == good_id { 6 } else { 0 };
         assert_eq!(
             (sealed.rows, live.rows),
@@ -2909,8 +2932,8 @@ fn a_stream_that_sealed_and_then_failed_keeps_its_segments() {
         )
         .unwrap();
     let id = source.source_id();
-    // Ticks 1-4 encode, sealed as two segments; from tick 5 every row names
-    // `x` twice. The archive is held exclusively while it is written, so
+    // Ticks 1-4 encode, sealed as two segments; from tick 5 every row is
+    // unencodable. The archive is held exclusively while it is written, so
     // the segments are checked on a twin that stops after tick 4.
     assert_eq!(
         sealed_through_tick_4(&dir.path().join("twin.dendro")),
@@ -2918,7 +2941,7 @@ fn a_stream_that_sealed_and_then_failed_keeps_its_segments() {
     );
     for t in 1..=8 {
         let ts = BASE + t * S;
-        let staged = source.stage(&sampler_snapshot(t, t >= 5), ts, 0).unwrap();
+        let staged = stage_group(&mut source, t, ts, t >= 5);
         writer.commit(vec![staged]).unwrap();
         source.maybe_seal().unwrap();
         source.sync().unwrap();
@@ -2937,8 +2960,8 @@ fn a_stream_that_sealed_and_then_failed_keeps_its_segments() {
     let sources = catalog.sources().unwrap();
     assert_eq!(sources.len(), 1);
     assert!(sources[0].complete);
-    assert_eq!(catalog.segment_span(id, "s").unwrap().1.rows, 4);
-    assert_eq!(catalog.live_wal_span(id, "s").unwrap().rows, 0);
+    assert_eq!(catalog.segment_span(id, "s/x").unwrap().1.rows, 4);
+    assert_eq!(catalog.live_wal_span(id, "s/x").unwrap().rows, 0);
     let readers =
         ArchiveReader::from_catalog(Box::new(catalog), None, BufferPool::new(64 << 20), None)
             .unwrap();
@@ -2964,7 +2987,7 @@ fn a_stream_that_sealed_and_then_failed_keeps_its_segments() {
 
 /// Records ticks 1-4 of `a_stream_that_sealed_and_then_failed_keeps_its_segments`
 /// into an archive at `path` and closes it unfinalized. Returns the source's sealed
-/// and live row counts of `s`.
+/// and live row counts of `s/x`.
 fn sealed_through_tick_4(path: &Path) -> (u64, u64) {
     let config = WriterConfig {
         seal: SealPolicy {
@@ -2984,7 +3007,7 @@ fn sealed_through_tick_4(path: &Path) -> (u64, u64) {
     let id = source.source_id();
     for t in 1..=4 {
         let ts = BASE + t * S;
-        let staged = source.stage(&sampler_snapshot(t, false), ts, 0).unwrap();
+        let staged = stage_group(&mut source, t, ts, false);
         writer.commit(vec![staged]).unwrap();
         source.maybe_seal().unwrap();
         source.sync().unwrap();
@@ -2993,8 +3016,8 @@ fn sealed_through_tick_4(path: &Path) -> (u64, u64) {
     writer.join().unwrap();
     let catalog = DendroCatalog::open(path).unwrap();
     (
-        catalog.segment_span(id, "s").unwrap().1.rows,
-        catalog.live_wal_span(id, "s").unwrap().rows,
+        catalog.segment_span(id, "s/x").unwrap().1.rows,
+        catalog.live_wal_span(id, "s/x").unwrap().rows,
     )
 }
 

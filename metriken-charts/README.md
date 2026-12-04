@@ -85,6 +85,8 @@ chart.destroy();    // before removing the element
 - `data`, compared by its length and, element by element, its first and last
   entries (for a line chart, the timestamps and the last series);
 - `time_data`, `multiSeries` or `familyBand`;
+- `time_range`, by its start and end;
+- `promql_query_total`;
 - `opts.format` or `series_names`, by identity;
 - the host's theme version.
 
@@ -95,6 +97,11 @@ entries between the first and the last.
 `data` (`[timestamps_s, values...]`), or display-mode data written by
 `applyDisplayToPlot` in `charts/display.js`. `ChartsState` holds zoom shared by
 the charts given the same instance.
+
+A spec may carry `time_range`, `[start, end]` in seconds of its time axis. The
+chart then draws its time axis over that window instead of its data's extent,
+and zoom percentages are fractions of the window. Set it to the window the page
+fetched, including a drill-down's narrower window.
 
 ## Building a spec in Rust
 

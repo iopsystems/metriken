@@ -469,12 +469,20 @@ const zoomLevelToFactor = (zoomLevel, originalRatioOfDataPointsToMax, originalXD
  * @returns {function} renderItem function for echarts
  */
 const createRenderItemFunc = (timeData, factor, nullColor) => {
+    const last = timeData.length - 1;
+    const step = timeData.length > 1 ? timeData[1] - timeData[0] : 1;
     return function (params, api) {
         const x = api.value(0);
         const y = api.value(1);
         const timeIndex = api.value(2);
         const value = api.value(4);
-        const nextX = timeData[timeIndex + factor] * 1000 || Number.MAX_VALUE;
+        // A cell spans to the next drawn timestamp; the last spans the first
+        // raw sample spacing (1 s for one sample), so a time axis pinned past
+        // the data stays blank.
+        const nextS = timeIndex + factor <= last
+            ? timeData[timeIndex + factor]
+            : timeData[last] + step;
+        const nextX = nextS * 1000;
         const start = api.coord([x, y]);
         const end = api.coord([nextX, y]);
         const width = end[0] - start[0] + 1; // +1 pixel to avoid hairline cracks.

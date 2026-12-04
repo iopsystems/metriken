@@ -84,6 +84,38 @@ async fn record(
     }
 }
 
+/// Like [`record`], but records until `ready` accepts an event (named
+/// `what` in the panic when none does within `deadline`) instead of for a
+/// fixed time.
+async fn record_until(
+    detected: Vec<Detected>,
+    probe: Arc<dyn Probe>,
+    configure: impl FnOnce(&mut RecorderConfig),
+    deadline: Duration,
+    what: &str,
+    ready: impl FnMut(&Event) -> bool,
+    stop: Stop,
+) -> Run {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out.dendro");
+    let mut cfg = RecorderConfig::new(&path, INTERVAL);
+    configure(&mut cfg);
+    let (recorder, _ids, mut rx) = Recorder::start(cfg, client(), probe, detected, Vec::new())
+        .await
+        .expect("the recording starts");
+    let mut events = wait_for_event_within(&mut rx, deadline, what, ready).await;
+    let summary = recorder.finish(stop, CancellationToken::new()).await;
+    while let Some(e) = rx.recv().await {
+        events.push(e);
+    }
+    Run {
+        summary,
+        events,
+        path,
+        _dir: dir,
+    }
+}
+
 // ── detection (GO check 3) ─────────────────────────────────────────────
 
 /// A producer serving `/metrics/stream` and nothing else is streamed, with
@@ -471,12 +503,20 @@ async fn a_stream_and_a_scrape_are_recorded_into_one_archive() {
         &NoProbe,
     )
     .await;
-    let run = record(
+    // Both sources have committed the five rows asserted below.
+    let mut done = [false; 2];
+    let run = record_until(
         detected,
         Arc::new(NoProbe),
-        Vec::new(),
         |_| {},
-        Duration::from_millis(1200),
+        EVENT_DEADLINE,
+        "a commit of 5 passes from each of the stream and the scrape",
+        |e| {
+            for (n, flag) in done.iter_mut().enumerate() {
+                *flag |= commit_reaches(e, SourceId(n as u32), 5);
+            }
+            done.iter().all(|d| *d)
+        },
         Stop::Grace(INTERVAL),
     )
     .await;
@@ -1065,7 +1105,10 @@ async fn a_pending_endpoint_is_added_once_it_streams() {
     })
     .await
     .expect("activated within 5 s");
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    wait_for_event(&mut rx, "a commit from the late endpoint", |e| {
+        commit_reaches(e, ids[1], 1)
+    })
+    .await;
     drop(rx);
     recorder
         .finish(Stop::Grace(INTERVAL), CancellationToken::new())
@@ -1105,19 +1148,23 @@ async fn a_pending_endpoint_that_never_answers_does_not_stall_the_ticks() {
             reason: "not yet".into(),
         },
     ];
-    let run = record(
+    // 12 scrapes take about 1.2 s at 100 ms. A tick waiting on detection
+    // gets one per 2 s (the stream handshake timeout), 22 s for 12, so 15 s
+    // fails a stall and leaves a slow runner more than ten times the nominal
+    // time.
+    let run = record_until(
         detected,
         Arc::new(NoProbe),
-        Vec::new(),
         |cfg| cfg.timeout = Duration::from_secs(2),
-        Duration::from_millis(2000),
+        Duration::from_secs(15),
+        "a commit of 12 passes from the scraped endpoint",
+        |e| commit_reaches(e, SourceId(0), 12),
         Stop::Grace(Duration::ZERO),
     )
     .await;
     let summary = run.summary.unwrap();
     assert_eq!(summary.sources[1].state, SourceState::Pending);
     let rows = recordings(&run.path, PROMETHEUS_GROUP)["svc"].rows;
-    // 2 s at 100 ms is 20 ticks; one waiting on detection gets one per 4 s.
     assert!(rows >= 12, "scraped every tick: {rows} rows");
 }
 
@@ -1169,7 +1216,7 @@ async fn cancelling_finish_ends_the_wait_and_finalizes() {
     let detected = detect(&client(), &detect_cfg(), vec![spec(&fake.url)], &NoProbe).await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("cancel.dendro");
-    let (recorder, _ids, rx) = Recorder::start(
+    let (recorder, ids, mut rx) = Recorder::start(
         RecorderConfig::new(&path, INTERVAL),
         client(),
         Arc::new(NoProbe),
@@ -1178,8 +1225,11 @@ async fn cancelling_finish_ends_the_wait_and_finalizes() {
     )
     .await
     .unwrap();
+    wait_for_event(&mut rx, "a commit of the stream", |e| {
+        commit_reaches(e, ids[0], 1)
+    })
+    .await;
     drop(rx);
-    tokio::time::sleep(Duration::from_millis(500)).await;
     let cancel = CancellationToken::new();
     cancel.cancel();
     let started = std::time::Instant::now();
@@ -1436,9 +1486,9 @@ async fn a_local_source_is_recorded_with_its_identity() {
     );
 }
 
-/// A local source whose every pass is a V2 snapshot naming counter `x` of
-/// sampler `dup` twice: two cells for one column in one row, which the
-/// encoder cannot write into a segment.
+/// A local source whose every pass is a snapshot of one group `dup/x`
+/// listing counter `x` twice in its schema: two cells for one column in one
+/// row, which the encoder cannot write into a segment.
 struct Duplicating {
     anchor: u64,
     n: u64,
@@ -1450,27 +1500,42 @@ impl LocalSource for Duplicating {
     }
 
     fn pass(&mut self) -> Option<(metriken_model::Snapshot, Stamp)> {
-        use metriken_model::{Counter, Snapshot, SnapshotV2};
+        use metriken_model::{GroupSchema, GroupSnapshot, MetricDesc, Snapshot, SnapshotV3};
         self.n += 1;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos() as u64;
-        let metadata: std::collections::HashMap<String, String> =
-            [("sampler".to_string(), "dup".to_string())].into();
-        let counters = vec![
-            Counter::new("x".into(), self.n, metadata.clone()),
-            Counter::new("x".into(), self.n + 1, metadata),
-        ];
+        let desc = MetricDesc {
+            name: "x".into(),
+            metadata: [("metric".to_string(), "x".to_string())].into(),
+        };
+        let schema = GroupSchema {
+            counters: vec![desc.clone(), desc],
+            gauges: Vec::new(),
+            histograms: Vec::new(),
+            gauge_histograms: Vec::new(),
+            float_counters: Vec::new(),
+            float_gauges: Vec::new(),
+        };
+        let group = GroupSnapshot {
+            name: "dup/x".to_string(),
+            schema_hash: schema.hash(),
+            schema: Some(Arc::new(schema)),
+            window: Some(metriken_types::Window::new(now - 1000, now)),
+            counters: vec![Some(self.n), Some(self.n + 1)],
+            gauges: Vec::new(),
+            histograms: Vec::new(),
+            gauge_histograms: Vec::new(),
+            float_counters: Vec::new(),
+            float_gauges: Vec::new(),
+        };
         Some((
-            Snapshot::V2(SnapshotV2 {
+            Snapshot::V3(SnapshotV3 {
                 systemtime: std::time::SystemTime::now(),
                 duration: Duration::ZERO,
                 metadata: Default::default(),
-                counters,
-                gauges: Vec::new(),
-                histograms: Vec::new(),
-                gauge_histograms: Vec::new(),
+                groups: vec![group],
             }),
             Stamp {
                 ts: now,
@@ -1557,7 +1622,7 @@ async fn a_source_whose_rows_cannot_be_sealed_stops_and_the_others_record_on() {
     let good = &recordings(&path, "self/latency")["self"];
     assert!(good.rows >= good_passes, "{good:?}");
     assert!(good.complete);
-    let bad = &recordings(&path, "dup")["dup"];
+    let bad = &recordings(&path, "dup/x")["dup"];
     assert_eq!(bad.rows, 0, "the unsealable table is removed: {bad:?}");
     assert!(bad.complete);
     // A reader opens both sources: no row it cannot decode is left.
@@ -1607,7 +1672,7 @@ async fn a_source_whose_rows_cannot_be_sealed_at_finish_is_dropped_there() {
     }
     assert_eq!(reported, [SourceId(1)]);
     assert!(recordings(&path, "self/latency")["self"].complete);
-    assert_eq!(recordings(&path, "dup")["dup"].rows, 0);
+    assert_eq!(recordings(&path, "dup/x")["dup"].rows, 0);
 }
 
 /// The events up to the first `NoneRecording`, then for `after` more, or a
@@ -1704,7 +1769,7 @@ async fn a_recording_whose_every_source_failed_finishes() {
     while let Some(event) = rx.recv().await {
         assert!(!matches!(event, Event::Failed { .. }), "{event:?}");
     }
-    assert!(recordings(&path, "dup")["dup"].complete);
+    assert!(recordings(&path, "dup/x")["dup"].complete);
     assert_eq!(readable(&path), 1);
 }
 
@@ -1741,7 +1806,7 @@ async fn a_recording_whose_only_source_fails_at_finish_finishes() {
         panic!("SourceFailed alone: {seen:?}");
     };
     assert_eq!(*source, SourceId(0));
-    assert!(recordings(&path, "dup")["dup"].complete);
+    assert!(recordings(&path, "dup/x")["dup"].complete);
     assert_eq!(readable(&path), 1);
 }
 
@@ -1787,7 +1852,7 @@ async fn a_failed_source_beside_a_refused_one_leaves_none_recording() {
     let summary = run.summary.unwrap();
     let states: Vec<SourceState> = summary.sources.iter().map(|s| s.state).collect();
     assert_eq!(states, [SourceState::Refused, SourceState::Failed]);
-    assert!(recordings(&run.path, "dup")["dup"].complete);
+    assert!(recordings(&run.path, "dup/x")["dup"].complete);
 }
 
 /// A streamed source refused on reconnect after the other source failed
@@ -2195,7 +2260,7 @@ async fn a_tick_that_overruns_its_interval_does_not_hold_off_finish() {
     }];
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("slow.dendro");
-    let (recorder, _ids, rx) = Recorder::start(
+    let (recorder, ids, mut rx) = Recorder::start(
         RecorderConfig::new(&path, INTERVAL),
         client(),
         Arc::new(NoProbe),
@@ -2204,8 +2269,11 @@ async fn a_tick_that_overruns_its_interval_does_not_hold_off_finish() {
     )
     .await
     .unwrap();
+    wait_for_event(&mut rx, "a commit of the slow exporter", |e| {
+        commit_reaches(e, ids[0], 1)
+    })
+    .await;
     drop(rx);
-    tokio::time::sleep(Duration::from_millis(1500)).await;
     let finished = tokio::time::timeout(
         Duration::from_secs(5),
         recorder.finish(Stop::Grace(Duration::ZERO), CancellationToken::new()),
@@ -2433,7 +2501,7 @@ async fn a_full_channel_then_an_activation_does_not_hold_off_finish() {
 async fn patch_metadata_refuses_the_recorders_keys() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("reserved.dendro");
-    let (recorder, ids, _events) = Recorder::start_local(
+    let (recorder, ids, mut events) = Recorder::start_local(
         RecorderConfig::new(&path, INTERVAL),
         vec![Box::new(Tiny { name: "a" })],
     )
@@ -2451,7 +2519,10 @@ async fn patch_metadata_refuses_the_recorders_keys() {
             other => panic!("{key}: {other:?}"),
         }
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    wait_for_event(&mut events, "a commit from the local source", |e| {
+        commit_reaches(e, ids[0], 1)
+    })
+    .await;
     recorder
         .finish(Stop::Now, CancellationToken::new())
         .await
@@ -3092,7 +3163,7 @@ async fn a_patch_before_the_add_is_written_at_the_add() {
         spec: pending,
         reason: "down".into(),
     }];
-    let (recorder, ids, _events) = Recorder::start(
+    let (recorder, ids, mut events) = Recorder::start(
         RecorderConfig::new(&path, Duration::from_millis(50)),
         client(),
         Arc::new(NoProbe),
@@ -3113,7 +3184,12 @@ async fn a_patch_before_the_add_is_written_at_the_add() {
         .await
         .unwrap();
     fake.set(exporter("up_total"));
-    tokio::time::sleep(Duration::from_millis(1000)).await;
+    // The endpoint is added and has a scrape committed; stopping before that
+    // removes the archive.
+    wait_for_event(&mut events, "a commit from the added endpoint", |e| {
+        commit_reaches(e, ids[0], 1)
+    })
+    .await;
     recorder
         .finish(Stop::Now, CancellationToken::new())
         .await
@@ -3301,13 +3377,16 @@ async fn a_local_sources_events_are_stored_as_given() {
     }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("local-events.dendro");
-    let (recorder, _ids, _events) = Recorder::start_local(
+    let (recorder, ids, mut events) = Recorder::start_local(
         RecorderConfig::new(&path, INTERVAL),
         vec![Box::new(WithEvents(Tiny { name: "a" }))],
     )
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    wait_for_event(&mut events, "a commit from the local source", |e| {
+        commit_reaches(e, ids[0], 1)
+    })
+    .await;
     recorder
         .finish(Stop::Now, CancellationToken::new())
         .await
@@ -3439,7 +3518,24 @@ async fn a_different_producer_after_a_reconnect_starts_a_new_source() {
         changed,
         ("svc".to_string(), "other".to_string(), "other".to_string())
     );
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // Events after the change come from ticks at or after it, so two more
+    // commits put rows of `other` in the archive.
+    let mut after = 0;
+    let seen = wait_for_event(&mut rx, "two commits after the producer change", |e| {
+        after += commit_reaches(e, ids[0], 0) as u32;
+        after == 2
+    })
+    .await;
+    for event in seen {
+        if let Event::Committed {
+            first_ts,
+            passes_total,
+            ..
+        } = event
+        {
+            firsts.push((first_ts, passes_total));
+        }
+    }
     while let Ok(event) = rx.try_recv() {
         if let Event::Committed {
             first_ts,
@@ -3645,7 +3741,7 @@ async fn a_new_metric_name_writes_only_its_help_text() {
     .await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("help.dendro");
-    let (recorder, _ids, _events) = Recorder::start(
+    let (recorder, ids, mut events) = Recorder::start(
         RecorderConfig::new(&path, INTERVAL),
         client(),
         Arc::new(NoProbe),
@@ -3654,7 +3750,12 @@ async fn a_new_metric_name_writes_only_its_help_text() {
     )
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    // The first scrape, of `a_total` alone, is committed before the exporter
+    // changes.
+    wait_for_event(&mut events, "a commit of the first scrape", |e| {
+        commit_reaches(e, ids[0], 1)
+    })
+    .await;
     fake.set(Behaviour {
         prometheus: Some(
             "# HELP a_total Requests served.\n# TYPE a_total counter\na_total 42\n\
@@ -3663,7 +3764,16 @@ async fn a_new_metric_name_writes_only_its_help_text() {
         ),
         ..Behaviour::default()
     });
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    // A commit whose tick started after the change scraped the changed
+    // exporter: a tick stamps its wall time before it scrapes.
+    let set_ns = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    wait_for_event(&mut events, "a commit of the changed exporter", |e| {
+        matches!(e, Event::Committed { source, wall_ns, .. } if *source == ids[0] && *wall_ns > set_ns)
+    })
+    .await;
     recorder
         .finish(Stop::Grace(INTERVAL), CancellationToken::new())
         .await
@@ -3773,7 +3883,7 @@ async fn a_late_scraped_endpoint_is_asked_before_it_is_added() {
         spec: EndpointSpec::new(url).with_label("source", "svc"),
         reason: "down".into(),
     }];
-    let (recorder, _ids, _events) = Recorder::start(
+    let (recorder, ids, mut events) = Recorder::start(
         RecorderConfig::new(&path, Duration::from_millis(50)),
         client(),
         Arc::new(ScrapeProbe),
@@ -3783,7 +3893,12 @@ async fn a_late_scraped_endpoint_is_asked_before_it_is_added() {
     .await
     .unwrap();
     fake.set(exporter("up_total"));
-    tokio::time::sleep(Duration::from_millis(1000)).await;
+    // The endpoint is added and has a scrape committed; stopping before that
+    // removes the archive.
+    wait_for_event(&mut events, "a commit from the added endpoint", |e| {
+        commit_reaches(e, ids[0], 1)
+    })
+    .await;
     recorder
         .finish(Stop::Now, CancellationToken::new())
         .await
@@ -4221,7 +4336,7 @@ async fn a_patch_to_a_failed_source_is_refused() {
         .finish(Stop::Now, CancellationToken::new())
         .await
         .unwrap();
-    assert!(!recordings(&path, "dup")["dup"]
+    assert!(!recordings(&path, "dup/x")["dup"]
         .metadata
         .contains_key("owner"));
     assert_eq!(

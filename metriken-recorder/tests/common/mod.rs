@@ -20,7 +20,8 @@ use metriken_exposition::stream::{
 };
 use metriken_model::wire::{WireNames, WIRE_NAMES};
 use metriken_model::{GroupSchema, GroupSnapshot, MetricDesc};
-use metriken_recorder::{At, Enrich, Probe, StreamAnswer, Verdict};
+use metriken_recorder::{At, Enrich, Event, Probe, SourceId, StreamAnswer, Verdict};
+use tokio::sync::mpsc;
 use url::Url;
 
 /// Names a pre-6.0 rezolus agent served its stream under.
@@ -615,4 +616,51 @@ pub fn recordings(path: &Path, table: &str) -> BTreeMap<String, Recording> {
             )
         })
         .collect()
+}
+
+/// How long [`wait_for_event`] waits. Generous, for a slow CI runner: it
+/// bounds a recorder that never reaches the condition, and a passing run
+/// returns as soon as the event arrives.
+pub const EVENT_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Receive events until `ready` accepts one, and return every event received,
+/// the accepted one last. Panics, naming `what`, when the channel closes or
+/// `deadline` passes first.
+pub async fn wait_for_event_within(
+    rx: &mut mpsc::Receiver<Event>,
+    deadline: Duration,
+    what: &str,
+    mut ready: impl FnMut(&Event) -> bool,
+) -> Vec<Event> {
+    let mut seen = Vec::new();
+    let end = tokio::time::Instant::now() + deadline;
+    loop {
+        match tokio::time::timeout_at(end, rx.recv()).await {
+            Ok(Some(event)) => {
+                let done = ready(&event);
+                seen.push(event);
+                if done {
+                    return seen;
+                }
+            }
+            Ok(None) => panic!("the event channel closed before {what}: {seen:?}"),
+            Err(_) => panic!("no {what} within {deadline:?}: {seen:?}"),
+        }
+    }
+}
+
+/// [`wait_for_event_within`] with [`EVENT_DEADLINE`].
+pub async fn wait_for_event(
+    rx: &mut mpsc::Receiver<Event>,
+    what: &str,
+    ready: impl FnMut(&Event) -> bool,
+) -> Vec<Event> {
+    wait_for_event_within(rx, EVENT_DEADLINE, what, ready).await
+}
+
+/// A commit that included `source`'s passes, at least `passes` of them in
+/// all.
+pub fn commit_reaches(event: &Event, source: SourceId, passes: u64) -> bool {
+    matches!(event, Event::Committed { source: s, passes_total, .. }
+        if *s == source && *passes_total >= passes)
 }

@@ -20,6 +20,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a per-device histogram summed from a BPF map, which `CounterHistogramGroup`
   (incremented one value at a time) cannot hold.
 
+### metriken-query (unreleased)
+
+- **Fixed:** display queries could pick a bucket width that was not a whole
+  multiple of the step, so a 15 s step with a 20 s width put two grid points
+  in every third bucket and widened the min/max envelope periodically. When
+  `(end - start) / budget` exceeds the step, the width is now the smallest
+  multiple of the step at least that, rounded up to the next round width when
+  that is also a multiple of the step. Steps that divide every round width
+  (1 s, 0.5 s, 0.1 s) are unchanged.
+- **Added:** `bucket_width` and `nice_bucket_secs`, re-exported from the
+  crate root.
+- **Added:** the PromQL aggregations `topk(k, v)` and `bottomk(k, v)`, with
+  `by` and `without`. Each step keeps the `k` series of each group with the
+  largest (smallest) value, so over a range a series is present only at the
+  steps where it was selected, and a chart can show more than `k` series in
+  total. The output series keep their labels and `__name__`. NaN is selected
+  after every number; equal values go to the smaller label set. `k` is a
+  number or arithmetic on numbers, and below 1 selects nothing. Over
+  `histogram_quantile` they are not supported yet and return an error.
+  Before, both failed with `aggregation operator not supported`.
+- **Added:** the PromQL aggregations `group`, `stddev`, `stdvar`,
+  `quantile(φ, v)` and `count_values("label", v)`, with `by` and `without`.
+  `stddev` and `stdvar` are the population figures, computed as
+  `stddev_over_time` computes them (Welford's method with compensated sums),
+  so equal values give exactly 0. `quantile` interpolates as
+  `quantile_over_time` does, and a φ outside [0, 1] gives ±Inf. `φ` is a
+  number or arithmetic on numbers. `count_values` labels each value as
+  Prometheus writes it (`2.5`, `+Inf`, `NaN`). Before, each failed with
+  `aggregation operator not supported`.
+- **Added:** the set operators `and`, `or` and `unless`, with `on(...)` and
+  `ignoring(...)` matching. They were refused as unsupported. As in
+  Prometheus they are many-to-many, and `group_left` and `group_right` do
+  not apply. `and` keeps a left point where a matching right series has a
+  value at that step, and `unless` where none does; both keep the left
+  series' labels and name. `or` returns the left series, plus each right
+  series' points at steps where no matching left series has a value, each
+  with its own labels; a right series with the same labels as a left one is
+  merged into it. Unlike Prometheus, `foo or bar` gives series with no
+  `__name__`, and a `foo` and a `bar` series with the same labels are one
+  series. In raw mode a series has a value wherever its last point is held,
+  as for an arithmetic operand. A merged `or` series has its points at the
+  sample times of both sources, as the result of a raw arithmetic join
+  does: at each, the left series' held value, else the right's. With a
+  `histogram_quantile` operand they are not supported yet and return an
+  error.
+
 ### metriken-query 0.52.2
 
 Requires metriken-storage 0.14.2.
@@ -34,27 +80,54 @@ Requires metriken-storage 0.14.2.
   read dendro's stamp with `dendro::archive::sniff` before SQLite opens
   the file, where they asked SQLite for the `application_id` pragma. They
   will recognize a dendro format v6 file (which is not SQLite) once
-  metriken-storage builds against a dendro whose `sniff` reports v6. With
-  dendro 0.8.3 a v6 file reads as not dendro: `is_dendro` returns `false`
-  for it, where it returned an error.
+  metriken-storage builds against a dendro whose `sniff` reports v6.
+  `is_dendro` returns `false` for any file that is not SQLite or is
+  shorter than its 100-byte header (a v6 file included), where it returned
+  an error. `RezDb::open`'s error for a file that is not SQLite changes
+  from `failed to read <path>'s application_id: file is not a database` to
+  `failed to set pragma cache_size: file is not a database`.
 - **Changed:** `ArchiveReader::from_catalog` (and so `open_read_groups`
   and `rez::open_recordings`) reads every table through the catalog the
   archive was opened with. A file's tables used to reopen it once per
   table on its first query and once per catalog question (occupant
   streams, an identity index, `has_row_in`); the `reopen` argument is no
-  longer called. A reader opened by path holds its connection from the
-  open until it is dropped, so `dendro::archive::ArchiveMut::open` of the
-  file is refused as in use while a reader is held, queried or not
-  (before, only after a query). A file renamed over the path after the
-  open is not read: queries answer from the file opened, where they used
-  to fail. Catalog reads of tables queried in parallel take one lock; that
-  cost is not measured.
+  longer called. A file renamed over the path after the open is not read:
+  queries answer from the file opened, where a table first queried after
+  the rename used to fail. Segment fetches and catalog reads of tables
+  queried in parallel take one lock, where each table of a file archive
+  had its own connection; the cost is not measured.
+- **Changed (breaking):** a reader opened by path holds its connection
+  from the open until it is dropped, so
+  `dendro::archive::ArchiveMut::open` of the file is refused as in use
+  while a reader is held, queried or not. Before, it was refused only
+  after a query.
 - **Added:** `catalog::evicted_error` and `catalog::is_evicted`. The
   reader asks a catalog read again, up to three times in all, when it
   fails with an eviction (rows removed by retention after the read's view
   was taken). dendro 0.8.3 reports no eviction as an error; this is for
   dendro's format v6 `Error::Evicted` and for other `Catalog`
   implementations.
+- **Fixed:** a V1/V2 snapshot holding two entries of one name told apart
+  by metadata (`cpu_usage{id="0"}` and `cpu_usage{id="1"}`), staged through
+  `SourceRecorder::stage`, failed to seal with `failed to encode a <sampler>
+  segment: ... all columns in a record batch must have the same length`.
+  `MsgpackToArchive` returned that error on a raw recording from rezolus 5.6
+  to 5.17 holding two external metrics of one kind, as those releases named
+  every external metric `""`. Two entries told apart only by kind (a
+  counter and a gauge both named `x`) sealed, but the second kind's entry
+  was dropped. Each entry of a repeated name is now written to its own
+  column, and every series reads back. Entries told apart only by a key
+  that is not a label (`unit`, `metric_type`, ...) still share one label
+  set, and a query of that series returns an error (`... is two or more
+  stored series with one label set ...`). The first entry of a name keeps
+  the name as its column unless another entry's key took it; a later one is
+  written as `<name>#<n>` and carries the name as `metric` unless its
+  metadata has one. An entry repeating another of its snapshot with the
+  same kind and metadata is recorded once. An entry whose kind or metadata
+  changes during a recording is written to a new column from that row, so
+  its rows carry the new metadata; before, its rows up to the next segment
+  carried the old metadata or, for a change of kind, were dropped. Affects
+  metriken-storage 0.1.0 through 0.14.2; `MsgpackToArchive` since 0.5.0.
 
 ### metriken-storage 0.14.2
 
@@ -192,6 +265,34 @@ Requires dendro 0.8.1, metriken-exposition 0.28.0 and metriken-storage
   a producer whose clock stepped back, is not recorded.
 - **Changed:** a recording discarded because nothing was recorded removes
   its `-lock` file with the archive.
+
+### metriken-charts 0.1.8
+
+- **Added:** `time_range`, `[start, end]` in the seconds of the chart's
+  time axis. A chart whose spec has one draws its time axis over that
+  window instead of over its data's extent, and its zoom percentages, the
+  narrowest zoom and the zoomed y-rescale use the window too. A page sets it
+  when the data may not cover the window it queried, so charts of one window
+  share an axis and the stretches without data are blank at their position.
+  A spec without one draws as before, except that a one-sample entity
+  heatmap draws a 1 s column instead of filling to the plot's right edge.
+
+### metriken-charts 0.1.7
+
+- **Fixed:** a percentile chart on a log y-axis where every value is 0 showed
+  an empty axis of 1 to 10; it now shows "all values are zero" (or "no data"
+  when it holds no value it can draw, or "no positive values to draw on a log
+  axis" when it holds a negative value and no positive one). On a chart that
+  also holds positive values, a value of 0 was left out of the plot (or, with
+  ECharts 5.4 as rezolus bundled before metriken-charts, collapsed the whole
+  axis to 1 to 10). The axis now starts at the power of ten at or below the
+  smallest positive value, and a 0 is drawn there as a clamped point whose
+  tooltip shows 0. Applies to the zoomed-out band view and the
+  native-resolution dots. `null`, `NaN` and `-Infinity` stay gaps. When a
+  log-axis line or multi chart is zoomed, values of 0 or less no longer set
+  the axis minimum, and a zoomed window holding only such values keeps the
+  previous axis. On a zoomed percentile chart they count at the axis floor.
+  Linear-axis charts are unchanged.
 
 ### metriken-charts 0.1.6
 

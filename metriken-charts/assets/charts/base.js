@@ -474,6 +474,50 @@ function sameSeriesShape(chart, option) {
 }
 
 /**
+ * The window a chart draws, in epoch milliseconds, from `spec.time_range`:
+ * `[start, end]` in the seconds of the chart's time axis. Null when the spec
+ * has none or it is not two finite numbers with start before end; the axis
+ * then spans the data.
+ *
+ * A page sets it when the data may not reach the window it queried, as for a
+ * recording that covers part of a run, so that charts of one window share an
+ * axis and missing stretches are blank at their position.
+ */
+export function timeRangeMs(spec) {
+    const r = spec?.time_range;
+    if (!Array.isArray(r) || r.length !== 2) return null;
+    const [start, end] = r;
+    if (typeof start !== 'number' || typeof end !== 'number'
+        || !Number.isFinite(start) || !Number.isFinite(end) || end <= start) return null;
+    return [start * 1000, end * 1000];
+}
+
+// `option` with every time x-axis pinned to `spec.time_range` rather than
+// to the data's extent, and each dataZoom's `minSpan` taken as a percentage
+// of that range (five samples at `interval` seconds, else five of the data's
+// point spacings); `option` itself when the spec has none.
+export function withTimeRange(option, spec, interval) {
+    const range = timeRangeMs(spec);
+    if (!range || !option?.xAxis) return option;
+    const pin = (axis) => (axis && axis.type === 'time'
+        ? { ...axis, min: range[0], max: range[1] }
+        : axis);
+    const xAxis = Array.isArray(option.xAxis) ? option.xAxis.map(pin) : pin(option.xAxis);
+    const pinned = { ...option, xAxis };
+    if (Array.isArray(option.dataZoom)) {
+        const times = spec.time_data || (Array.isArray(spec.data?.[0]) ? spec.data[0] : null);
+        const spacing = interval > 0
+            ? interval
+            : (times && times.length >= 2 ? times[1] - times[0] : null);
+        if (spacing > 0) {
+            const minSpan = Math.max(0.1, (spacing * 5 * 1000 / (range[1] - range[0])) * 100);
+            pinned.dataZoom = option.dataZoom.map((dz) => ({ ...dz, minSpan }));
+        }
+    }
+    return pinned;
+}
+
+/**
  * Apply a chart option with notMerge and re-enable drag-to-zoom.
  *
  * setOption({notMerge:true}) wipes the dataZoom component and the
@@ -489,6 +533,7 @@ function sameSeriesShape(chart, option) {
  */
 export function applyChartOption(chart, option) {
     chart.domNode.classList.remove('no-data');
+    option = withTimeRange(option, chart.spec, chart.interval);
     // Zoom drill-down refine: while a drill-down refetch is in flight
     // (chartsState._zoomRefine), swap in the refetched window's data via a MERGE
     // update so the echart isn't torn down and rebuilt — the chart sharpens in
