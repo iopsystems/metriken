@@ -7823,6 +7823,24 @@ fn vector_and_time_have_a_point_at_every_step() {
     want.extend(each_step(1004, 1007, 30.0));
     want.extend(each_step(1008, 1009, 0.0));
     assert_eq!(one_series("c or vector(0)"), want);
+    // Against labelled series, vector(0)'s empty label set matches none of
+    // them, so `or` adds it at every step beside them and fills no series'
+    // gaps: b{host="x"}, sampled at 1003 to 1005 and held a step, has
+    // points at 1003 to 1006, and b{host="z"} at 1000 to 1003.
+    let b = |host: &str| {
+        vec![
+            ("host".to_string(), host.to_string()),
+            ("kind".to_string(), "q".to_string()),
+        ]
+    };
+    assert_eq!(
+        scalar_query("b or vector(0)"),
+        vec![
+            (vec![], each_step(1000, 1009, 0.0)),
+            (b("x"), each_step(1003, 1006, 10.0)),
+            (b("z"), each_step(1000, 1003, 20.0)),
+        ]
+    );
     // On a grid of explicit evaluation timestamps, at those.
     let engine = QueryEngine::new(Arc::new(create_scalar_source()));
     let points: Arc<[u64]> = [1001, 1004, 1008]
@@ -7875,12 +7893,41 @@ fn absent_is_one_where_the_vector_has_no_point() {
             each_step(1000, 1009, 1.0)
         )]
     );
-    // A metric the source does not hold is still an error.
+    // A metric the source does not hold has no series: 1 at every step.
+    assert_eq!(
+        scalar_query("absent(nope)"),
+        vec![(vec![], each_step(1000, 1009, 1.0))]
+    );
+    assert_eq!(
+        scalar_query(r#"absent(nope{job="a"})"#),
+        vec![(
+            vec![("job".to_string(), "a".to_string())],
+            each_step(1000, 1009, 1.0)
+        )]
+    );
+    assert_eq!(
+        scalar_query("absent(sum(nope))"),
+        vec![(vec![], each_step(1000, 1009, 1.0))]
+    );
+    assert_eq!(
+        scalar_query_in("absent(nope)", RateMode::Raw),
+        vec![(vec![], each_step(1000, 1009, 1.0))]
+    );
+    // Combined with a held metric, that 1 is an ordinary operand.
+    assert_eq!(
+        scalar_query(r#"a * on() group_left absent(nope)"#),
+        scalar_query("a * 1")
+    );
+    // Outside absent, the missing metric is still an error.
     let engine = QueryEngine::new(Arc::new(create_scalar_source()));
-    match engine.query_range("absent(nope)", 1000.0, 1009.0, 1.0) {
-        Err(QueryError::MetricNotFound(name)) => assert_eq!(name, "nope"),
-        other => panic!("absent(nope): {other:?}"),
+    for query in ["nope", "vector(1) + nope", "nope or vector(0)"] {
+        match engine.query_range(query, 1000.0, 1009.0, 1.0) {
+            Err(QueryError::MetricNotFound(name)) => assert_eq!(name, "nope"),
+            other => panic!("{query}: {other:?}"),
+        }
     }
+    // absent(nope) reads no column.
+    assert!(engine.columns("absent(nope)").unwrap().is_empty());
     // In raw mode d's points are its samples, and a step is absent when no
     // sample is held there: a sample is held for the gap from the one before
     // it (1 s), as in a join, so 1004 and 1005, after the sample at 1002.
@@ -7961,6 +8008,52 @@ fn raw_scalar_is_nan_from_where_its_argument_has_no_value() {
         raw_from("absent(f > 5)", 1000.5),
         vec![(1002.5, 1.0), (1003.5, 1.0), (1004.5, 1.0)]
     );
+}
+
+#[test]
+fn raw_scalar_holds_its_points_as_an_aggregation_join_does() {
+    // A gauge g without labels, 7 at 1000, 1001, 1002, 1010 and 1013. Its
+    // sample at 1013 follows one at 1010, so in raw mode it is held from
+    // 1010; an evaluation time where g has no held value must not start a
+    // NaN point that the hold is measured from.
+    let mut source = Memory::new(1000);
+    let ts: Vec<u64> = [1000, 1001, 1002, 1010, 1013]
+        .iter()
+        .map(|s| s * 1_000_000_000)
+        .collect();
+    source.add_gauge(
+        "g",
+        Gauge {
+            labels: make_labels(&[]),
+            values: vec![7; ts.len()].into(),
+            timestamps: ts,
+            windows: None,
+        },
+    );
+    let engine = QueryEngine::new(Arc::new(source));
+    let run = |query: &str| -> Vec<(f64, f64)> {
+        let QueryResult::Matrix { result, .. } = engine
+            .query_range_opts(
+                query,
+                1000.0,
+                1013.0,
+                1.0,
+                &QueryOptions::with_rate_mode(RateMode::Raw),
+            )
+            .unwrap_or_else(|e| panic!("{query}: {e}"))
+        else {
+            panic!("{query}: not a matrix");
+        };
+        assert!(result.len() <= 1, "{query}: {result:?}");
+        result
+            .into_iter()
+            .flat_map(|s| s.values)
+            .filter(|(_, v)| !v.is_nan())
+            .collect()
+    };
+    let joined = run("vector(1) * on() group_left sum(g)");
+    assert!(joined.contains(&(1012.0, 7.0)), "{joined:?}");
+    assert_eq!(run("vector(1) * scalar(g)"), joined);
 }
 
 #[test]

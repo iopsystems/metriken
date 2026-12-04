@@ -17,7 +17,7 @@ mod selection;
 pub(crate) use columns::Selector;
 pub use columns::{referenced_metrics, selector_filter};
 #[cfg(feature = "archive")]
-pub(crate) use columns::{repeated_matcher, selectors};
+pub(crate) use columns::{repeated_matcher, selectors, selectors_outside_absent};
 pub(crate) use selection::Selection;
 pub(crate) mod streaming;
 
