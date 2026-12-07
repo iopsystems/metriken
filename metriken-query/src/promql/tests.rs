@@ -8930,12 +8930,16 @@ fn histogram_quantile_refuses_offset_and_at() {
 
 /// Near 1.7e9 s, `t as f64 / 1e9` is not `float64(ms) / 1000` for about a
 /// quarter of millisecond times. `g` and `h` are sampled every millisecond
-/// from `MS_EPOCH` ms for 1.1 s.
+/// from `MS_EPOCH` ms, `MS_SAMPLES` times; the last sample's time is one of
+/// those.
 const MS_EPOCH: u64 = 1_700_000_000_000;
+const MS_SAMPLES: u64 = 1_099;
 
 fn ms_grid_source() -> Memory {
     let mut source = Memory::new(1);
-    let ts: Vec<u64> = (0..1_100).map(|k| (MS_EPOCH + k) * 1_000_000).collect();
+    let ts: Vec<u64> = (0..MS_SAMPLES)
+        .map(|k| (MS_EPOCH + k) * 1_000_000)
+        .collect();
     source.add_gauge(
         "g",
         Gauge {
@@ -9033,7 +9037,44 @@ fn an_instant_query_at_a_samples_millisecond_reads_it() {
         };
         assert_eq!(result.len(), 1, "{k}");
         assert_eq!(result[0].value, (t, 0.0), "at {MS_EPOCH} + {k} ms");
+        let QueryResult::Scalar { result, .. } = engine.query("time()", Some(t)).unwrap() else {
+            panic!("not a scalar");
+        };
+        assert_eq!(result, (t, t), "time() at {MS_EPOCH} + {k} ms");
     }
+}
+
+/// An instant query with no time is at the last sample, and `time_range`
+/// ends there, both as `float64(ms) / 1000`.
+#[test]
+fn the_last_sample_time_is_prometheus_seconds() {
+    let last_ms = MS_EPOCH + MS_SAMPLES - 1;
+    let want = last_ms as f64 / 1e3;
+    assert_ne!(
+        (last_ms * 1_000_000) as f64 / 1e9,
+        want,
+        "the fixture reproduces the rounding"
+    );
+    let engine = QueryEngine::new(Arc::new(ms_grid_source()));
+    let QueryResult::Scalar { result, .. } = engine.query("time()", None).unwrap() else {
+        panic!("not a scalar");
+    };
+    assert_eq!(result, (want, want));
+
+    let store = crate::MemoryStore::builder().build();
+    let ts: Vec<u64> = (0..MS_SAMPLES)
+        .map(|k| (MS_EPOCH + k) * 1_000_000)
+        .collect();
+    store
+        .insert_gauge_series(
+            "g",
+            Labels::default(),
+            ts,
+            vec![1; MS_SAMPLES as usize],
+            None,
+        )
+        .unwrap();
+    assert_eq!(store.time_range(), Some((MS_EPOCH as f64 / 1e3, want)));
 }
 
 /// The display path converts a point's time the same way: undecimated, every
