@@ -9161,11 +9161,7 @@ fn a_subquery_of_a_histogram_quantile_reads_each_millisecond() {
         direct.iter().map(|(_, v)| v.to_bits()).collect();
     assert!(distinct.len() > 1, "the median does not move: {direct:?}");
     assert_eq!(sub.len(), direct.len());
-    let differ: Vec<_> = direct
-        .iter()
-        .zip(&sub)
-        .filter(|(d, s)| d != s)
-        .collect();
+    let differ: Vec<_> = direct.iter().zip(&sub).filter(|(d, s)| d != s).collect();
     assert!(
         differ.is_empty(),
         "{} of {} differ, first {:?}",
