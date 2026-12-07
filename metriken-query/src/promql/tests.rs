@@ -8708,6 +8708,18 @@ fn instant_vector_functions_over_histogram_quantile() {
             .collect::<Vec<_>>(),
         ["0a", "1b", "0b", "1a"]
     );
+    // timestamp() over rows on whole seconds, at 1008.5: the row at 1008.
+    let QueryResult::Vector { result, .. } = engine
+        .query(
+            r#"timestamp(histogram_quantile(0.5, lat{cpu="0",dev="a"}))"#,
+            Some(1008.5),
+        )
+        .unwrap()
+    else {
+        panic!("timestamp: not a vector");
+    };
+    assert_eq!(result.len(), 1, "{result:?}");
+    assert_eq!(result[0].value.1, 1008.0, "{result:?}");
     // label_join keeps `quantile` and the other labels.
     let got = quantile_range(
         &engine,
@@ -8737,6 +8749,140 @@ fn instant_vector_functions_over_histogram_quantile() {
         let expect = if s.metric["cpu"] == "0" { 2.0 } else { 5.0 };
         assert!(s.values.iter().all(|(_, v)| *v == expect), "{s:?}");
     }
+}
+
+/// `h`: a histogram observing value 1 ten times a second, and `g`: a gauge
+/// of 2, both with rows 0.3 s past each second from 1000.3 s to 1010.3 s,
+/// off the grid of a query stepped on whole seconds.
+fn off_grid_quantile_source() -> Memory {
+    let mut source = Memory::new(1000);
+    let ts: Vec<u64> = (0u64..=10)
+        .map(|s| (1000 + s) * 1_000_000_000 + 300_000_000)
+        .collect();
+    source.add_histogram(
+        "h",
+        Histogram {
+            labels: make_labels(&[("a", "x")]),
+            config: ::histogram::Config::new(4, 16).unwrap(),
+            timestamps: ts.clone(),
+            snapshots: (0u64..=10)
+                .map(|t| hist_snap_buckets(&[(1, 10)], t))
+                .collect(),
+        },
+    );
+    source.add_gauge(
+        "g",
+        Gauge {
+            labels: Labels::default(),
+            timestamps: ts,
+            values: vec![2; 11].into(),
+            windows: None,
+        },
+    );
+    source
+}
+
+/// A function of `histogram_quantile` keeps the quantile's points at the
+/// histogram's row times, so, like `histogram_quantile` itself, it is
+/// refused in a binary operation with a vector and in an aggregation, which
+/// would line its off-grid points up against grid times. Against a scalar
+/// it still applies.
+#[test]
+fn a_function_of_histogram_quantile_stays_out_of_joins_and_aggregations() {
+    let engine = QueryEngine::new(Arc::new(off_grid_quantile_source()));
+    let refused = |q: &str, want: &str| {
+        for result in [
+            engine.query_range(q, 1002.0, 1008.0, 1.0),
+            engine.query(q, Some(1008.0)),
+            engine.query(q, Some(1008.3)),
+        ] {
+            match result {
+                Err(e) => assert!(e.to_string().contains(want), "{q}: {e}"),
+                Ok(r) => panic!("{q}: answered {r:?}"),
+            }
+        }
+    };
+    let binary = "binary op against a histogram_quantile result not supported";
+    refused(
+        "abs(histogram_quantile(0.5, h)) + on() group_left g",
+        binary,
+    );
+    refused(
+        r#"label_join(histogram_quantile(0.5, h), "j", "-", "quantile") + on() group_left g"#,
+        binary,
+    );
+    refused("timestamp(histogram_quantile(0.5, h)) - time()", binary);
+    refused(
+        "sum(abs(histogram_quantile(0.5, h)) or abs(g))",
+        "set operator against a histogram_quantile result not supported",
+    );
+    refused(
+        "sum(abs(histogram_quantile(0.5, h)))",
+        "aggregation requires a series-typed inner expression",
+    );
+
+    // p50 of value 1 observed ten times a second is 1, at each row time.
+    let rows: Vec<f64> = (2..=8).map(|s| 1000.3 + s as f64).collect();
+    let got = quantile_range(&engine, "round(histogram_quantile(0.5, h), 0.001)");
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(
+        !got[0].metric.contains_key("__name__"),
+        "{:?}",
+        got[0].metric
+    );
+    let times: Vec<f64> = got[0].values.iter().map(|(t, _)| *t).collect();
+    let hq_times: Vec<f64> = quantile_range(&engine, "histogram_quantile(0.5, h)")[0]
+        .values
+        .iter()
+        .map(|(t, _)| *t)
+        .collect();
+    assert_eq!(times, hq_times);
+    assert!(
+        times.iter().zip(&rows).all(|(a, b)| (a - b).abs() < 1e-6),
+        "{times:?}"
+    );
+    assert!(got[0].values.iter().all(|(_, v)| *v == 1.0), "{got:?}");
+    let got = quantile_range(&engine, "round(histogram_quantile(0.5, h)) * 2");
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].values.iter().all(|(_, v)| *v == 2.0), "{got:?}");
+    let got = quantile_range(
+        &engine,
+        r#"label_join(histogram_quantile(0.5, h), "j", "-", "quantile") * 3"#,
+    );
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(
+        got[0].metric.get("j").map(String::as_str),
+        Some("0.5"),
+        "{:?}",
+        got[0].metric
+    );
+    assert!(got[0].values.iter().all(|(_, v)| *v == 3.0), "{got:?}");
+    // timestamp() gives the time of the row the quantile came from.
+    let QueryResult::Vector { result, .. } = engine
+        .query("timestamp(histogram_quantile(0.5, h))", Some(1008.5))
+        .unwrap()
+    else {
+        panic!("timestamp: not a vector");
+    };
+    assert_eq!(result.len(), 1, "{result:?}");
+    assert!((result[0].value.1 - 1008.3).abs() < 1e-6, "{result:?}");
+}
+
+/// `label_join` over `histogram_quantile` keeps its bands and intervals.
+#[test]
+fn label_join_over_histogram_quantile_keeps_bands() {
+    let engine = QueryEngine::new(Arc::new(quantile_sum_source()));
+    let hq = quantile_range(&engine, r#"histogram_quantile(0.5, lat{cpu="0",dev="a"})"#);
+    let joined = quantile_range(
+        &engine,
+        r#"label_join(histogram_quantile(0.5, lat{cpu="0",dev="a"}), "x", "-")"#,
+    );
+    assert_eq!(hq.len(), 1);
+    assert_eq!(joined.len(), 1);
+    assert!(hq[0].bands.is_some(), "{hq:?}");
+    assert_eq!(joined[0].values, hq[0].values);
+    assert_eq!(joined[0].intervals, hq[0].intervals);
+    assert_eq!(joined[0].bands, hq[0].bands);
 }
 
 /// A native histogram holds its buckets in each series and no series has an

@@ -1000,7 +1000,9 @@ fn held_somewhere(source: &dyn DataSource, name: &str) -> Result<(), QueryError>
 /// * `Materialized` — pre-collected `MatrixSample`s for shapes whose
 ///   streaming output doesn't fit `SeriesSet` cleanly (currently
 ///   only `histogram_quantile`, whose pipeline goes through the
-///   hand-rolled per-tick loop in `streaming::histogram::quantiles`).
+///   hand-rolled per-tick loop in `streaming::histogram::quantiles`, and
+///   the instant-vector functions and `label_join` over it). Its points are
+///   at the histogram's row times, not on the query's grid.
 enum Built<'a> {
     Series {
         series: SeriesSet<'a>,
@@ -1020,13 +1022,13 @@ enum Built<'a> {
     },
 }
 
-/// A materialized result (`histogram_quantile`) as a series-typed value, for
-/// the functions that take a series: each sample's points keep their times,
-/// values, bands and interpolated flags, and its labels (the `quantile` label
-/// included) minus `__name__`. The name goes to the error path, so a query
-/// that finds nothing still reports a metric that exists nowhere.
-fn materialized_to_series<'a>(result: Vec<MatrixSample>, name: String) -> Built<'a> {
-    let series = result
+/// A materialized result's samples (`histogram_quantile`) as series: each
+/// sample's points keep their times, values, bands and interpolated flags,
+/// and its labels (the `quantile` label included) minus `__name__`. The
+/// points are at the sample's own times (a histogram's row times), not on
+/// the query's grid.
+fn materialized_to_series<'a>(result: Vec<MatrixSample>) -> SeriesSet<'a> {
+    result
         .into_iter()
         .map(|m| {
             let labels = crate::labels::Labels {
@@ -1055,23 +1057,49 @@ fn materialized_to_series<'a>(result: Vec<MatrixSample>, name: String) -> Built<
                 .collect();
             LabeledSeries::new(labels, points.into_iter())
         })
-        .collect();
-    Built::Series {
-        series,
-        metric_name: None,
-        metric_name_for_error: Some(name),
-    }
+        .collect()
 }
 
-/// `build`, with a materialized result converted by [`materialized_to_series`].
-fn build_as_series<'a, 'expr>(ctx: &'a Ctx<'a>, expr: &'expr Expr) -> Result<Built<'a>, QueryError>
+/// `build`, with a materialized result converted by
+/// [`materialized_to_series`] (its name kept for the error path, so a query
+/// that finds nothing still reports a metric that exists nowhere). The
+/// second value is that name when the result was materialized: the caller
+/// applies its function to the series and returns the output through
+/// [`rematerialize`], so the off-grid points stay out of joins and
+/// aggregations.
+fn build_as_series<'a, 'expr>(
+    ctx: &'a Ctx<'a>,
+    expr: &'expr Expr,
+) -> Result<(Built<'a>, Option<String>), QueryError>
 where
     'expr: 'a,
 {
     Ok(match build(ctx, expr)? {
-        Built::Materialized { result, name } => materialized_to_series(result, name),
-        other => other,
+        Built::Materialized { result, name } => (
+            Built::Series {
+                series: materialized_to_series(result),
+                metric_name: None,
+                metric_name_for_error: Some(name.clone()),
+            },
+            Some(name),
+        ),
+        other => (other, None),
     })
+}
+
+/// `built` collected back into a [`Built::Materialized`] named `name`, when
+/// [`build_as_series`] converted the argument it was computed from;
+/// otherwise unchanged. The output has no `__name__`. A binary operator or an
+/// aggregation over it is then refused, as over `histogram_quantile` itself,
+/// and an operator against a scalar still applies.
+fn rematerialize(built: Built<'_>, name: Option<String>) -> Built<'_> {
+    match (built, name) {
+        (Built::Series { series, .. }, Some(name)) => Built::Materialized {
+            result: collect_to_matrix(series, None),
+            name,
+        },
+        (built, _) => built,
+    }
 }
 
 fn build<'a, 'expr>(ctx: &'a Ctx<'a>, expr: &'expr Expr) -> Result<Built<'a>, QueryError>
@@ -1834,7 +1862,15 @@ impl InstantFn {
 /// Over a bare selector in grid mode that is the sample's time, which can
 /// precede the step; otherwise it is the point's own time, which is the
 /// step's (the time of a sample, in raw mode). A selector read per process
-/// group ([`SourceGroups`]) gives the point's time too.
+/// group ([`SourceGroups`]) gives the point's time too. Over
+/// `histogram_quantile` it is the time of the histogram row the quantile
+/// came from (1008.0 for an instant query at 1008.5 over rows on whole
+/// seconds).
+///
+/// Over `histogram_quantile` the result has no name and its points stay at
+/// the histogram's row times; it is returned as a materialized value
+/// ([`rematerialize`]), so a binary operator against a vector or an
+/// aggregation over it is refused, as over `histogram_quantile` itself.
 ///
 /// `sort` and `sort_desc` order the series of an instant query
 /// ([`QueryOptions::instant`]) by their last value, ascending or
@@ -1875,9 +1911,9 @@ where
         }
         a
     };
-    let built = match (f, arg) {
+    let (built, materialized) = match (f, arg) {
         (InstantFn::Timestamp, Expr::VectorSelector(sel)) => {
-            build_vector_selector_with(ctx, sel, true)?
+            (build_vector_selector_with(ctx, sel, true)?, None)
         }
         _ => build_as_series(ctx, arg)?,
     };
@@ -1891,13 +1927,29 @@ where
             "{name} requires a series-typed vector argument"
         )));
     };
+    Ok(rematerialize(
+        apply_instant_fn(ctx, f, arg, series, metric_name, metric_name_for_error),
+        materialized,
+    ))
+}
+
+/// [`build_instant_fn`]'s function `f` applied to the series of its
+/// argument `arg`.
+fn apply_instant_fn<'a>(
+    ctx: &'a Ctx<'a>,
+    f: InstantFn,
+    arg: &Expr,
+    series: SeriesSet<'a>,
+    metric_name: Option<&'a str>,
+    metric_name_for_error: Option<String>,
+) -> Built<'a> {
     if let InstantFn::Sort { descending } = f {
         if !ctx.instant {
-            return Ok(Built::Series {
+            return Built::Series {
                 series,
                 metric_name,
                 metric_name_for_error,
-            });
+            };
         }
         let mut keyed: Vec<(f64, LabeledSeries<'a>)> = series
             .into_iter()
@@ -1918,18 +1970,18 @@ where
             (false, false) if descending => b.partial_cmp(a).unwrap(),
             (false, false) => a.partial_cmp(b).unwrap(),
         });
-        return Ok(Built::Series {
+        return Built::Series {
             series: keyed.into_iter().map(|(_, ls)| ls).collect(),
             metric_name,
             metric_name_for_error,
-        });
+        };
     }
     if matches!(f, InstantFn::Clamp(min, max) if min > max) {
-        return Ok(Built::Series {
+        return Built::Series {
             series: Vec::new(),
             metric_name: None,
             metric_name_for_error,
-        });
+        };
     }
     // Over a selector not read per process group the values are already the
     // samples' times; elsewhere the point's own time is the answer.
@@ -1953,17 +2005,19 @@ where
             LabeledSeries::new(ls.labels, iter)
         })
         .collect();
-    Ok(Built::Series {
+    Built::Series {
         series,
         metric_name: None,
         metric_name_for_error,
-    })
+    }
 }
 
 /// `label_join(v, dst, separator, src...)`: each series of `v` gets `dst`
 /// set to the values of the `src` labels (`""` for one it lacks) joined by
 /// `separator`, or removed where that is `""`. With no `src` that is `""`.
-/// Values, bands and the metric name are untouched. Two series left with
+/// Values, bands and the metric name are untouched, except over
+/// `histogram_quantile`, whose result loses `__name__` and stays a
+/// materialized value ([`rematerialize`]). Two series left with
 /// one label set are an error, as for [`build_label_replace`], and `dst` or
 /// a `src` naming `__name__` is not supported.
 fn build_label_join<'a, 'expr>(
@@ -2011,11 +2065,14 @@ where
             "label_join reading or writing __name__ is not supported".to_string(),
         ));
     }
-    let Built::Series {
-        series,
-        metric_name,
-        metric_name_for_error,
-    } = build_as_series(ctx, &args[0])?
+    let (
+        Built::Series {
+            series,
+            metric_name,
+            metric_name_for_error,
+        },
+        materialized,
+    ) = build_as_series(ctx, &args[0])?
     else {
         return Err(QueryError::Unsupported(
             "label_join requires a series-typed first argument".to_string(),
@@ -2047,11 +2104,14 @@ where
             braces(&labels.inner)
         ))
     })?;
-    Ok(Built::Series {
-        series,
-        metric_name,
-        metric_name_for_error,
-    })
+    Ok(rematerialize(
+        Built::Series {
+            series,
+            metric_name,
+            metric_name_for_error,
+        },
+        materialized,
+    ))
 }
 
 /// The most inner points one series of a subquery may have.
@@ -2158,21 +2218,11 @@ where
                     (ls.labels, ts, vs, fs)
                 })
                 .collect(),
-            Built::Materialized { result, name } => result
+            Built::Materialized { result, name } => materialized_to_series(result)
                 .into_iter()
-                .map(|m| {
-                    let labels = crate::labels::Labels {
-                        inner: m
-                            .metric
-                            .into_iter()
-                            .filter(|(k, _)| k != "__name__")
-                            .collect(),
-                    };
-                    let rows: Vec<(u64, f64)> = m
-                        .values
-                        .iter()
-                        .map(|&(t, v)| ((t * 1e9).round() as u64, v))
-                        .collect();
+                .map(|ls| {
+                    let labels = ls.labels;
+                    let rows: Vec<(u64, f64)> = ls.iter.map(|p| (p.t, p.v)).collect();
                     let lone = (ctx
                         .source
                         .histogram_interval(&name)

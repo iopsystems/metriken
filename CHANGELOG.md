@@ -24,9 +24,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Fixed:** `round`, `clamp`, the other math functions, `sort`, `sort_desc`,
   `timestamp` and `label_join` over `histogram_quantile(...)`, alone or over
-  `sum` and `sum by`, failed with "requires a series-typed vector argument".
-  They now apply to each quantile series, and `label_join` keeps the
-  `quantile` label.
+  `sum` and `sum by`, failed with "requires a series-typed vector argument"
+  in metriken-query 0.53.0 and earlier. They now apply to each quantile
+  series. The result has no `__name__`; `label_join` keeps the `quantile`
+  label and the bands. Its points stay at the histogram's row times, so
+  `timestamp(histogram_quantile(...))` is the row's time (1008.0 for an
+  instant query at 1008.5 over rows on whole seconds), and, as for
+  `histogram_quantile` itself, a binary operator against a vector or an
+  aggregation over the result is refused; one against a scalar applies.
 - **Added:** `histogram_quantile(q, sum(h))`, `histogram_quantile(q, sum by
   (...) (h))` and `sum without (...)`, for counting and gauge histograms.
   Each failed with "second argument must be a metric name". The quantile is
