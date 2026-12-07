@@ -41,7 +41,7 @@ pub(crate) fn secs(ns: u64) -> f64 {
 ///
 /// Prometheus parses a query time to the millisecond. `t * 1e9` would not
 /// recover it: near 1.7e9 s an `f64` is spaced about 238 ns apart, so
-/// `1700000000.001` parsed and scaled comes to about 73 ns before the
+/// `1700000000.001` parsed and scaled comes to 64 ns before the
 /// millisecond, and a sample at that millisecond is not read. A time that is
 /// not a millisecond keeps nanosecond precision.
 pub(crate) fn nanos(t: f64) -> u64 {

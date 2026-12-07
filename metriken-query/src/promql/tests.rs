@@ -9004,6 +9004,8 @@ fn timestamp_minus_time_is_zero_on_a_millisecond_grid() {
         for q in [
             "histogram_quantile(0.5, sum(h))",
             "histogram_quantile(0.5, h)",
+            "histogram_mean(h)",
+            "histogram_irate(h)",
         ] {
             let values = range(q);
             assert!(values.len() >= 1_000, "{q} {mode:?}: {}", values.len());
@@ -9031,5 +9033,33 @@ fn an_instant_query_at_a_samples_millisecond_reads_it() {
         };
         assert_eq!(result.len(), 1, "{k}");
         assert_eq!(result[0].value, (t, 0.0), "at {MS_EPOCH} + {k} ms");
+    }
+}
+
+/// The display path converts a point's time the same way: undecimated, every
+/// point is at `float64(ms) / 1000` for a millisecond.
+#[test]
+fn display_points_are_on_a_millisecond_grid() {
+    let engine = QueryEngine::new(Arc::new(ms_grid_source()));
+    let start = (MS_EPOCH + 50) as f64 / 1e3;
+    let end = (MS_EPOCH + 1_050) as f64 / 1e3;
+    let display = crate::DisplayOptions {
+        budget: 0,
+        ..Default::default()
+    };
+    for q in ["g", "sum(g)", "histogram_quantile(0.5, h)"] {
+        let result = engine
+            .query_range_display_opts(q, start, end, 0.001, &display, &QueryOptions::default())
+            .unwrap_or_else(|e| panic!("{q}: {e}"));
+        let crate::DisplayResult::Series { result, .. } = result else {
+            panic!("{q}: not series");
+        };
+        assert_eq!(result.len(), 1, "{q}");
+        let points = &result[0].points;
+        assert!(points.len() >= 1_000, "{q}: {}", points.len());
+        for p in points {
+            let ms = (p.t * 1e3).round();
+            assert_eq!(p.t, ms / 1e3, "{q}: {} is not float64(ms) / 1000", p.t);
+        }
     }
 }
