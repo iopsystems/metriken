@@ -46,9 +46,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `float64(ms) / 1000`, so `timestamp(v) - time()` is 0 at every point.
 - **Fixed:** in metriken-query 0.52.2 and earlier, an instant query at a
   sample's millisecond time, such as 1700000000.001, could read the sample
-  before it, and a step such as 1.001 s was read as 1 ns short. A query
-  time, range bound or step that is a whole number of milliseconds is now
-  read as that millisecond.
+  before it, a step or histogram stride such as 1.001 s was read as 1 ns
+  short, and a subquery of `histogram_quantile` could read the inner point
+  from the millisecond before. A query time, range bound, step or stride
+  that is a whole number of milliseconds is now read as that millisecond.
+  For example, a 1 ms-step range query from 1700000000.050 to
+  1700000000.550 returned 502 points, the first at 1700000000.049, before
+  the start; it now returns 501 points from 1700000000.050.
 - **Fixed:** in metriken-query 0.52.2 and earlier,
   `histogram_quantile(q, h offset d)` and `histogram_quantile(q, h @ t)`
   ignored the modifier and returned the un-shifted values. `offset` and `@`
