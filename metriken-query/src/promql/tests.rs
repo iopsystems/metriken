@@ -9174,3 +9174,22 @@ fn a_subquery_of_a_histogram_quantile_reads_each_millisecond() {
         differ.first()
     );
 }
+
+/// A stride in seconds is the nearest nanosecond, not truncated:
+/// `1.001 * 1e9` is 1000999999.99..., which `as u64` made 1 ns short.
+#[test]
+fn a_stride_is_the_nearest_nanosecond() {
+    for (arg, want) in [
+        ("h, 1.001", 1_001_000_000),
+        ("h, 0.3", 300_000_000),
+        ("h, 15", 15_000_000_000),
+    ] {
+        assert_eq!(
+            super::parse_optional_stride(arg).unwrap(),
+            ("h", Some(want)),
+            "{arg}"
+        );
+    }
+    assert!(super::parse_optional_stride("h, 0").is_err());
+    assert!(super::parse_optional_stride("h, 1e-10").is_err());
+}

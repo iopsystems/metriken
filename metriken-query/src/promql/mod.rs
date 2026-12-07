@@ -900,7 +900,7 @@ fn parse_optional_stride(s: &str) -> Result<(&str, Option<u64>), QueryError> {
     let (before, after) = split_last_top_level_comma(s);
     if let Some(tail) = after {
         if let Ok(secs) = tail.parse::<f64>() {
-            let ns = (secs * 1_000_000_000.0) as u64;
+            let ns = crate::time::nanos(secs);
             if secs.is_nan() || secs <= 0.0 || ns == 0 {
                 return Err(QueryError::ParseError(
                     "stride must be a positive number of seconds, at least 1 ns".to_string(),
