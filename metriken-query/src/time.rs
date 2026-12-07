@@ -22,9 +22,8 @@ const EXACT_NS: u64 = 1 << 53;
 /// the fraction are added. The fraction `r / 1e9` rounds with an error of at
 /// most 2^-54 s. A fraction that is not exactly a rounding midpoint of the sum
 /// is at least `2^(E-53) / 5^9` from one, where `2^E <= secs < 2^(E+1)`; for
-/// `E >= 23` (every time on this branch) that is more than 2^-54, so the
-/// rounded fraction and the exact one round the sum the same way. A fraction
-/// that is exactly a midpoint is a multiple of 2^-23 and is exact as an `f64`.
+/// `E >= 23` (every time the `else` branch sees) that is more than 2^-54, so
+/// the rounded fraction and the exact one round the sum the same way.
 /// The same sum below about 2^20 s (12 days) is not always the nearest: it is
 /// wrong for 788 of the millisecond times between 1.1 s and 32 s.
 pub(crate) fn secs(ns: u64) -> f64 {
@@ -49,7 +48,8 @@ pub(crate) fn nanos(t: f64) -> u64 {
         return 0;
     }
     let ms = (t * 1e3).round();
-    if ms < EXACT_NS as f64 {
+    // `u64::MAX / NS_PER_MS` is below 2^53, so `ms` here is also exact.
+    if ms <= (u64::MAX / NS_PER_MS) as f64 {
         let ns = ms as u64 * NS_PER_MS;
         if secs(ns) == t {
             return ns;
@@ -137,7 +137,7 @@ mod tests {
             let ns = ms * NS_PER_MS;
             assert_eq!(nanos(secs(ns)), ns, "{ms} ms");
         }
-        // The example where `(t * 1e9).round()` lands 73 ns early.
+        // The example where `(t * 1e9).round()` lands 64 ns early.
         assert_eq!(
             (1700000000.001f64 * 1e9).round() as u64,
             1_700_000_000_000_999_936
@@ -158,5 +158,15 @@ mod tests {
         assert_eq!(nanos(-1.0), 0);
         assert_eq!(nanos(f64::NAN), 0);
         assert_eq!(nanos(1e30), u64::MAX);
+    }
+
+    #[test]
+    fn nanos_saturates_past_u64_max_below_2_pow_53_ms() {
+        // About 1.8447e10 s is `u64::MAX` ns; up to 9.007e12 s the time is
+        // below 2^53 ms, where the millisecond path must not multiply.
+        for t in [1.9e10, 1e11, 1e12, 9e12] {
+            assert_eq!(nanos(t), u64::MAX, "{t} s");
+        }
+        assert_eq!(nanos(18_446_744_073.709), 18_446_744_073_709_000_000);
     }
 }
