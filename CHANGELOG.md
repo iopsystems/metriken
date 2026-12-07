@@ -20,8 +20,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a per-device histogram summed from a BPF map, which `CounterHistogramGroup`
   (incremented one value at a time) cannot hold.
 
-### metriken-query (unreleased)
+### metriken-query 0.53.0
 
+Requires metriken-storage 0.15.0.
+
+- **Breaking:** takes metriken-storage 0.15 (was 0.14), whose types this
+  crate's API takes: `Labels`, re-exported, and `ArchiveReader`, through
+  `MetricsSource` and `eval_timestamps_for`.
 - **Added:** `histogram_quantile(q, sum(h))`, `histogram_quantile(q, sum by
   (...) (h))` and `sum without (...)`, for counting and gauge histograms.
   Each failed with "second argument must be a metric name". The quantile is
@@ -165,7 +170,9 @@ Requires metriken-storage 0.14.2.
   kept under a fresh uuid as rows of its origin (metriken-storage's
   `SourceInfo::identity`), as it lists a copy under the origin's uuid.
 
-### metriken-storage (unreleased)
+### metriken-storage 0.15.0
+
+Requires dendro 0.8.3.
 
 - **Changed:** when a file carries dendro's stamp and SQLite refuses it as
   not a database, `RezDb::is_dendro` calls it dendro and `RezDb::open`
@@ -229,6 +236,21 @@ Requires metriken-storage 0.14.2.
   its rows carry the new metadata; before, its rows up to the next segment
   carried the old metadata or, for a change of kind, were dropped. Affects
   metriken-storage 0.1.0 through 0.14.2; `MsgpackToArchive` since 0.5.0.
+
+### metriken-recorder 0.17.0
+
+Requires metriken-storage 0.15.0.
+
+- **Breaking:** takes metriken-storage 0.15 (was 0.14), whose
+  `WriterConfig` this crate re-exports.
+- **Fixed:** a `LocalSource` whose snapshot is V1/V2 and holds two entries
+  of one name told apart by metadata could not be sealed. In
+  metriken-recorder 0.13.1 through 0.16.0 that source stopped with
+  `Event::SourceFailed` and its recording was finalized without those
+  rows; in 0.1.0 through 0.13.0 the recording failed for every source with
+  `Event::Failed`. Two entries told apart only by kind were recorded
+  without the second, in 0.1.0 through 0.16.0. Each entry is now recorded
+  (metriken-storage 0.15.0).
 
 ### metriken-storage 0.14.2
 
