@@ -1020,6 +1020,60 @@ enum Built<'a> {
     },
 }
 
+/// A materialized result (`histogram_quantile`) as a series-typed value, for
+/// the functions that take a series: each sample's points keep their times,
+/// values, bands and interpolated flags, and its labels (the `quantile` label
+/// included) minus `__name__`. The name goes to the error path, so a query
+/// that finds nothing still reports a metric that exists nowhere.
+fn materialized_to_series<'a>(result: Vec<MatrixSample>, name: String) -> Built<'a> {
+    let series = result
+        .into_iter()
+        .map(|m| {
+            let labels = crate::labels::Labels {
+                inner: m
+                    .metric
+                    .into_iter()
+                    .filter(|(k, _)| k != "__name__")
+                    .collect(),
+            };
+            let points: Vec<Point> = m
+                .values
+                .iter()
+                .enumerate()
+                .map(|(i, &(t, v))| {
+                    let mut p = Point::at((t * 1e9).round() as u64, v);
+                    p.bounds = match &m.bands {
+                        Some(bands) => bands.get(i).copied().flatten(),
+                        None => m.intervals.as_ref().and_then(|iv| iv.get(i)).copied(),
+                    };
+                    p.interpolated = m
+                        .interpolated
+                        .as_ref()
+                        .is_some_and(|f| f.get(i) == Some(&true));
+                    p
+                })
+                .collect();
+            LabeledSeries::new(labels, points.into_iter())
+        })
+        .collect();
+    Built::Series {
+        series,
+        metric_name: None,
+        metric_name_for_error: Some(name),
+    }
+}
+
+/// `build`, with a materialized result converted by [`materialized_to_series`].
+fn build_as_series<'a, 'expr>(ctx: &'a Ctx<'a>, expr: &'expr Expr) -> Result<Built<'a>, QueryError>
+where
+    'expr: 'a,
+{
+    Ok(match build(ctx, expr)? {
+        Built::Materialized { result, name } => materialized_to_series(result, name),
+        other => other,
+    })
+}
+
 fn build<'a, 'expr>(ctx: &'a Ctx<'a>, expr: &'expr Expr) -> Result<Built<'a>, QueryError>
 where
     'expr: 'a,
@@ -1825,7 +1879,7 @@ where
         (InstantFn::Timestamp, Expr::VectorSelector(sel)) => {
             build_vector_selector_with(ctx, sel, true)?
         }
-        _ => build(ctx, arg)?,
+        _ => build_as_series(ctx, arg)?,
     };
     let Built::Series {
         series,
@@ -1961,7 +2015,7 @@ where
         series,
         metric_name,
         metric_name_for_error,
-    } = build(ctx, &args[0])?
+    } = build_as_series(ctx, &args[0])?
     else {
         return Err(QueryError::Unsupported(
             "label_join requires a series-typed first argument".to_string(),

@@ -8628,6 +8628,117 @@ fn a_grouped_histogram_quantile_goes_through_a_scalar_op_and_a_subquery() {
     }
 }
 
+/// The instant-vector functions and `label_join` over `histogram_quantile`,
+/// alone and over `sum` and `sum by`. Series values, from the observations in
+/// `quantile_sum_source`: p50 of cpu 0 / dev a is 2, dev b 12; cpu 1 / dev a
+/// 20, dev b 5; merged by cpu, p50 is 2 for cpu 0 (10 of 11 observations at
+/// 2) and 5 for cpu 1 (3 of 4 at 5).
+#[test]
+fn instant_vector_functions_over_histogram_quantile() {
+    let engine = QueryEngine::new(Arc::new(quantile_sum_source()));
+    // (label, last value) per series, sorted by label.
+    let rows = |q: &str, label: &str| {
+        let mut out: Vec<(String, Vec<f64>)> = quantile_range(&engine, q)
+            .into_iter()
+            .map(|s| {
+                (
+                    s.metric.get(label).cloned().unwrap_or_default(),
+                    s.values.iter().map(|(_, v)| *v).collect(),
+                )
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    };
+    // round(), over one series: 2 / 7 = 0.2857...
+    let got = quantile_range(
+        &engine,
+        r#"round(histogram_quantile(0.5, lat{cpu="0",dev="a"}) / 7, 0.001)"#,
+    );
+    assert_eq!(constant_value("round", &got), 0.286);
+    let got = quantile_range(
+        &engine,
+        r#"round(histogram_quantile(0.5, lat{cpu="0",dev="b"}), 5)"#,
+    );
+    assert_eq!(constant_value("round 5", &got), 10.0);
+    // Over sum by: one series per cpu.
+    let got = rows(
+        "round(histogram_quantile(0.5, sum by (cpu) (lat)) / 3, 0.01)",
+        "cpu",
+    );
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(got[0].1.iter().all(|v| *v == 0.67), "{got:?}");
+    assert!(got[1].1.iter().all(|v| *v == 1.67), "{got:?}");
+    // The quantile label survives.
+    let got = quantile_range(&engine, "abs(histogram_quantile(0.5, sum by (cpu) (lat)))");
+    assert!(got
+        .iter()
+        .all(|s| s.metric.get("quantile").map(String::as_str) == Some("0.5")));
+    // sort_desc / sort in an instant query: order by value.
+    let by_dev = |q: &str| {
+        let QueryResult::Vector { result, .. } = engine.query(q, Some(1008.0)).unwrap() else {
+            panic!("{q}: not a vector");
+        };
+        result
+            .iter()
+            .map(|s| {
+                let l = |k: &str| {
+                    s.metric
+                        .get(k)
+                        .cloned()
+                        .unwrap_or_else(|| panic!("{q}: {:?}", s.metric))
+                };
+                (format!("{}{}", l("cpu"), l("dev")), s.value.1)
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        by_dev("sort_desc(histogram_quantile(0.5, sum by (cpu, dev) (lat)))"),
+        [
+            ("1a".to_string(), 20.0),
+            ("0b".to_string(), 12.0),
+            ("1b".to_string(), 5.0),
+            ("0a".to_string(), 2.0)
+        ]
+    );
+    assert_eq!(
+        by_dev("sort(histogram_quantile(0.5, sum by (cpu, dev) (lat)))")
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect::<Vec<_>>(),
+        ["0a", "1b", "0b", "1a"]
+    );
+    // label_join keeps `quantile` and the other labels.
+    let got = quantile_range(
+        &engine,
+        r#"label_join(histogram_quantile(0.5, sum by (cpu, dev) (lat)), "j", "-", "cpu", "dev")"#,
+    );
+    assert_eq!(got.len(), 4, "{got:?}");
+    for s in &got {
+        let want = format!("{}-{}", s.metric["cpu"], s.metric["dev"]);
+        assert_eq!(s.metric.get("j"), Some(&want), "{:?}", s.metric);
+        assert_eq!(s.metric.get("quantile").map(String::as_str), Some("0.5"));
+        let expect = match want.as_str() {
+            "0-a" => 2.0,
+            "0-b" => 12.0,
+            "1-a" => 20.0,
+            "1-b" => 5.0,
+            other => panic!("{other}"),
+        };
+        assert!(s.values.iter().all(|(_, v)| *v == expect), "{s:?}");
+    }
+    let got = quantile_range(
+        &engine,
+        r#"label_join(histogram_quantile(0.5, sum by (cpu) (lat)), "j", "-", "cpu", "quantile")"#,
+    );
+    assert_eq!(got.len(), 2);
+    for s in &got {
+        assert_eq!(s.metric["j"], format!("{}-0.5", s.metric["cpu"]));
+        let expect = if s.metric["cpu"] == "0" { 2.0 } else { 5.0 };
+        assert!(s.values.iter().all(|(_, v)| *v == expect), "{s:?}");
+    }
+}
+
 /// A native histogram holds its buckets in each series and no series has an
 /// `le` label, so `sum by (le)` (the classic form) is `sum`.
 #[test]
