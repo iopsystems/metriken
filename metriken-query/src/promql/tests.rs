@@ -9119,7 +9119,7 @@ fn a_subquery_of_a_histogram_quantile_reads_each_millisecond() {
     // the median moves every millisecond.
     let snapshots = (0..MS_SAMPLES)
         .map(|k| {
-            let (a, b) = (k / 2 + 1, (k + 1) / 2);
+            let (a, b) = (k / 2 + 1, k.div_ceil(2));
             let mut snap = HistogramSnapshot {
                 index: vec![2],
                 count: vec![a],
