@@ -575,6 +575,80 @@ fn a_reindex_restores_the_open_parts_in_place() {
     assert_eq!(read(&reader), want_read);
 }
 
+/// `reindex_archive` over a handle the caller already holds gives the same
+/// counts and the same indexes as `reindex(path)` on an identical copy, and
+/// leaves the handle usable.
+#[cfg(feature = "rez")]
+#[test]
+fn a_reindex_over_a_held_archive_matches_the_path_form() {
+    use dendro::archive::ArchiveMut;
+
+    let dir = tempfile::tempdir().unwrap();
+    let by_path = dir.path().join("by_path.dendro");
+    let held = dir.path().join("held.dendro");
+    record(&by_path, false, true, None);
+    assert!(drop_open_frames(&by_path) > 0);
+    std::fs::copy(&by_path, &held).unwrap();
+
+    let want = metriken_storage::reindex::reindex(&by_path).unwrap();
+    assert!(want.replaced > 0, "{want:?}");
+
+    let mut db = ArchiveMut::open(&held).unwrap();
+    let got = metriken_storage::reindex::reindex_archive(&mut db).unwrap();
+    assert_eq!(got, want);
+    // The handle is still the writer, and a second pass finds them current.
+    let again = metriken_storage::reindex::reindex_archive(&mut db).unwrap();
+    assert_eq!(again.replaced, 0, "{again:?}");
+    drop(db);
+
+    let indexes = |path: &Path| -> Vec<(i64, String, i64, Vec<u8>)> {
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .prepare(
+                "SELECT source_id, stream, seq, bytes FROM segment_indexes \
+                 ORDER BY source_id, stream, seq",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let (a, b) = (indexes(&by_path), indexes(&held));
+    assert!(!a.is_empty());
+    assert_eq!(a, b);
+}
+
+/// An archive before schema 5 is refused through `reindex_archive` too, with
+/// an error that names no path; `reindex` prefixes the path.
+#[cfg(feature = "rez")]
+#[test]
+fn a_reindex_over_a_held_archive_refuses_before_schema_5() {
+    use dendro::archive::ArchiveMut;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.dendro");
+    record(&path, false, true, None);
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .pragma_update(None, "user_version", 4)
+        .unwrap();
+
+    let mut db = ArchiveMut::open(&path).unwrap();
+    let err = metriken_storage::reindex::reindex_archive(&mut db)
+        .unwrap_err()
+        .to_string();
+    assert!(err.starts_with("schema 4 keeps"), "{err}");
+    drop(db);
+    let err = metriken_storage::reindex::reindex(&path)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.starts_with(&format!("{}: schema 4 keeps", path.display())),
+        "{err}"
+    );
+}
+
 /// Two sources recorded with the same labels, finalized.
 fn record_twins(path: &Path) {
     let mut writer = ArchiveWriter::create(path, WriterConfig::default()).unwrap();

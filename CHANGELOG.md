@@ -200,6 +200,14 @@ Requires metriken-storage 0.14.2.
   kept under a fresh uuid as rows of its origin (metriken-storage's
   `SourceInfo::identity`), as it lists a copy under the origin's uuid.
 
+### metriken-storage (unreleased)
+
+- **Added:** `reindex::reindex_archive` (feature `write`) does what
+  `reindex::reindex` does over an `ArchiveMut` the caller already holds,
+  without reopening the file, so a caller whose handle shares the writer
+  lock with another process need not drop it. It refuses an archive before
+  schema 5 as `reindex` does, with an error that names no path.
+
 ### metriken-storage 0.15.0
 
 Requires dendro 0.8.3.
