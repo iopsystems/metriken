@@ -306,7 +306,7 @@ impl Iterator for RowsAfter {
 /// start snapped down to a step boundary in grid mode, unless the range is
 /// one point (an instant), which is evaluated where asked.
 pub(crate) fn state_grid(start: f64, end: f64, step: f64, opts: &QueryOptions) -> (u64, u64, u64) {
-    let step_ns = (step * 1e9) as u64;
+    let step_ns = crate::time::nanos(step);
     let raw = range_start_ns(start);
     let start_ns = match opts.rate_mode {
         crate::RateMode::Grid if step_ns > 0 && end > start => (raw / step_ns) * step_ns,
@@ -863,11 +863,13 @@ fn histogram_calls(query: &str) -> impl Iterator<Item = &str> {
 /// therefore be emitted, when `end` falls just before a step boundary.
 pub(crate) const RANGE_SLACK_NS: u64 = 1_000;
 
-/// A query range's start in nanoseconds, rounded to the nearest. The grid
-/// snaps this down to a step boundary, so it takes no slack; a sample at the
-/// start is read through the rate's lookback or a gauge's staleness window.
+/// A query range's start in nanoseconds, by [`crate::time::nanos`]: a start
+/// that is the seconds of a millisecond is that millisecond, so an instant
+/// query at a sample's time reads that sample. The grid snaps this down to a
+/// step boundary, so it takes no slack; a sample at the start is read through
+/// the rate's lookback or a gauge's staleness window.
 pub(crate) fn range_start_ns(start: f64) -> u64 {
-    (start * 1e9).round() as u64
+    crate::time::nanos(start)
 }
 
 /// Where the histogram handlers start emitting: the range's start, rounded,
@@ -877,10 +879,10 @@ pub(crate) fn range_read_start_ns(start: f64) -> u64 {
     range_start_ns(start).saturating_sub(RANGE_SLACK_NS)
 }
 
-/// A query range's end in nanoseconds, rounded and then widened by
+/// A query range's end in nanoseconds, by [`crate::time::nanos`], widened by
 /// [`RANGE_SLACK_NS`] so a sample at the end is read.
 pub(crate) fn range_end_ns(end: f64) -> u64 {
-    ((end * 1e9).round() as u64).saturating_add(RANGE_SLACK_NS)
+    crate::time::nanos(end).saturating_add(RANGE_SLACK_NS)
 }
 
 /// The PromQL query engine, backed by any `DataSource`.
@@ -1478,7 +1480,7 @@ impl QueryEngine {
         let target = time.unwrap_or_else(|| {
             self.source
                 .time_range()
-                .map(|(_, max_ns)| max_ns as f64 / 1e9)
+                .map(|(_, max_ns)| crate::time::secs(max_ns))
                 .unwrap_or(0.0)
         });
         let step = self.source.interval().max(1.0);

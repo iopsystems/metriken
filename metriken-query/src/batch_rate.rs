@@ -1047,7 +1047,7 @@ impl Sink for DisplaySink<'_> {
             point = point.and_then(|p| scalar_point(p, *op, *scalar, *scalar_first));
         }
         if let Some(p) = point {
-            self.reducers[series].push(p.t as f64 / 1e9, p.v, p.bounds, p.interpolated);
+            self.reducers[series].push(crate::time::secs(p.t), p.v, p.bounds, p.interpolated);
         }
     }
 }
@@ -1422,7 +1422,7 @@ impl<'d> GroupFlush<'d> {
                     point = point.and_then(|p| scalar_point(p, *op, *scalar, *scalar_first));
                 }
                 if let Some(p) = point {
-                    self.reducers[g].push(p.t as f64 / 1e9, p.v, p.bounds, p.interpolated);
+                    self.reducers[g].push(crate::time::secs(p.t), p.v, p.bounds, p.interpolated);
                 }
             }
         }

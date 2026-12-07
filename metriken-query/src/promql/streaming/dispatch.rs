@@ -106,7 +106,7 @@ pub fn try_streaming(
         Built::ScalarAt(points) if opts.instant => QueryResult::Scalar {
             result: points
                 .last()
-                .map_or((start, f64::NAN), |p| (p.t as f64 / 1e9, p.v)),
+                .map_or((start, f64::NAN), |p| (crate::time::secs(p.t), p.v)),
             notices: Vec::new(),
         },
         Built::ScalarAt(points) => QueryResult::Matrix {
@@ -136,7 +136,7 @@ fn make_ctx<'a>(
     opts: &QueryOptions,
 ) -> Ctx<'a> {
     let rate_mode = opts.rate_mode;
-    let step_ns = (step * 1e9) as u64;
+    let step_ns = crate::time::nanos(step);
     let raw_start_ns = crate::promql::range_start_ns(start);
     // Grid mode fixes the evaluation-grid phase to the step boundary so two
     // recordings on the same step share a grid (A/B alignment) and gauge/rate
@@ -1889,7 +1889,7 @@ where
                 }
                 p.v = match f {
                     InstantFn::Timestamp if by_selector => p.v,
-                    InstantFn::Timestamp => p.t as f64 / 1e9,
+                    InstantFn::Timestamp => crate::time::secs(p.t),
                     f => f.apply(p.v),
                 };
                 p.bounds = None;
@@ -2250,7 +2250,7 @@ where
             return Ok(Built::ScalarAt(
                 eval_times(ctx)
                     .into_iter()
-                    .map(|t| Point::at(t, t as f64 / 1e9))
+                    .map(|t| Point::at(t, crate::time::secs(t)))
                     .collect(),
             ))
         }

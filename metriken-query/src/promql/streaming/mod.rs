@@ -298,7 +298,7 @@ pub(crate) fn collect_to_display(
         .filter_map(|ls| {
             let mut r = crate::display::BucketReducer::new(width, opts.band);
             for p in ls.iter {
-                r.push(p.t as f64 / 1e9, p.v, p.bounds, p.interpolated);
+                r.push(crate::time::secs(p.t), p.v, p.bounds, p.interpolated);
             }
             if r.is_empty() {
                 return None;
@@ -324,7 +324,7 @@ pub fn collect_to_matrix(streaming: SeriesSet<'_>, metric_name: Option<&str>) ->
             #[allow(clippy::type_complexity)]
             let points: Vec<((f64, f64), Option<(f64, f64)>, bool)> = ls
                 .iter
-                .map(|p| ((p.t as f64 / 1e9, p.v), p.bounds, p.interpolated))
+                .map(|p| ((crate::time::secs(p.t), p.v), p.bounds, p.interpolated))
                 .collect();
             if points.is_empty() {
                 return None;

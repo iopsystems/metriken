@@ -1042,7 +1042,7 @@ impl MetricsSource for ArchiveReader {
         // which is evaluated over an empty source.
         let time = time.or_else(|| {
             (self.recording_count() > 1 || plan.reads_nothing())
-                .then(|| ArchiveReader::time_range_ns(self).map(|(_, end)| end as f64 / 1e9))
+                .then(|| ArchiveReader::time_range_ns(self).map(|(_, end)| crate::time::secs(end)))
                 .flatten()
         });
         let engine = engine(&plan, expr)?;
@@ -1119,7 +1119,8 @@ impl MetricsSource for ArchiveReader {
         ArchiveReader::gauge_histogram_labels_matching(self, name, filter)
     }
     fn time_range(&self) -> Option<(f64, f64)> {
-        ArchiveReader::time_range_ns(self).map(|(b, e)| (b as f64 / 1e9, e as f64 / 1e9))
+        ArchiveReader::time_range_ns(self)
+            .map(|(b, e)| (crate::time::secs(b), crate::time::secs(e)))
     }
     fn time_range_ns(&self) -> Option<(u64, u64)> {
         ArchiveReader::time_range_ns(self)
