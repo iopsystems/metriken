@@ -2117,7 +2117,7 @@ where
                     let rows: Vec<(u64, f64)> = m
                         .values
                         .iter()
-                        .map(|&(t, v)| ((t * 1e9).round() as u64, v))
+                        .map(|&(t, v)| (crate::time::nanos(t), v))
                         .collect();
                     let lone = (ctx
                         .source

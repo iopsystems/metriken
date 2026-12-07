@@ -9104,3 +9104,73 @@ fn display_points_are_on_a_millisecond_grid() {
         }
     }
 }
+
+/// A subquery over a materialized inner result (here `histogram_quantile`)
+/// reads each inner point at its own millisecond. Near 1.7e9 s,
+/// `(t * 1e9).round()` on the inner point's seconds lands after the
+/// millisecond for about a third of times, so the grid read the point before.
+#[test]
+fn a_subquery_of_a_histogram_quantile_reads_each_millisecond() {
+    let mut source = Memory::new(1);
+    let ts: Vec<u64> = (0..MS_SAMPLES)
+        .map(|k| (MS_EPOCH + k) * 1_000_000)
+        .collect();
+    // One observation per tick, alternating between buckets 2 and 20, so
+    // the median moves every millisecond.
+    let snapshots = (0..MS_SAMPLES)
+        .map(|k| {
+            let (a, b) = (k / 2 + 1, (k + 1) / 2);
+            let mut snap = HistogramSnapshot {
+                index: vec![2],
+                count: vec![a],
+            };
+            // `count` is cumulative over buckets as well as over time.
+            if b > 0 {
+                snap.index.push(20);
+                snap.count.push(a + b);
+            }
+            snap
+        })
+        .collect();
+    source.add_histogram(
+        "h",
+        Histogram {
+            labels: make_labels(&[("id", "a")]),
+            config: ::histogram::Config::new(4, 16).unwrap(),
+            timestamps: ts,
+            snapshots,
+        },
+    );
+    let engine = QueryEngine::new(Arc::new(source));
+    let start = (MS_EPOCH + 50) as f64 / 1e3;
+    let end = (MS_EPOCH + 550) as f64 / 1e3;
+    let range = |q: &str| {
+        let QueryResult::Matrix { result, .. } = engine
+            .query_range(q, start, end, 0.001)
+            .unwrap_or_else(|e| panic!("{q}: {e}"))
+        else {
+            panic!("{q}: not a matrix");
+        };
+        assert_eq!(result.len(), 1, "{q}: {result:?}");
+        result.into_iter().next().unwrap().values
+    };
+    let direct = range("histogram_quantile(0.5, h)");
+    let sub = range("last_over_time(histogram_quantile(0.5, h)[1ms:1ms])");
+    assert_eq!(direct.len(), 501);
+    let distinct: std::collections::BTreeSet<u64> =
+        direct.iter().map(|(_, v)| v.to_bits()).collect();
+    assert!(distinct.len() > 1, "the median does not move: {direct:?}");
+    assert_eq!(sub.len(), direct.len());
+    let differ: Vec<_> = direct
+        .iter()
+        .zip(&sub)
+        .filter(|(d, s)| d != s)
+        .collect();
+    assert!(
+        differ.is_empty(),
+        "{} of {} differ, first {:?}",
+        differ.len(),
+        direct.len(),
+        differ.first()
+    );
+}
