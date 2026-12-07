@@ -37,6 +37,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refused, and so is `sum without (...)` not naming it when a selected series
   has a `quantile` label, since the result's own `quantile` label would be
   replaced.
+- **Fixed:** in metriken-query 0.52.2 and earlier, a time a query returned
+  could differ in the last digit from Prometheus's: near 1.7e9 s about a
+  quarter of millisecond times came back as, for example, 1700000000.1230001
+  where Prometheus gives 1700000000.123. Every returned time (matrix,
+  vector and display points, `time()`, `timestamp()`, `time_range()`) is now
+  the nearest `f64` to the nanosecond time, which for a millisecond is
+  `float64(ms) / 1000`, so `timestamp(v) - time()` is 0 at every point.
+- **Fixed:** in metriken-query 0.52.2 and earlier, an instant query at a
+  sample's millisecond time, such as 1700000000.001, could read the sample
+  before it, and a step such as 1.001 s was read as 1 ns short. A query
+  time, range bound or step that is a whole number of milliseconds is now
+  read as that millisecond.
 - **Fixed:** in metriken-query 0.52.2 and earlier,
   `histogram_quantile(q, h offset d)` and `histogram_quantile(q, h @ t)`
   ignored the modifier and returned the un-shifted values. `offset` and `@`
