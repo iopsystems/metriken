@@ -185,7 +185,9 @@ Requires dendro 0.8.3.
   `is_dendro` returns `false`, where it returned an error, for a file of 2
   bytes or more that SQLite refuses as not a database and that carries no
   stamp, including one shorter than the 100-byte header and a dendro format
-  v6 file (which dendro 0.8.3's `sniff` does not recognise). `open`'s
+  v6 file (which dendro 0.8.3's `sniff` does not recognise). On Windows
+  this also covers a 1-byte file, which SQLite refuses there but accepts as
+  an empty database elsewhere. `open`'s
   errors for a missing file and for a file that is neither SQLite nor
   stamped are unchanged.
 - **Changed:** `ArchiveReader::from_catalog` (and so
