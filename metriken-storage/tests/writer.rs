@@ -575,48 +575,33 @@ fn a_reindex_restores_the_open_parts_in_place() {
     assert_eq!(read(&reader), want_read);
 }
 
-/// `reindex_archive` over a handle the caller already holds gives the same
-/// counts and the same indexes as `reindex(path)` on an identical copy, and
-/// leaves the handle usable.
+/// `reindex_archive` over a handle the caller already holds restores every
+/// index's open parts, and a second pass on the same handle finds them
+/// current.
 #[cfg(feature = "rez")]
 #[test]
-fn a_reindex_over_a_held_archive_matches_the_path_form() {
+fn a_reindex_over_a_held_archive_restores_the_open_parts() {
     use dendro::archive::ArchiveMut;
 
     let dir = tempfile::tempdir().unwrap();
-    let by_path = dir.path().join("by_path.dendro");
-    let held = dir.path().join("held.dendro");
-    record(&by_path, false, true, None);
-    assert!(drop_open_frames(&by_path) > 0);
-    std::fs::copy(&by_path, &held).unwrap();
+    let path = dir.path().join("held.dendro");
+    record(&path, false, true, None);
+    let stripped = drop_open_frames(&path);
+    assert!(stripped > 0);
 
-    let want = metriken_storage::reindex::reindex(&by_path).unwrap();
-    assert!(want.replaced > 0, "{want:?}");
-
-    let mut db = ArchiveMut::open(&held).unwrap();
+    let mut db = ArchiveMut::open(&path).unwrap();
     let got = metriken_storage::reindex::reindex_archive(&mut db).unwrap();
-    assert_eq!(got, want);
-    // The handle is still the writer, and a second pass finds them current.
+    assert_eq!(got.replaced, stripped as u64, "{got:?}");
     let again = metriken_storage::reindex::reindex_archive(&mut db).unwrap();
     assert_eq!(again.replaced, 0, "{again:?}");
+    assert_eq!(again.current, got.current + got.replaced, "{again:?}");
     drop(db);
 
-    let indexes = |path: &Path| -> Vec<(i64, String, i64, Vec<u8>)> {
-        rusqlite::Connection::open(path)
-            .unwrap()
-            .prepare(
-                "SELECT source_id, stream, seq, bytes FROM segment_indexes \
-                 ORDER BY source_id, stream, seq",
-            )
-            .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap()
-    };
-    let (a, b) = (indexes(&by_path), indexes(&held));
-    assert!(!a.is_empty());
-    assert_eq!(a, b);
+    assert_eq!(
+        drop_open_frames(&path),
+        stripped,
+        "every index held open parts again"
+    );
 }
 
 /// An archive before schema 5 is refused through `reindex_archive` too, with

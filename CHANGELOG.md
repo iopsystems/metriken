@@ -203,10 +203,15 @@ Requires metriken-storage 0.14.2.
 ### metriken-storage (unreleased)
 
 - **Added:** `reindex::reindex_archive` (feature `write`) does what
-  `reindex::reindex` does over an `ArchiveMut` the caller already holds,
-  without reopening the file, so a caller whose handle shares the writer
-  lock with another process need not drop it. It refuses an archive before
-  schema 5 as `reindex` does, with an error that names no path.
+  `reindex::reindex` does over an `ArchiveMut` the caller already holds
+  (from `ArchiveMut::open`, `create` or `create_in_memory`), so a caller
+  that is already editing the archive need not drop its handle and reopen
+  the file, which another process could open in between. It refuses an
+  archive before schema 5 as `reindex` does, with an error that names no
+  path.
+- **Changed:** every error `reindex::reindex` returns after opening the
+  archive now starts with the archive's path, where only the schema
+  refusal did.
 
 ### metriken-storage 0.15.0
 
