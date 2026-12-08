@@ -2100,7 +2100,7 @@ fn to_ns(t: f64) -> u64 {
 }
 
 fn secs(t: u64) -> f64 {
-    t as f64 / 1e9
+    crate::time::secs(t)
 }
 
 /// Seconds since `T0`, for messages.

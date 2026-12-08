@@ -156,7 +156,7 @@ impl MetricsSource for UnionMetricsSource {
     fn time_range(&self) -> Option<(f64, f64)> {
         self.engine
             .time_range()
-            .map(|(lo, hi)| (lo as f64 / 1e9, hi as f64 / 1e9))
+            .map(|(lo, hi)| (crate::time::secs(lo), crate::time::secs(hi)))
     }
 
     fn time_range_ns(&self) -> Option<(u64, u64)> {

@@ -1002,7 +1002,7 @@ fn reduce(
                     &window_cnt,
                 );
                 if let Some((v, band)) = reducer(&r, SHARE_SCALE as f64) {
-                    values_per_group[g].push((at as f64 / 1e9, v));
+                    values_per_group[g].push((crate::time::secs(at), v));
                     bands_per_group[g].push(band);
                 }
             }
@@ -1054,7 +1054,7 @@ fn reduce(
                                 &scratch_cnt,
                             );
                             if let Some((v, band)) = reducer(&r, 1.0) {
-                                values_per_group[g].push((prev_t as f64 / 1e9, v));
+                                values_per_group[g].push((crate::time::secs(prev_t), v));
                                 bands_per_group[g].push(band);
                             }
                         }
@@ -1089,7 +1089,7 @@ fn reduce(
                         &scratch_cnt,
                     );
                     if let Some((v, band)) = reducer(&r, 1.0) {
-                        values_per_group[g].push((t as f64 / 1e9, v));
+                        values_per_group[g].push((crate::time::secs(t), v));
                         bands_per_group[g].push(band);
                     }
                 }
@@ -1162,7 +1162,7 @@ fn irate_impl(
                                 if dt_ns > 0 {
                                     let rate = (tick_count_per_group[g] as f64).max(0.0)
                                         / (dt_ns as f64 / 1e9);
-                                    values_per_group[g].push((prev_t as f64 / 1e9, rate));
+                                    values_per_group[g].push((crate::time::secs(prev_t), rate));
                                 }
                             }
                         }
@@ -1197,7 +1197,7 @@ fn irate_impl(
                     let dt_ns = t.saturating_sub(prev_group_t);
                     if dt_ns > 0 {
                         let rate = (tick_count_per_group[g] as f64).max(0.0) / (dt_ns as f64 / 1e9);
-                        values_per_group[g].push((t as f64 / 1e9, rate));
+                        values_per_group[g].push((crate::time::secs(t), rate));
                     }
                 }
             }
@@ -1251,7 +1251,7 @@ fn heatmap_impl(
                      min_bucket_idx: &mut usize,
                      max_bucket_idx: &mut usize| {
         let time_idx = timestamps.len();
-        timestamps.push(t_ns as f64 / 1e9);
+        timestamps.push(crate::time::secs(t_ns));
         let mut prev = 0u64;
         for k in 0..idx.len() {
             let cumu = cnt[k];
@@ -1481,7 +1481,7 @@ pub(super) fn apply_quantiles_with_overflow(
     out: &mut [Vec<QuantileRow>],
 ) {
     if let Some((over, bound)) = overflow.filter(|(c, _)| *c > 0) {
-        let t_sec = t_ns as f64 / 1e9;
+        let t_sec = crate::time::secs(t_ns);
         let finite = cnt.last().copied().unwrap_or(0);
         let total = u128::from(finite) + u128::from(over);
         let r = CumulativeROHistogramRef::from_parts_unchecked(config, idx, cnt);
@@ -1502,7 +1502,7 @@ pub(super) fn apply_quantiles_with_overflow(
     let r = CumulativeROHistogramRef::from_parts_unchecked(config, idx, cnt);
     let q_result: Result<Option<QuantilesResult>, _> = r.quantiles(quantile_floats);
     if let Ok(Some(qr)) = q_result {
-        let t_sec = t_ns as f64 / 1e9;
+        let t_sec = crate::time::secs(t_ns);
         for (out_idx, _q_f, q_key) in keys {
             if let Some(bucket) = qr.get(q_key) {
                 // Nominal is bucket.end(); the value quantization band is the

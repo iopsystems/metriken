@@ -169,7 +169,7 @@ impl Iterator for GaugeStepGrid {
                 continue;
             }
             let val = if self.sample_times {
-                ts as f64 / 1e9
+                crate::time::secs(ts)
             } else {
                 val
             };

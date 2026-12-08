@@ -2862,10 +2862,10 @@ fn test_time_range_ns_is_exact_for_memory_store() {
     assert_eq!(lo, 1_000_000_000_000, "expected 1e12 ns (1000 s)");
     assert_eq!(hi, 2_000_000_000_000, "expected 2e12 ns (2000 s)");
 
-    // time_range_ns and time_range should agree (modulo f64 precision)
+    // time_range is time_range_ns converted by the one conversion
     let (lo_s, hi_s) = store.time_range().unwrap();
-    assert!((lo_s - lo as f64 / 1e9).abs() < 1e-3, "lo seconds mismatch");
-    assert!((hi_s - hi as f64 / 1e9).abs() < 1e-3, "hi seconds mismatch");
+    assert_eq!(lo_s, crate::time::secs(lo), "lo seconds mismatch");
+    assert_eq!(hi_s, crate::time::secs(hi), "hi seconds mismatch");
 }
 
 #[test]
@@ -8925,5 +8925,301 @@ fn histogram_quantile_refuses_offset_and_at() {
         let err = engine.query_range(q, 1002.0, 1008.0, 1.0).expect_err(q);
         assert!(matches!(err, QueryError::Unsupported(_)), "{q}: {err}");
         assert!(err.to_string().contains(want), "{q}: {err}");
+    }
+}
+
+/// Near 1.7e9 s, `t as f64 / 1e9` is not `float64(ms) / 1000` for about a
+/// quarter of millisecond times. `g` and `h` are sampled every millisecond
+/// from `MS_EPOCH` ms, `MS_SAMPLES` times; the last sample's time is one of
+/// those.
+const MS_EPOCH: u64 = 1_700_000_000_000;
+const MS_SAMPLES: u64 = 1_099;
+
+fn ms_grid_source() -> Memory {
+    let mut source = Memory::new(1);
+    let ts: Vec<u64> = (0..MS_SAMPLES)
+        .map(|k| (MS_EPOCH + k) * 1_000_000)
+        .collect();
+    source.add_gauge(
+        "g",
+        Gauge {
+            labels: make_labels(&[("id", "a")]),
+            timestamps: ts.clone(),
+            values: vec![1i64; ts.len()].into(),
+            windows: None,
+        },
+    );
+    source.add_histogram(
+        "h",
+        Histogram {
+            labels: make_labels(&[("id", "a")]),
+            config: ::histogram::Config::new(4, 16).unwrap(),
+            timestamps: ts.clone(),
+            snapshots: (0..ts.len() as u64)
+                .map(|t| hist_snap_buckets(&[(2, 1)], t))
+                .collect(),
+        },
+    );
+    source
+}
+
+/// Every output time is the one conversion, so `timestamp(v) - time()` is 0
+/// at every point of a millisecond grid, and `time()` is Prometheus's
+/// `float64(ms) / 1000`.
+#[test]
+fn timestamp_minus_time_is_zero_on_a_millisecond_grid() {
+    let engine = QueryEngine::new(Arc::new(ms_grid_source()));
+    let start = (MS_EPOCH + 50) as f64 / 1e3;
+    let end = (MS_EPOCH + 1_050) as f64 / 1e3;
+    for mode in [RateMode::Grid, RateMode::Raw] {
+        let opts = QueryOptions {
+            rate_mode: mode,
+            ..QueryOptions::default()
+        };
+        let range = |q: &str| {
+            let QueryResult::Matrix { result, .. } = engine
+                .query_range_opts(q, start, end, 0.001, &opts)
+                .unwrap_or_else(|e| panic!("{q}: {e}"))
+            else {
+                panic!("{q}: not a matrix");
+            };
+            assert_eq!(result.len(), 1, "{q} {mode:?}: {result:?}");
+            result.into_iter().next().unwrap().values
+        };
+        let times = range("time()");
+        assert_eq!(times.len(), 1_001, "{mode:?}");
+        for (k, (t, v)) in times.iter().enumerate() {
+            let want = (MS_EPOCH + 50 + k as u64) as f64 / 1e3;
+            assert_eq!((*t, *v), (want, want), "time() {mode:?} point {k}");
+        }
+        for q in ["timestamp(sum(g)) - time()", "timestamp(g) - time()"] {
+            let values = range(q);
+            assert_eq!(values.len(), 1_001, "{q} {mode:?}");
+            let nonzero: Vec<_> = values.iter().filter(|(_, v)| *v != 0.0).collect();
+            assert!(
+                nonzero.is_empty(),
+                "{q} {mode:?}: {} nonzero, first {:?}",
+                nonzero.len(),
+                nonzero.first()
+            );
+        }
+        // `timestamp` takes no histogram, so compare a histogram's point
+        // times with `time()`'s.
+        for q in [
+            "histogram_quantile(0.5, sum(h))",
+            "histogram_quantile(0.5, h)",
+            "histogram_mean(h)",
+            "histogram_irate(h)",
+        ] {
+            let values = range(q);
+            assert!(values.len() >= 1_000, "{q} {mode:?}: {}", values.len());
+            for (t, _) in &values {
+                assert!(
+                    times.iter().any(|(x, _)| x == t),
+                    "{q} {mode:?}: {t} is no time()"
+                );
+            }
+        }
+    }
+}
+
+/// An instant query at a sample's millisecond reads that sample, not the one
+/// before: `1700000000.001 * 1e9` rounds to 64 ns before the millisecond.
+#[test]
+fn an_instant_query_at_a_samples_millisecond_reads_it() {
+    let engine = QueryEngine::new(Arc::new(ms_grid_source()));
+    for k in [1u64, 2, 3, 7, 123, 999] {
+        let t = (MS_EPOCH + k) as f64 / 1e3;
+        let QueryResult::Vector { result, .. } =
+            engine.query("timestamp(g) - time()", Some(t)).unwrap()
+        else {
+            panic!("not a vector");
+        };
+        assert_eq!(result.len(), 1, "{k}");
+        assert_eq!(result[0].value, (t, 0.0), "at {MS_EPOCH} + {k} ms");
+        let QueryResult::Scalar { result, .. } = engine.query("time()", Some(t)).unwrap() else {
+            panic!("not a scalar");
+        };
+        assert_eq!(result, (t, t), "time() at {MS_EPOCH} + {k} ms");
+    }
+}
+
+/// An instant query with no time is at the last sample, and `time_range`
+/// ends there, both as `float64(ms) / 1000`.
+#[test]
+fn the_last_sample_time_is_prometheus_seconds() {
+    let last_ms = MS_EPOCH + MS_SAMPLES - 1;
+    let want = last_ms as f64 / 1e3;
+    assert_ne!(
+        (last_ms * 1_000_000) as f64 / 1e9,
+        want,
+        "the fixture reproduces the rounding"
+    );
+    let engine = QueryEngine::new(Arc::new(ms_grid_source()));
+    let QueryResult::Scalar { result, .. } = engine.query("time()", None).unwrap() else {
+        panic!("not a scalar");
+    };
+    assert_eq!(result, (want, want));
+
+    let store = crate::MemoryStore::builder().build();
+    let ts: Vec<u64> = (0..MS_SAMPLES)
+        .map(|k| (MS_EPOCH + k) * 1_000_000)
+        .collect();
+    store
+        .insert_gauge_series(
+            "g",
+            Labels::default(),
+            ts,
+            vec![1; MS_SAMPLES as usize],
+            None,
+        )
+        .unwrap();
+    assert_eq!(store.time_range(), Some((MS_EPOCH as f64 / 1e3, want)));
+}
+
+/// The display path converts a point's time the same way: undecimated, every
+/// point is at `float64(ms) / 1000` for a millisecond.
+#[test]
+fn display_points_are_on_a_millisecond_grid() {
+    let engine = QueryEngine::new(Arc::new(ms_grid_source()));
+    let start = (MS_EPOCH + 50) as f64 / 1e3;
+    let end = (MS_EPOCH + 1_050) as f64 / 1e3;
+    let display = crate::DisplayOptions {
+        budget: 0,
+        ..Default::default()
+    };
+    for q in ["g", "sum(g)", "histogram_quantile(0.5, h)"] {
+        let result = engine
+            .query_range_display_opts(q, start, end, 0.001, &display, &QueryOptions::default())
+            .unwrap_or_else(|e| panic!("{q}: {e}"));
+        let crate::DisplayResult::Series { result, .. } = result else {
+            panic!("{q}: not series");
+        };
+        assert_eq!(result.len(), 1, "{q}");
+        let points = &result[0].points;
+        assert!(points.len() >= 1_000, "{q}: {}", points.len());
+        for p in points {
+            let ms = (p.t * 1e3).round();
+            assert_eq!(p.t, ms / 1e3, "{q}: {} is not float64(ms) / 1000", p.t);
+        }
+    }
+}
+
+/// A subquery over a materialized inner result (here `histogram_quantile`)
+/// reads each inner point at its own millisecond. Near 1.7e9 s,
+/// `(t * 1e9).round()` on the inner point's seconds lands after the
+/// millisecond for about three in eight times, so the grid read the point
+/// before.
+#[test]
+fn a_subquery_of_a_histogram_quantile_reads_each_millisecond() {
+    let mut source = Memory::new(1);
+    let ts: Vec<u64> = (0..MS_SAMPLES)
+        .map(|k| (MS_EPOCH + k) * 1_000_000)
+        .collect();
+    // One observation per tick, alternating between buckets 2 and 20, so
+    // the median moves every millisecond.
+    let snapshots = (0..MS_SAMPLES)
+        .map(|k| {
+            let (a, b) = (k / 2 + 1, k.div_ceil(2));
+            let mut snap = HistogramSnapshot {
+                index: vec![2],
+                count: vec![a],
+            };
+            // `count` is cumulative over buckets as well as over time.
+            if b > 0 {
+                snap.index.push(20);
+                snap.count.push(a + b);
+            }
+            snap
+        })
+        .collect();
+    source.add_histogram(
+        "h",
+        Histogram {
+            labels: make_labels(&[("id", "a")]),
+            config: ::histogram::Config::new(4, 16).unwrap(),
+            timestamps: ts,
+            snapshots,
+        },
+    );
+    let engine = QueryEngine::new(Arc::new(source));
+    let start = (MS_EPOCH + 50) as f64 / 1e3;
+    let end = (MS_EPOCH + 550) as f64 / 1e3;
+    let range = |q: &str| {
+        let QueryResult::Matrix { result, .. } = engine
+            .query_range(q, start, end, 0.001)
+            .unwrap_or_else(|e| panic!("{q}: {e}"))
+        else {
+            panic!("{q}: not a matrix");
+        };
+        assert_eq!(result.len(), 1, "{q}: {result:?}");
+        result.into_iter().next().unwrap().values
+    };
+    let direct = range("histogram_quantile(0.5, h)");
+    let sub = range("last_over_time(histogram_quantile(0.5, h)[1ms:1ms])");
+    assert_eq!(direct.len(), 501);
+    let distinct: std::collections::BTreeSet<u64> =
+        direct.iter().map(|(_, v)| v.to_bits()).collect();
+    assert!(distinct.len() > 1, "the median does not move: {direct:?}");
+    assert_eq!(sub.len(), direct.len());
+    let differ: Vec<_> = direct.iter().zip(&sub).filter(|(d, s)| d != s).collect();
+    assert!(
+        differ.is_empty(),
+        "{} of {} differ, first {:?}",
+        differ.len(),
+        direct.len(),
+        differ.first()
+    );
+}
+
+/// A stride in seconds is the nearest nanosecond, not truncated:
+/// `1.001 * 1e9` is 1000999999.99..., which `as u64` made 1 ns short.
+#[test]
+fn a_stride_is_the_nearest_nanosecond() {
+    for (arg, want) in [
+        ("h, 1.001", 1_001_000_000),
+        ("h, 0.3", 300_000_000),
+        ("h, 15", 15_000_000_000),
+    ] {
+        assert_eq!(
+            super::parse_optional_stride(arg).unwrap(),
+            ("h", Some(want)),
+            "{arg}"
+        );
+    }
+    assert!(super::parse_optional_stride("h, 0").is_err());
+    assert!(super::parse_optional_stride("h, 1e-10").is_err());
+}
+
+/// A step of 1.001 s is 1_001_000_000 ns, so every step of a range query
+/// from a whole second lands on a millisecond. Truncating the scaled step
+/// gave 1 ns less, and the times drifted off the millisecond by 1 ns a step.
+#[test]
+fn a_step_of_1_001_s_stays_on_the_millisecond() {
+    let engine = QueryEngine::new(Arc::new(ms_grid_source()));
+    for mode in [RateMode::Grid, RateMode::Raw] {
+        let QueryResult::Matrix { result, .. } = engine
+            .query_range_opts(
+                "time()",
+                1000.0,
+                2001.0,
+                1.001,
+                &QueryOptions::with_rate_mode(mode),
+            )
+            .unwrap()
+        else {
+            panic!("not a matrix");
+        };
+        let off: Vec<_> = result[0]
+            .values
+            .iter()
+            .filter(|(t, _)| *t != (t * 1e3).round() / 1e3)
+            .collect();
+        assert!(
+            off.is_empty(),
+            "{mode:?}: {} off the millisecond, first {:?}",
+            off.len(),
+            off.first()
+        );
     }
 }

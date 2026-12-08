@@ -184,7 +184,7 @@ impl ParquetReader {
     pub fn time_range(&self) -> Option<(f64, f64)> {
         self.engine
             .time_range()
-            .map(|(lo, hi)| (lo as f64 / 1e9, hi as f64 / 1e9))
+            .map(|(lo, hi)| (crate::time::secs(lo), crate::time::secs(hi)))
     }
 
     /// Time range of data across all files in nanoseconds, or `None` if empty.

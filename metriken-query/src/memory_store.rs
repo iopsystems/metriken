@@ -259,7 +259,7 @@ impl MemoryStore {
             .read()
             .unwrap()
             .time_range()
-            .map(|(lo, hi)| (lo as f64 / 1e9, hi as f64 / 1e9))
+            .map(|(lo, hi)| (crate::time::secs(lo), crate::time::secs(hi)))
     }
 
     /// Full time extent of the stored data in nanoseconds, or `None` if empty.

@@ -158,6 +158,7 @@ pub mod parquet;
 pub(crate) mod promql;
 pub mod scope;
 pub mod segmented;
+pub(crate) mod time;
 pub mod union;
 
 #[cfg(any(test, feature = "fixtures"))]

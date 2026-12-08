@@ -257,7 +257,7 @@ pub(crate) fn reduce(
                 }
             };
             if let Some((v, band)) = point {
-                values[g].push((t as f64 / 1e9, v));
+                values[g].push((crate::time::secs(t), v));
                 bands[g].push(band);
             }
         }
@@ -308,7 +308,7 @@ pub(crate) fn heatmap(parts: Vec<Part>, times: &[u64]) -> Option<HistogramHeatma
             return;
         }
         let column = timestamps.len();
-        timestamps.push(t as f64 / 1e9);
+        timestamps.push(crate::time::secs(t));
         if !held {
             return;
         }
