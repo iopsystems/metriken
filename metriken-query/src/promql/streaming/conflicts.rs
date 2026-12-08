@@ -195,7 +195,12 @@ impl Conflicts {
             .into_iter()
             .map(|((series, a, b), times)| {
                 let first = *times.first().expect("a conflict has a time");
-                crate::Notice::conflict(series, vec![a, b], first as f64 / 1e9, times.len() as u64)
+                crate::Notice::conflict(
+                    series,
+                    vec![a, b],
+                    crate::time::secs(first),
+                    times.len() as u64,
+                )
             })
             .collect()
     }

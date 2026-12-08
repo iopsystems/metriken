@@ -192,7 +192,7 @@ impl SegmentedParquetReader {
     /// Full time extent across all segments in seconds, or `None` if empty.
     pub fn time_range(&self) -> Option<(f64, f64)> {
         self.time_range_ns()
-            .map(|(lo, hi)| (lo as f64 / 1e9, hi as f64 / 1e9))
+            .map(|(lo, hi)| (crate::time::secs(lo), crate::time::secs(hi)))
     }
 
     /// Sampling interval in seconds; the finest across all segments.
@@ -952,7 +952,7 @@ pub(crate) mod tests {
         let mut rows: Vec<(u64, u64)> =
             (0..19).map(|k| (first + k * 103_000_000, 10 * k)).collect();
         rows.push((last, 190));
-        let round_trip = ((last as f64 / 1e9) * 1e9) as u64;
+        let round_trip = crate::time::nanos(crate::time::secs(last));
         assert!(round_trip < last, "the fixture reproduces the rounding");
         let pool = BufferPool::new(64 * 1024 * 1024);
         let r = SegmentedParquetReader::open_bytes_with_pool(
@@ -963,8 +963,8 @@ pub(crate) mod tests {
         let result = r
             .query_range(
                 "rate(cpu_cycles[1s])",
-                first as f64 / 1e9,
-                last as f64 / 1e9,
+                crate::time::secs(first),
+                crate::time::secs(last),
                 1.0,
             )
             .unwrap();
@@ -987,7 +987,7 @@ pub(crate) mod tests {
         use crate::MetricsSource;
         let first: u64 = 1_790_832_062_002_000_539;
         assert!(
-            ((first as f64 / 1e9) * 1e9).round() as u64 > first,
+            crate::time::nanos(crate::time::secs(first)) > first,
             "the fixture reproduces the rounding"
         );
         let rows: Vec<(u64, Vec<u64>)> = (0..3u64)
@@ -1002,8 +1002,8 @@ pub(crate) mod tests {
         let query = |start: u64| {
             r.query_range(
                 "histogram_irate(latency)",
-                start as f64 / 1e9,
-                (first + 2_000_000_000) as f64 / 1e9,
+                crate::time::secs(start),
+                crate::time::secs(first + 2_000_000_000),
                 1.0,
             )
             .map(|res| format!("{res:?}"))
