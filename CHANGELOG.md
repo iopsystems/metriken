@@ -38,6 +38,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   For example, a 1 ms-step range query from 1700000000.050 to
   1700000000.550 returned 502 points, the first at 1700000000.049, before
   the start; it now returns 501 points from 1700000000.050.
+- **Fixed:** `round`, `clamp`, the other math functions, `sort`, `sort_desc`,
+  `timestamp` and `label_join` over `histogram_quantile(...)`, alone or over
+  `sum`, `sum by` and `sum without`, failed with "requires a series-typed
+  vector argument" in metriken-query 0.53.0. They now apply to each quantile
+  series. The result has no `__name__`; `label_join` keeps the `quantile`
+  label and the bands. Its points stay at the histogram's row times, so
+  `timestamp(histogram_quantile(...))` is the row's time (1008.0 for an
+  instant query at 1008.5 over rows on whole seconds). As for
+  `histogram_quantile` itself, a binary operator against a vector, `time()`
+  or `scalar(...)`, and an aggregation over the result, are refused; one
+  against a number applies.
 
 ### metriken-query 0.53.0
 
