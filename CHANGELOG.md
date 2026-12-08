@@ -200,6 +200,20 @@ Requires metriken-storage 0.14.2.
   kept under a fresh uuid as rows of its origin (metriken-storage's
   `SourceInfo::identity`), as it lists a copy under the origin's uuid.
 
+### metriken-storage (unreleased)
+
+- **Added:** `reindex::reindex_archive` (feature `write`) does what
+  `reindex::reindex` does over an `ArchiveMut` the caller already holds
+  (from `ArchiveMut::open`, `create` or `create_in_memory`), so a caller
+  that is already editing the archive need not drop its handle and reopen
+  the file: the reopen is refused as `InUse` while a child process forked
+  during the hold has not exec'd or exited, and another process can open
+  the file in between. It refuses an archive before schema 5 as `reindex`
+  does, with an error that names no path.
+- **Changed:** every error `reindex::reindex` returns after opening the
+  archive now starts with the archive's path, where only the schema
+  refusal did.
+
 ### metriken-storage 0.15.0
 
 Requires dendro 0.8.3.

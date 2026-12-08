@@ -575,6 +575,65 @@ fn a_reindex_restores_the_open_parts_in_place() {
     assert_eq!(read(&reader), want_read);
 }
 
+/// `reindex_archive` over a handle the caller already holds restores every
+/// index's open parts, and a second pass on the same handle finds them
+/// current.
+#[cfg(feature = "rez")]
+#[test]
+fn a_reindex_over_a_held_archive_restores_the_open_parts() {
+    use dendro::archive::ArchiveMut;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("held.dendro");
+    record(&path, false, true, None);
+    let stripped = drop_open_frames(&path);
+    assert!(stripped > 0);
+
+    let mut db = ArchiveMut::open(&path).unwrap();
+    let got = metriken_storage::reindex::reindex_archive(&mut db).unwrap();
+    assert_eq!(got.replaced, stripped as u64, "{got:?}");
+    let again = metriken_storage::reindex::reindex_archive(&mut db).unwrap();
+    assert_eq!(again.replaced, 0, "{again:?}");
+    assert_eq!(again.current, got.current + got.replaced, "{again:?}");
+    drop(db);
+
+    assert_eq!(
+        drop_open_frames(&path),
+        stripped,
+        "every index held open parts again"
+    );
+}
+
+/// An archive before schema 5 is refused through `reindex_archive` too, with
+/// an error that names no path; `reindex` prefixes the path.
+#[cfg(feature = "rez")]
+#[test]
+fn a_reindex_over_a_held_archive_refuses_before_schema_5() {
+    use dendro::archive::ArchiveMut;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.dendro");
+    record(&path, false, true, None);
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .pragma_update(None, "user_version", 4)
+        .unwrap();
+
+    let mut db = ArchiveMut::open(&path).unwrap();
+    let err = metriken_storage::reindex::reindex_archive(&mut db)
+        .unwrap_err()
+        .to_string();
+    assert!(err.starts_with("schema 4 keeps"), "{err}");
+    drop(db);
+    let err = metriken_storage::reindex::reindex(&path)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.starts_with(&format!("{}: schema 4 keeps", path.display())),
+        "{err}"
+    );
+}
+
 /// Two sources recorded with the same labels, finalized.
 fn record_twins(path: &Path) {
     let mut writer = ArchiveWriter::create(path, WriterConfig::default()).unwrap();

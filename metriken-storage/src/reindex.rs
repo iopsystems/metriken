@@ -33,8 +33,10 @@ pub struct Reindexed {
 ///
 /// A segment whose index another producer wrote, or a later version of this
 /// crate, is left as it is, so an older build cannot replace a newer index.
-/// The archive must not be open for writing elsewhere: this takes dendro's
-/// writer lock.
+/// Opens the archive with [`ArchiveMut::open`], which is refused while any
+/// other connection holds it, a reader included, and holds it against every
+/// other open until done. A caller that already holds an [`ArchiveMut`] on
+/// the archive calls [`reindex_archive`] instead.
 ///
 /// Refuses an archive before schema 5. There a segment's index is a column
 /// of its row, after its bytes: a re-index would rewrite every segment, and
@@ -43,13 +45,23 @@ pub struct Reindexed {
 /// `recording snapshot` does).
 pub fn reindex(path: &Path) -> Result<Reindexed, Box<dyn Error>> {
     let mut db = ArchiveMut::open(path)?;
+    reindex_archive(&mut db).map_err(|e| format!("{}: {e}", path.display()).into())
+}
+
+/// [`reindex`] over an [`ArchiveMut`] the caller already holds, without
+/// reopening the file. Runs one transaction per stream that has an index to
+/// replace, and leaves `db` open. A recording's writer thread holds its own
+/// `ArchiveMut`, which this cannot reach.
+///
+/// Refuses an archive before schema 5, as [`reindex`] does; the error
+/// names no path.
+pub fn reindex_archive(db: &mut ArchiveMut) -> Result<Reindexed, Box<dyn Error>> {
     let schema = db.schema_version()?;
     if schema < 5 {
         return Err(format!(
-            "{}: schema {schema} keeps each segment's index in its row, after its bytes, \
+            "schema {schema} keeps each segment's index in its row, after its bytes, \
              so indexes there cost a read of every segment; copy it into a current \
-             archive first",
-            path.display()
+             archive first"
         )
         .into());
     }
