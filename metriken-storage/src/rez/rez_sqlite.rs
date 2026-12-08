@@ -1393,12 +1393,20 @@ mod tests {
             let err = RezDb::open(&path).err().expect("not a database");
             assert_eq!(err, not_a_database(&path), "{len} bytes");
         }
-        // SQLite treats a file of 0 or 1 bytes as an empty database.
+        // SQLite's unix VFS reports a 1-byte file as 0 bytes long
+        // (`unixFileSize`, SQLite ticket #3260), so on unix it opens a 0- or
+        // 1-byte file as an empty database. The Windows VFS reports the 1
+        // byte, and SQLite refuses the file as not a database.
         for (name, len) in [("empty", 0usize), ("one", 1)] {
             let path = dir.path().join(name);
             std::fs::write(&path, vec![0x07u8; len]).unwrap();
             assert!(!RezDb::is_dendro(&path).unwrap(), "{len} bytes");
-            RezDb::open(&path).unwrap();
+            if cfg!(windows) && len == 1 {
+                let err = RezDb::open(&path).err().expect("not a database");
+                assert_eq!(err, not_a_database(&path), "{len} bytes");
+            } else {
+                RezDb::open(&path).unwrap();
+            }
         }
         let path = dir.path().join("missing");
         let missing = format!(
