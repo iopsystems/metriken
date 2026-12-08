@@ -20,7 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a per-device histogram summed from a BPF map, which `CounterHistogramGroup`
   (incremented one value at a time) cannot hold.
 
-### metriken-query (unreleased)
+### metriken-query 0.53.1
+
+Requires metriken-storage 0.15.0.
 
 - **Fixed:** in metriken-query 0.53.0 and earlier, a time a query returned
   could differ in the last digit from Prometheus's: near 1.7e9 s about a
@@ -37,7 +39,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that is a whole number of milliseconds is now read as that millisecond.
   For example, a 1 ms-step range query from 1700000000.050 to
   1700000000.550 returned 502 points, the first at 1700000000.049, before
-  the start; it now returns 501 points from 1700000000.050.
+  the start; it now returns 501 points from 1700000000.050. A step or
+  stride that is not a whole number of milliseconds is rounded to the
+  nearest nanosecond, where it was truncated, so a stride of at least
+  0.5 ns and under 1 ns, refused in 0.53.0, is now 1 ns.
 - **Fixed:** `round`, `clamp`, the other math functions, `sort`, `sort_desc`,
   `timestamp` and `label_join` over `histogram_quantile(...)`, alone or over
   `sum`, `sum by` and `sum without`, failed with "requires a series-typed
@@ -200,7 +205,9 @@ Requires metriken-storage 0.14.2.
   kept under a fresh uuid as rows of its origin (metriken-storage's
   `SourceInfo::identity`), as it lists a copy under the origin's uuid.
 
-### metriken-storage (unreleased)
+### metriken-storage 0.15.1
+
+Requires dendro 0.8.3.
 
 - **Added:** `reindex::reindex_archive` (feature `write`) does what
   `reindex::reindex` does over an `ArchiveMut` the caller already holds
@@ -212,7 +219,8 @@ Requires metriken-storage 0.14.2.
   does, with an error that names no path.
 - **Changed:** every error `reindex::reindex` returns after opening the
   archive now starts with the archive's path, where only the schema
-  refusal did.
+  refusal did; such an error is now a message and no longer downcasts to
+  `dendro::Error`. An error from opening the archive is returned as it was.
 
 ### metriken-storage 0.15.0
 
