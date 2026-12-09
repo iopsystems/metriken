@@ -310,3 +310,139 @@ fn a_name_like_a_repeat_key_keeps_its_own_column() {
         &[("", 100.0)],
     );
 }
+
+/// Copy the archive at `src` to `dest`, keeping only `metrics`.
+fn trim(src: &Path, dest: &Path, metrics: &[&str]) {
+    use std::collections::BTreeSet;
+
+    use dendro::archive::{Archive, ArchiveMut};
+    use dendro::rewrite::{copy_sources_into, CopySpec};
+    use metriken_storage::writer::Encoder;
+    use metriken_storage::{default_compression, segment_props, KeepMetrics};
+
+    let metrics: BTreeSet<String> = metrics.iter().map(|m| m.to_string()).collect();
+    let keep = KeepMetrics::new(&metrics);
+    let spec = CopySpec {
+        keep_columns: Some(&keep),
+        writer_props: Some(segment_props(default_compression())),
+        ..CopySpec::everything()
+    };
+    let src = Archive::open(src).unwrap();
+    let encoder = Encoder::for_archive(&src).unwrap();
+    let mut dst = ArchiveMut::create(dest).unwrap();
+    dst.transaction(|tx| copy_sources_into(&src, tx, &spec, &encoder))
+        .unwrap();
+}
+
+/// Each sealed segment's value columns in the archive at `path`, and
+/// whether each has both of its own window sidecars; also any sidecar whose
+/// column is not in the segment. A column named `""` has the bare pair,
+/// which is the table-level one and always kept, so it is left out.
+fn sidecars(path: &Path) -> Vec<(String, bool)> {
+    use dendro::archive::Archive;
+    use metriken_storage::Catalog;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    let id = DendroCatalog::open(path).unwrap().sources().unwrap()[0].id;
+    let db = Archive::open(path).unwrap();
+    let mut out = Vec::new();
+    for stream in db.all_streams(id).unwrap() {
+        for (seq, _) in db.read_segment_meta(id, &stream).unwrap() {
+            let bytes = db.read_segment_bytes(id, &stream, seq).unwrap().unwrap();
+            let builder =
+                ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes)).unwrap();
+            let names: Vec<String> = builder
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| f.name().clone())
+                .collect();
+            let structural = |n: &str| n == "timestamp" || n.starts_with(':') || n == "occupant";
+            for name in &names {
+                if structural(name) {
+                    continue;
+                }
+                if let Some(column) = name
+                    .strip_suffix(":window_begin")
+                    .or_else(|| name.strip_suffix(":window_width"))
+                {
+                    let buckets = format!("{column}:buckets");
+                    if !names.iter().any(|n| n == column || *n == buckets) {
+                        out.push((format!("{name} without its column"), false));
+                    }
+                    continue;
+                }
+                let column = name.strip_suffix(":buckets").unwrap_or(name);
+                let has = |suffix: &str| names.contains(&format!("{column}{suffix}"));
+                out.push((
+                    format!("{stream}/{name}"),
+                    has(":window_begin") && has(":window_width"),
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Two series of a histogram `latency`, both named `latency`, told apart
+/// by `id`, and the two series of `cpu_usage` beside them.
+fn two_histograms(t: u64) -> Snapshot {
+    let Snapshot::V2(mut v2) = two_series(t) else {
+        unreachable!()
+    };
+    for id in ["0", "1"] {
+        let mut h = histogram::Histogram::new(2, 10).unwrap();
+        h.add(t + 1, 1).unwrap();
+        v2.histograms.push(metriken_exposition::Histogram::new(
+            "latency".into(),
+            h,
+            meta(&[("id", id)]),
+        ));
+    }
+    Snapshot::V2(v2)
+}
+
+/// A copy trimmed to a metric keeps the window sidecars of each of its
+/// columns, sealed and from the live tail, including a `<name>#<n>` column
+/// of a repeated name, a histogram's, and a column whose metric is named
+/// only in its `metric` metadata (issue #461).
+#[test]
+fn a_trimmed_copy_keeps_each_repeated_columns_windows() {
+    type Case = (fn(u64) -> Snapshot, &'static [&'static str]);
+    let cases: [Case; 4] = [
+        (two_series, &["cpu_usage"]),
+        (external, &["requests", "queue_depth"]),
+        (two_histograms, &["latency"]),
+        (kind_only, &["x"]),
+    ];
+    for (snapshot, metrics) in cases {
+        for finalize in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("src.dendro");
+            write(&src, snapshot, finalize);
+            let dest = dir.path().join("trimmed.dendro");
+            trim(&src, &dest, metrics);
+
+            let columns = sidecars(&dest);
+            assert!(
+                columns.iter().any(|(name, _)| name.contains('#')),
+                "{metrics:?}, finalize {finalize}: no repeated column in the copy: {columns:?}"
+            );
+            let missing: Vec<_> = columns.iter().filter(|(_, ok)| !ok).collect();
+            assert!(
+                missing.is_empty(),
+                "{metrics:?}, finalize {finalize}: {missing:?}"
+            );
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.dendro");
+    write(&src, external, true);
+    let dest = dir.path().join("trimmed.dendro");
+    trim(&src, &dest, &["requests"]);
+    rates(
+        answer(&open(&dest), "rate(requests[2s])", "path"),
+        &[("/a", 5.0), ("/b", 7.0)],
+    );
+}
