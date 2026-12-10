@@ -205,6 +205,19 @@ Requires metriken-storage 0.14.2.
   kept under a fresh uuid as rows of its origin (metriken-storage's
   `SourceInfo::identity`), as it lists a copy under the origin's uuid.
 
+### metriken-storage (unreleased)
+
+- **Fixed:** in metriken-storage 0.15.0 and 0.15.1, a copy trimmed with
+  `KeepMetrics` dropped the per-row acquisition windows (the
+  `<column>:window_begin` and `<column>:window_width` columns) of a V2
+  table's `<name>#<n>` column, which 0.15.0 gives each entry that repeats a
+  name with another kind or other metadata. The values were copied; a query
+  of the copy took the column's window from the table-level pair, which can
+  belong to another metric, or had none. `KeepMetrics` now keeps a column's
+  window columns, a histogram column's included, when it keeps the column.
+  The original archive was never affected; a trimmed copy made by 0.15.0 or
+  0.15.1 has to be made again.
+
 ### metriken-storage 0.15.1
 
 Requires dendro 0.8.3.
