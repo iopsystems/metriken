@@ -994,12 +994,11 @@ fn precedence(opts: &QueryOptions) -> Precedence {
 }
 
 impl MetricsSource for ArchiveReader {
-    /// The query-selected source's counter table interval in seconds.
-    /// Recordings use the longest interval among children holding the name;
-    /// a union uses its holding table, with each table's measured interval.
-    /// A process group uses its finest source holding the counter, as queries
-    /// do. An unknown name or a source that cannot be selected returns the
-    /// archive interval.
+    /// The interval in seconds of the table holding counter `name`: across
+    /// recordings or files, the longest of them; an unknown name, or a name
+    /// whose read is refused, returns `interval()`. Errors while planning
+    /// the read or building its engine are swallowed and return `interval()`.
+    /// `CounterRows::interval` is each series' own table interval.
     fn counter_interval(&self, name: &str) -> f64 {
         if !self.has_counter(name) {
             return self.interval();
@@ -1007,18 +1006,43 @@ impl MetricsSource for ArchiveReader {
         let query = format!("{{__name__={}}}", serde_json::to_string(name).unwrap());
         Plan::new(self, &query, None, Precedence::Recording)
             .and_then(|plan| engine(&plan, &query))
-            .map(|engine| engine.data_source().counter_interval(name))
+            .map(|engine| match engine.source_groups() {
+                None => engine.data_source().counter_interval(name),
+                Some(groups) => groups
+                    .parts
+                    .iter()
+                    .filter_map(|part| {
+                        let holding_interval = |source: &dyn DataSource| {
+                            source
+                                .counter_names()
+                                .iter()
+                                .any(|n| n == name)
+                                .then(|| source.counter_interval(name))
+                        };
+                        match part {
+                            Part::Single(source) => holding_interval(source.as_ref()),
+                            Part::Group(members) => members
+                                .iter()
+                                .filter_map(|m| holding_interval(m.raw.as_ref()))
+                                .max_by(f64::total_cmp),
+                        }
+                    })
+                    .max_by(f64::total_cmp)
+                    .unwrap_or_else(|| self.interval()),
+            })
             .unwrap_or_else(|_| self.interval())
     }
 
-    /// The query-selected series' stored counter rows with recording labels
-    /// and inclusive range bounds, without interpolation or gap filling.
+    /// Stored counter rows with recording labels and inclusive nanosecond
+    /// bounds. Process groups return each member's rows separately, clipped
+    /// to that member's inclusive span; see [`MetricsSource::counter_rows`].
     fn counter_rows(
         &self,
         name: &str,
         filter: &metriken_storage::Labels,
-        range: Option<(f64, f64)>,
+        range: Option<(u64, u64)>,
     ) -> Result<Vec<crate::CounterRows>, QueryError> {
+        let (start, end) = crate::counter_rows::bounds(range)?;
         if !self.has_counter(name) {
             return crate::counter_rows::missing(self, name);
         }
@@ -1034,7 +1058,44 @@ impl MetricsSource for ArchiveReader {
             )],
         )?;
         let engine = engine(&plan, &query)?;
-        crate::counter_rows::read(&*engine.data_source(), name, filter, range)
+        let Some(groups) = engine.source_groups() else {
+            return crate::counter_rows::read(&*engine.data_source(), name, filter, range);
+        };
+        let mut rows = Vec::new();
+        for part in &groups.parts {
+            match part {
+                Part::Single(source) => rows.extend(crate::counter_rows::read(
+                    source.as_ref(),
+                    name,
+                    filter,
+                    range,
+                )?),
+                Part::Group(members) => {
+                    for member in members {
+                        let lo = start.max(member.lo);
+                        let hi = end.min(member.hi);
+                        if lo > hi {
+                            continue;
+                        }
+                        let mut entries = crate::counter_rows::read(
+                            member.raw.as_ref(),
+                            name,
+                            filter,
+                            Some((lo, hi)),
+                        )?;
+                        for entry in &mut entries {
+                            entry.member = Some(crate::CounterMember {
+                                uuid: member.uuid.clone(),
+                                catalog_index: member.catalog_index,
+                                epoch: member.epoch.clone(),
+                            });
+                        }
+                        rows.extend(entries);
+                    }
+                }
+            }
+        }
+        Ok(rows)
     }
 
     fn metric_unit(&self, name: &str) -> Option<String> {

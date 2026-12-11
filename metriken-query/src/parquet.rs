@@ -303,7 +303,7 @@ impl MetricsSource for ParquetReader {
         &self,
         name: &str,
         filter: &metriken_storage::Labels,
-        range: Option<(f64, f64)>,
+        range: Option<(u64, u64)>,
     ) -> Result<Vec<crate::CounterRows>, QueryError> {
         crate::counter_rows::read(&*self.inner, name, filter, range)
     }

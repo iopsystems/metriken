@@ -173,11 +173,12 @@ pub(crate) use metriken_storage::{buffer_pool, histogram_stream, labels, memory,
 
 #[cfg(feature = "archive")]
 pub use archive::eval_timestamps_for;
-pub use counter_rows::CounterRows;
+pub use counter_rows::{CounterMember, CounterRows};
 pub use display::{
     bucket_width, nice_bucket_secs, DisplayOptions, DisplayResult, DisplaySeries, EnvPoint, Reducer,
 };
 pub use memory_store::{MemoryStore, MemoryStoreBuilder};
+pub use metriken_storage::CounterValues;
 /// metriken-storage's label set: the labels `ParquetBuilder`'s `*_labeled`
 /// methods take, and the filter the `*_labels_matching` methods take, one
 /// matcher per label as `metriken_storage::MatchOp::encode` writes it.
@@ -502,30 +503,40 @@ pub trait MetricsSource: Send + Sync {
     /// Sampling interval in seconds.
     fn interval(&self) -> f64;
 
-    /// The row spacing in seconds of the table holding counter `name`.
-    /// The default returns [`interval`](Self::interval). Readers backed by
-    /// several tables follow [`metriken_storage::DataSource::counter_interval`]:
-    /// a union uses the holding table, and recordings or parquet files use
-    /// the longest interval among children holding the name. An archive
-    /// uses its query-selected source, including its table interval overrides.
+    /// The longest sampling interval in seconds among the tables holding
+    /// counter `name`, or [`interval`](Self::interval) when none does.
+    /// [`CounterRows::interval`] carries each series' own table interval.
+    /// The default returns [`interval`](Self::interval).
     fn counter_interval(&self, name: &str) -> f64 {
         let _ = name;
         self.interval()
     }
 
-    /// The exact stored rows of counter `name`, one entry per series.
-    /// `range` is in seconds, inclusive at both ends; `None` reads all rows.
-    /// Times stay at their stored nanoseconds, including the first row and
-    /// rows on either side of a gap, without interpolation or gap filling.
+    /// The exact stored rows of counter `name`, one entry per series, with
+    /// each series' own sampling interval in [`CounterRows::interval`].
+    /// `range` is in nanoseconds since the epoch, inclusive at both ends,
+    /// in the same unit as [`CounterRows::timestamps_ns`]; `None` reads all
+    /// rows. Nothing is interpolated, filled, shifted or dropped, including
+    /// first rows and rows on either side of a gap. An unbounded read holds
+    /// every matching row in memory.
+    ///
+    /// In a process group, each series has one entry per member, identified
+    /// by [`CounterRows::member`] and clipped to that member's inclusive span.
+    /// Entries of the same series from different
+    /// members describe the same process: pick one member per time range
+    /// rather than summing them. The query engine picks the finest member
+    /// covering the window (S9; see the `promql::streaming::per_source` module
+    /// documentation).
+    ///
     /// `filter` matches as [`counter_labels_matching`](Self::counter_labels_matching)
     /// does. Unknown names return an empty vector; a name held only as another
-    /// metric kind returns an error. Non-finite or reversed bounds return an
-    /// error. The default returns an unsupported error.
+    /// metric kind returns an error. Reversed bounds return an error.
+    /// The default returns an unsupported error.
     fn counter_rows(
         &self,
         name: &str,
         filter: &metriken_storage::Labels,
-        range: Option<(f64, f64)>,
+        range: Option<(u64, u64)>,
     ) -> Result<Vec<CounterRows>, QueryError> {
         let _ = (name, filter, range);
         Err(QueryError::Unsupported(
