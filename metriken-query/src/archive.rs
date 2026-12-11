@@ -995,9 +995,9 @@ fn precedence(opts: &QueryOptions) -> Precedence {
 
 impl MetricsSource for ArchiveReader {
     /// The interval in seconds of the table holding counter `name`: across
-    /// recordings or files, the longest of them; an unknown name, or a name
-    /// whose read is refused, returns `interval()`. Errors while planning
-    /// the read or building its engine are swallowed and return `interval()`.
+    /// recordings and tables, the longest of them; an unknown name, or a name
+    /// whose read is refused (any error planning the read), returns
+    /// `interval()`.
     /// `CounterRows::interval` is each series' own table interval.
     fn counter_interval(&self, name: &str) -> f64 {
         if !self.has_counter(name) {
@@ -1088,6 +1088,7 @@ impl MetricsSource for ArchiveReader {
                                 uuid: member.uuid.clone(),
                                 catalog_index: member.catalog_index,
                                 epoch: member.epoch.clone(),
+                                span_ns: (member.lo, member.hi),
                             });
                         }
                         rows.extend(entries);

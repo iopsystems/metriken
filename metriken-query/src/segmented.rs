@@ -233,7 +233,8 @@ impl SegmentedParquetReader {
 }
 
 impl MetricsSource for SegmentedParquetReader {
-    /// The spliced table's interval, including when several segments hold `name`.
+    /// The reader's interval, the finest among its segments: the segments
+    /// of one table are read as sharing one interval.
     fn counter_interval(&self, name: &str) -> f64 {
         metriken_storage::DataSource::counter_interval(&*self.source, name)
     }

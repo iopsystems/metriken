@@ -9,13 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### metriken-query (unreleased)
 
-- **Added:** `MetricsSource::counter_rows` returns stored rows per series,
-  with nanosecond times, exact values and each series' sampling interval.
-  Process groups return one entry per member. The optional nanosecond range
-  is inclusive at both ends; nothing is interpolated or filled.
-  `counter_interval` returns the longest interval among tables holding the
-  name. Both methods have defaults so existing implementors still compile.
-  `CounterRows`, `CounterMember` and `CounterValues` are exported at the crate root.
+- **Added:** `MetricsSource::counter_rows` returns a counter's stored rows for
+  each series a label filter matches: nanosecond times, the stored values,
+  and the series' sampling interval. The optional range is in nanoseconds
+  and inclusive at both ends. Nothing is interpolated or filled. In an
+  archive, a series from a process group or from a source whose producer
+  restarted has one entry per member.
+  `counter_interval` returns the longest interval among the tables holding
+  a counter. Both methods have defaults, so existing implementors still
+  compile. `CounterRows`, `CounterMember` and `CounterValues` are exported
+  at the crate root.
 
 ### metriken 0.11.8
 

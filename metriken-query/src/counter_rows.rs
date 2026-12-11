@@ -1,4 +1,4 @@
-//! Exact counter rows shared by the public readers.
+//! Stored counter rows shared by the public readers.
 
 use std::collections::BTreeMap;
 
@@ -8,7 +8,7 @@ use metriken_storage::{CounterValue, CounterValues, DataSource, Labels};
 use crate::MetricsSource;
 use crate::QueryError;
 
-/// One counter series' exact stored rows from one table or process-group member.
+/// One counter series' stored rows from one table or process-group member.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
 pub struct CounterRows {
@@ -17,29 +17,76 @@ pub struct CounterRows {
     /// Row times in nanoseconds since the epoch, ascending, as stored (not
     /// rounded to a grid).
     pub timestamps_ns: Vec<u64>,
-    /// Exact stored values, as integers or floats.
+    /// The stored values, as integers or floats. A series whose segments
+    /// stored it both ways is `Float`, which is not exact above 2^53.
     pub values: CounterValues,
     /// The sampling interval in seconds of the table producing this series.
     pub interval: f64,
-    /// The process-group member producing these rows, or `None` outside a group.
-    /// Entries of the same series from different members describe the same
-    /// process: pick one member per time range rather than summing them.
-    /// The query engine picks the finest member covering the window (S9;
-    /// see the `promql::streaming::per_source` module documentation).
+    /// The process-group member producing these rows, or `None` for a series
+    /// read from one source of one producer epoch. See [`MetricsSource::counter_rows`](crate::MetricsSource::counter_rows) for how entries of
+    /// one series from several members combine.
     pub member: Option<CounterMember>,
 }
 
-/// The identity of one process-group member: a source, or one producer epoch
-/// of a source.
+impl CounterRows {
+    /// A series' rows outside a process group (`member` is `None`), for a
+    /// [`MetricsSource`](crate::MetricsSource) implemented outside this crate.
+    pub fn new(
+        labels: BTreeMap<String, String>,
+        timestamps_ns: Vec<u64>,
+        values: CounterValues,
+        interval: f64,
+    ) -> Self {
+        Self {
+            labels,
+            timestamps_ns,
+            values,
+            interval,
+            member: None,
+        }
+    }
+
+    /// These rows as `member`'s.
+    pub fn with_member(mut self, member: CounterMember) -> Self {
+        self.member = Some(member);
+        self
+    }
+}
+
+/// One member of an archive's process group: a source, or one producer
+/// epoch of a source.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
 pub struct CounterMember {
-    /// The source's uuid, when available.
+    /// The source's uuid, when it has one.
     pub uuid: Option<String>,
-    /// The source's index in its catalog.
+    /// The source's index in its archive's catalog.
     pub catalog_index: usize,
-    /// The producer epoch, when available.
+    /// The producer epoch, when the source records one.
     pub epoch: Option<String>,
+    /// The time span this member's rows are clipped to, in nanoseconds since
+    /// the epoch, inclusive at both ends. A whole source is `(0, u64::MAX)`.
+    /// A producer epoch runs from its first row (0 for the first epoch) to
+    /// the nanosecond before the next epoch's first row (`u64::MAX` for the
+    /// last).
+    pub span_ns: (u64, u64),
+}
+
+impl CounterMember {
+    /// A member, for a [`MetricsSource`](crate::MetricsSource) implemented outside this crate.
+    pub fn new(
+        uuid: Option<String>,
+        catalog_index: usize,
+        epoch: Option<String>,
+        span_ns: (u64, u64),
+    ) -> Self {
+        Self {
+            uuid,
+            catalog_index,
+            epoch,
+            span_ns,
+        }
+    }
 }
 
 #[cfg(feature = "archive")]
@@ -549,6 +596,7 @@ mod dendro_tests {
                     uuid: info.uuid.clone(),
                     catalog_index: info.catalog_index,
                     epoch: Some("e1".to_string()),
+                    span_ns: (0, u64::MAX),
                 })
             );
             assert!((entry.interval - spacing as f64).abs() < 0.1);
@@ -590,6 +638,74 @@ mod dendro_tests {
     }
 
     #[test]
+    fn dendro_counter_rows_read_a_group_next_to_a_single_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed.dendro");
+        let mut writer = ArchiveWriter::create(&path, WriterConfig::default()).unwrap();
+        // host=a: a process group of two sources at 1 s and 10 s.
+        // host=b: one source at 30 s, outside any group.
+        for (host, epoch, spacing) in [("a", Some("e1"), 1), ("a", Some("e1"), 10), ("b", None, 30)]
+        {
+            let mut source = writer
+                .add_source(
+                    [("host".to_string(), host.to_string())].into(),
+                    epoch
+                        .map(|e| [("producer_epoch".to_string(), e.to_string())].into())
+                        .unwrap_or_default(),
+                    BASE,
+                )
+                .unwrap();
+            for tick in (0..=120).step_by(spacing) {
+                let staged = source
+                    .stage(&snapshot("process_count", tick), BASE + tick * S, 0)
+                    .unwrap();
+                writer.commit(vec![staged]).unwrap();
+            }
+            source.finalize((BASE + 120 * S, 0)).unwrap();
+        }
+        writer.join().unwrap();
+        let reader = open(&path);
+        let rows = reader
+            .counter_rows("count", &Labels::default(), None)
+            .unwrap();
+        assert_eq!(rows.len(), 3);
+        let mut labels: Vec<_> = rows.iter().map(|r| r.labels.clone()).collect();
+        labels.sort();
+        labels.dedup();
+        let mut listed = reader.counter_labels("count");
+        listed.sort();
+        assert_eq!(labels, listed);
+        let single = rows
+            .iter()
+            .find(|r| r.labels.get("host").map(String::as_str) == Some("b"))
+            .unwrap();
+        assert_eq!(single.member, None);
+        assert!((single.interval - 30.0).abs() < 0.1);
+        assert_eq!(
+            single.timestamps_ns,
+            (0..=120)
+                .step_by(30)
+                .map(|t| BASE + t * S)
+                .collect::<Vec<_>>()
+        );
+        assert!(rows
+            .iter()
+            .filter(|r| r.labels.get("host").map(String::as_str) == Some("a"))
+            .all(|r| r.member.is_some()));
+        // The longest interval across the group's members and the single
+        // source.
+        assert!((reader.counter_interval("count") - 30.0).abs() < 0.1);
+        let a = reader
+            .counter_rows("count", &[("host", "a")].into(), None)
+            .unwrap();
+        assert_eq!(a.len(), 2);
+        let b = reader
+            .counter_rows("count", &[("host", "b")].into(), None)
+            .unwrap();
+        assert_eq!(b, vec![single.clone()]);
+    }
+
+    #[test]
     fn dendro_counter_rows_clip_members_to_producer_epochs() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("epochs.dendro");
@@ -625,7 +741,10 @@ mod dendro_tests {
             .unwrap();
         assert_eq!(rows.len(), 2);
         let info = &reader.sources()[0];
-        for (epoch, ticks) in [("e1", vec![0, 1]), ("e2", vec![2, 3, 4])] {
+        for (epoch, ticks, span) in [
+            ("e1", vec![0, 1], (0, BASE + 2 * S - 1)),
+            ("e2", vec![2, 3, 4], (BASE + 2 * S, u64::MAX)),
+        ] {
             let entry = rows
                 .iter()
                 .find(|r| r.member.as_ref().unwrap().epoch.as_deref() == Some(epoch))
@@ -636,6 +755,7 @@ mod dendro_tests {
                     uuid: info.uuid.clone(),
                     catalog_index: info.catalog_index,
                     epoch: Some(epoch.to_string()),
+                    span_ns: span,
                 })
             );
             assert!((entry.interval - 1.0).abs() < 0.1);

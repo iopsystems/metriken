@@ -506,13 +506,17 @@ pub trait MetricsSource: Send + Sync {
     /// The longest sampling interval in seconds among the tables holding
     /// counter `name`, or [`interval`](Self::interval) when none does.
     /// [`CounterRows::interval`] carries each series' own table interval.
-    /// The default returns [`interval`](Self::interval).
+    /// A table is read as having one interval: a reader that splices
+    /// segments of one table reports one interval for all of them. The
+    /// default returns [`interval`](Self::interval), so a source that wraps
+    /// another must forward this method and
+    /// [`counter_rows`](Self::counter_rows).
     fn counter_interval(&self, name: &str) -> f64 {
         let _ = name;
         self.interval()
     }
 
-    /// The exact stored rows of counter `name`, one entry per series, with
+    /// The stored rows of counter `name`, one entry per series, with
     /// each series' own sampling interval in [`CounterRows::interval`].
     /// `range` is in nanoseconds since the epoch, inclusive at both ends,
     /// in the same unit as [`CounterRows::timestamps_ns`]; `None` reads all
@@ -520,18 +524,25 @@ pub trait MetricsSource: Send + Sync {
     /// first rows and rows on either side of a gap. An unbounded read holds
     /// every matching row in memory.
     ///
-    /// In a process group, each series has one entry per member, identified
-    /// by [`CounterRows::member`] and clipped to that member's inclusive span.
-    /// Entries of the same series from different
-    /// members describe the same process: pick one member per time range
-    /// rather than summing them. The query engine picks the finest member
-    /// covering the window (S9; see the `promql::streaming::per_source` module
-    /// documentation).
+    /// In an archive, a series read from a process group (several sources
+    /// recording one producer process), or from a source whose producer
+    /// restarted, has one entry per member, identified by
+    /// [`CounterRows::member`] and clipped to that member's span
+    /// ([`CounterMember::span_ns`]). Members from different sources with the
+    /// same `epoch` recorded the same run of the producer, possibly at
+    /// different intervals: use one of them for each time range, and do not
+    /// add them. Members of one source with
+    /// different `epoch` values are successive runs of the producer that do
+    /// not overlap in time, and the counter restarts between them: add
+    /// their increases. A PromQL query over a process group uses, at each
+    /// point, the finest member whose rows cover the function's window.
     ///
     /// `filter` matches as [`counter_labels_matching`](Self::counter_labels_matching)
-    /// does. Unknown names return an empty vector; a name held only as another
-    /// metric kind returns an error. Reversed bounds return an error.
-    /// The default returns an unsupported error.
+    /// does. Unknown names return an empty vector. These return an error:
+    /// a name held only as another metric kind, reversed bounds, and, in an
+    /// archive, every case where a query of the name is refused (for
+    /// example, the name held as different kinds in two recordings, or one
+    /// series stored in two tables of one recording). The default returns an unsupported error.
     fn counter_rows(
         &self,
         name: &str,
