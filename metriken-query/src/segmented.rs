@@ -233,6 +233,21 @@ impl SegmentedParquetReader {
 }
 
 impl MetricsSource for SegmentedParquetReader {
+    /// The spliced table's interval, including when several segments hold `name`.
+    fn counter_interval(&self, name: &str) -> f64 {
+        metriken_storage::DataSource::counter_interval(&*self.source, name)
+    }
+
+    /// The selected counter's stored rows, with inclusive range bounds.
+    fn counter_rows(
+        &self,
+        name: &str,
+        filter: &metriken_storage::Labels,
+        range: Option<(f64, f64)>,
+    ) -> Result<Vec<crate::CounterRows>, QueryError> {
+        crate::counter_rows::read(&*self.source, name, filter, range)
+    }
+
     fn metric_unit(&self, name: &str) -> Option<String> {
         crate::one_unit(self.engine.metric_units(name))
     }

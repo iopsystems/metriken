@@ -148,6 +148,7 @@ mod archive;
 pub(crate) mod batch_rate;
 #[cfg(all(test, feature = "archive"))]
 mod conformance;
+mod counter_rows;
 pub mod display;
 #[cfg(feature = "archive")]
 mod listed;
@@ -172,6 +173,7 @@ pub(crate) use metriken_storage::{buffer_pool, histogram_stream, labels, memory,
 
 #[cfg(feature = "archive")]
 pub use archive::eval_timestamps_for;
+pub use counter_rows::CounterRows;
 pub use display::{
     bucket_width, nice_bucket_secs, DisplayOptions, DisplayResult, DisplaySeries, EnvPoint, Reducer,
 };
@@ -499,6 +501,37 @@ pub trait MetricsSource: Send + Sync {
 
     /// Sampling interval in seconds.
     fn interval(&self) -> f64;
+
+    /// The row spacing in seconds of the table holding counter `name`.
+    /// The default returns [`interval`](Self::interval). Readers backed by
+    /// several tables follow [`metriken_storage::DataSource::counter_interval`]:
+    /// a union uses the holding table, and recordings or parquet files use
+    /// the longest interval among children holding the name. An archive
+    /// uses its query-selected source, including its table interval overrides.
+    fn counter_interval(&self, name: &str) -> f64 {
+        let _ = name;
+        self.interval()
+    }
+
+    /// The exact stored rows of counter `name`, one entry per series.
+    /// `range` is in seconds, inclusive at both ends; `None` reads all rows.
+    /// Times stay at their stored nanoseconds, including the first row and
+    /// rows on either side of a gap, without interpolation or gap filling.
+    /// `filter` matches as [`counter_labels_matching`](Self::counter_labels_matching)
+    /// does. Unknown names return an empty vector; a name held only as another
+    /// metric kind returns an error. Non-finite or reversed bounds return an
+    /// error. The default returns an unsupported error.
+    fn counter_rows(
+        &self,
+        name: &str,
+        filter: &metriken_storage::Labels,
+        range: Option<(f64, f64)>,
+    ) -> Result<Vec<CounterRows>, QueryError> {
+        let _ = (name, filter, range);
+        Err(QueryError::Unsupported(
+            "source does not support raw counter rows".to_string(),
+        ))
+    }
 
     /// Convenience: the `source` key from file metadata (e.g. `"rezolus"`).
     /// Returns an empty string if absent.

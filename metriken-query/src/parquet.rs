@@ -292,6 +292,22 @@ impl ParquetReader {
 }
 
 impl MetricsSource for ParquetReader {
+    /// The longest interval among the parquet children holding `name`, or the
+    /// reader interval when the name is unknown.
+    fn counter_interval(&self, name: &str) -> f64 {
+        metriken_storage::DataSource::counter_interval(&*self.inner, name)
+    }
+
+    /// The selected counter's stored rows, with inclusive range bounds.
+    fn counter_rows(
+        &self,
+        name: &str,
+        filter: &metriken_storage::Labels,
+        range: Option<(f64, f64)>,
+    ) -> Result<Vec<crate::CounterRows>, QueryError> {
+        crate::counter_rows::read(&*self.inner, name, filter, range)
+    }
+
     fn metric_unit(&self, name: &str) -> Option<String> {
         crate::one_unit(self.engine.metric_units(name))
     }

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### metriken-query (unreleased)
+
+- **Added:** `MetricsSource::counter_rows` returns exact stored counter values
+  and nanosecond row times, including first rows and gaps, with an optional
+  inclusive time range and label filter. `counter_interval` reports the
+  counter table's sampling interval. Both methods have defaults for external
+  implementations, and `CounterRows` is exported at the crate root.
+
 ### metriken 0.11.8
 
 - **Added:** `RwLockCounterHistogramGroup`, a counting histogram group whose
