@@ -140,8 +140,18 @@ impl<'a> Plan<'a> {
                  exclude several values, {label}!~\"a|b\")"
             )));
         }
-        let labels = reader.series_labels();
         let selectors = crate::promql::selectors(query)?;
+        Self::selecting(reader, query, scope, precedence, selectors)
+    }
+
+    fn selecting(
+        reader: &'a ArchiveReader,
+        query: &str,
+        scope: Option<&'a crate::Scope>,
+        precedence: Precedence,
+        selectors: Vec<crate::promql::Selector>,
+    ) -> Result<Self, QueryError> {
+        let labels = reader.series_labels();
         let mut referenced: Vec<String> = selectors
             .iter()
             .flat_map(|(names, _)| names.iter().cloned())
@@ -984,6 +994,111 @@ fn precedence(opts: &QueryOptions) -> Precedence {
 }
 
 impl MetricsSource for ArchiveReader {
+    /// The interval in seconds of the table holding counter `name`: across
+    /// recordings and tables, the longest of them; an unknown name, or a name
+    /// whose read is refused (any error planning the read), returns
+    /// `interval()`.
+    /// `CounterRows::interval` is each series' own table interval.
+    fn counter_interval(&self, name: &str) -> f64 {
+        if !self.has_counter(name) {
+            return self.interval();
+        }
+        let query = format!("{{__name__={}}}", serde_json::to_string(name).unwrap());
+        Plan::new(self, &query, None, Precedence::Recording)
+            .and_then(|plan| engine(&plan, &query))
+            .map(|engine| match engine.source_groups() {
+                None => engine.data_source().counter_interval(name),
+                Some(groups) => groups
+                    .parts
+                    .iter()
+                    .filter_map(|part| {
+                        let holding_interval = |source: &dyn DataSource| {
+                            source
+                                .counter_names()
+                                .iter()
+                                .any(|n| n == name)
+                                .then(|| source.counter_interval(name))
+                        };
+                        match part {
+                            Part::Single(source) => holding_interval(source.as_ref()),
+                            Part::Group(members) => members
+                                .iter()
+                                .filter_map(|m| holding_interval(m.raw.as_ref()))
+                                .max_by(f64::total_cmp),
+                        }
+                    })
+                    .max_by(f64::total_cmp)
+                    .unwrap_or_else(|| self.interval()),
+            })
+            .unwrap_or_else(|_| self.interval())
+    }
+
+    /// Stored counter rows with recording labels and inclusive nanosecond
+    /// bounds. Process groups return each member's rows separately, clipped
+    /// to that member's inclusive span; see [`MetricsSource::counter_rows`].
+    fn counter_rows(
+        &self,
+        name: &str,
+        filter: &metriken_storage::Labels,
+        range: Option<(u64, u64)>,
+    ) -> Result<Vec<crate::CounterRows>, QueryError> {
+        let (start, end) = crate::counter_rows::bounds(range)?;
+        if !self.has_counter(name) {
+            return crate::counter_rows::missing(self, name);
+        }
+        let query = format!("{{__name__={}}}", serde_json::to_string(name).unwrap());
+        let plan = Plan::selecting(
+            self,
+            &query,
+            None,
+            Precedence::Recording,
+            vec![(
+                [name.to_string()].into(),
+                Selection::from_filter(filter.clone()),
+            )],
+        )?;
+        let engine = engine(&plan, &query)?;
+        let Some(groups) = engine.source_groups() else {
+            return crate::counter_rows::read(&*engine.data_source(), name, filter, range);
+        };
+        let mut rows = Vec::new();
+        for part in &groups.parts {
+            match part {
+                Part::Single(source) => rows.extend(crate::counter_rows::read(
+                    source.as_ref(),
+                    name,
+                    filter,
+                    range,
+                )?),
+                Part::Group(members) => {
+                    for member in members {
+                        let lo = start.max(member.lo);
+                        let hi = end.min(member.hi);
+                        if lo > hi {
+                            continue;
+                        }
+                        let mut entries = crate::counter_rows::read(
+                            member.raw.as_ref(),
+                            name,
+                            filter,
+                            Some((lo, hi)),
+                        )?;
+                        for entry in &mut entries {
+                            entry.member = Some(crate::CounterMember {
+                                uuid: member.uuid.clone(),
+                                catalog_index: member.catalog_index,
+                                epoch: member.epoch.clone(),
+                                span_ns: (member.lo, member.hi),
+                            });
+                        }
+                        rows.extend(entries);
+                    }
+                }
+            }
+        }
+        Ok(rows)
+    }
+
     fn metric_unit(&self, name: &str) -> Option<String> {
         crate::one_unit(ArchiveReader::metric_units(self, name))
     }
@@ -1345,6 +1460,54 @@ mod tests {
 
     fn archive(recordings: Vec<InMemorySource>) -> ArchiveReader {
         ArchiveReader::from_in_memory(recordings, None, BufferPool::new(16 << 20)).unwrap()
+    }
+
+    #[test]
+    fn counter_rows_select_series_across_recordings_and_tables() {
+        let reader = archive(vec![
+            recording(
+                &[("source", "a")],
+                vec![
+                    (
+                        "fast/one",
+                        counter_table("x", &[(&[("sampler", "fast")], 2)], 5),
+                    ),
+                    (
+                        "slow/two",
+                        counter_table("x", &[(&[("sampler", "slow")], 3)], 5),
+                    ),
+                ],
+            ),
+            recording(
+                &[("source", "b")],
+                vec![(
+                    "fast/one",
+                    counter_table("x", &[(&[("sampler", "fast")], 7)], 5),
+                )],
+            ),
+        ]);
+        let rows = reader.counter_rows("x", &Default::default(), None).unwrap();
+        assert_eq!(rows.len(), 3);
+        let mut labels: Vec<_> = rows.iter().map(|r| r.labels.clone()).collect();
+        labels.sort();
+        let mut listed = reader.counter_labels("x");
+        listed.sort();
+        assert_eq!(labels, listed);
+        for row in rows {
+            assert_eq!(row.timestamps_ns, [S, 2 * S, 3 * S, 4 * S, 5 * S]);
+        }
+        let filter = crate::selector_filter(r#"x{source="b",sampler=~"fast|slow"}"#).unwrap();
+        let rows = reader.counter_rows("x", &filter, None).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].labels.get("source").unwrap(), "b");
+        let metriken_storage::CounterValues::Int(values) = &rows[0].values else {
+            panic!("integer counter")
+        };
+        assert_eq!(values, &[7, 14, 21, 28, 35]);
+        assert!(reader
+            .counter_rows("x", &[("source", "absent")].into(), None)
+            .unwrap()
+            .is_empty());
     }
 
     /// The label sets (without `__name__`) of `query`'s series, with their
