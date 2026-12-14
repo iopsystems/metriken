@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
-### metriken-query (unreleased)
+### metriken-query 0.53.2
 
 - **Added:** `MetricsSource::counter_rows` returns a counter's stored rows for
   each series a label filter matches: nanosecond times, the stored values,
@@ -16,8 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   archive, a series from a process group or from a source whose producer
   restarted has one entry per member.
   `counter_interval` returns the longest interval among the tables holding
-  a counter. Both methods have defaults, so existing implementors still
-  compile. `CounterRows`, `CounterMember` and `CounterValues` are exported
+  a counter, or `interval()` when none does. Both methods have defaults, so
+  existing implementors compile. The default `counter_rows` returns an
+  unsupported error and the default `counter_interval` returns
+  `interval()`. A source that wraps another must forward both.
+  `CounterRows`, `CounterMember` and `CounterValues` are exported
   at the crate root.
 
 ### metriken 0.11.8
