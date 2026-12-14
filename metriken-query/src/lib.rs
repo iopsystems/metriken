@@ -148,6 +148,7 @@ mod archive;
 pub(crate) mod batch_rate;
 #[cfg(all(test, feature = "archive"))]
 mod conformance;
+mod counter_rows;
 pub mod display;
 #[cfg(feature = "archive")]
 mod listed;
@@ -172,10 +173,12 @@ pub(crate) use metriken_storage::{buffer_pool, histogram_stream, labels, memory,
 
 #[cfg(feature = "archive")]
 pub use archive::eval_timestamps_for;
+pub use counter_rows::{CounterMember, CounterRows};
 pub use display::{
     bucket_width, nice_bucket_secs, DisplayOptions, DisplayResult, DisplaySeries, EnvPoint, Reducer,
 };
 pub use memory_store::{MemoryStore, MemoryStoreBuilder};
+pub use metriken_storage::CounterValues;
 /// metriken-storage's label set: the labels `ParquetBuilder`'s `*_labeled`
 /// methods take, and the filter the `*_labels_matching` methods take, one
 /// matcher per label as `metriken_storage::MatchOp::encode` writes it.
@@ -499,6 +502,58 @@ pub trait MetricsSource: Send + Sync {
 
     /// Sampling interval in seconds.
     fn interval(&self) -> f64;
+
+    /// The longest sampling interval in seconds among the tables holding
+    /// counter `name`, or [`interval`](Self::interval) when none does.
+    /// [`CounterRows::interval`] carries each series' own table interval.
+    /// A table is read as having one interval: a reader that splices
+    /// segments of one table reports one interval for all of them. The
+    /// default returns [`interval`](Self::interval), so a source that wraps
+    /// another must forward this method and
+    /// [`counter_rows`](Self::counter_rows).
+    fn counter_interval(&self, name: &str) -> f64 {
+        let _ = name;
+        self.interval()
+    }
+
+    /// The stored rows of counter `name`, one entry per series, with
+    /// each series' own sampling interval in [`CounterRows::interval`].
+    /// `range` is in nanoseconds since the epoch, inclusive at both ends,
+    /// in the same unit as [`CounterRows::timestamps_ns`]; `None` reads all
+    /// rows. Nothing is interpolated, filled, shifted or dropped, including
+    /// first rows and rows on either side of a gap. An unbounded read holds
+    /// every matching row in memory.
+    ///
+    /// In an archive, a series read from a process group (several sources
+    /// recording one producer process), or from a source whose producer
+    /// restarted, has one entry per member, identified by
+    /// [`CounterRows::member`] and clipped to that member's span
+    /// ([`CounterMember::span_ns`]). Members from different sources with the
+    /// same `epoch` recorded the same run of the producer, possibly at
+    /// different intervals: use one of them for each time range, and do not
+    /// add them. Members of one source with
+    /// different `epoch` values are successive runs of the producer that do
+    /// not overlap in time, and the counter restarts between them: add
+    /// their increases. A PromQL query over a process group uses, at each
+    /// point, the finest member whose rows cover the function's window.
+    ///
+    /// `filter` matches as [`counter_labels_matching`](Self::counter_labels_matching)
+    /// does. Unknown names return an empty vector. These return an error:
+    /// a name held only as another metric kind, reversed bounds, and, in an
+    /// archive, every case where a query of the name is refused (for
+    /// example, the name held as different kinds in two recordings, or one
+    /// series stored in two tables of one recording). The default returns an unsupported error.
+    fn counter_rows(
+        &self,
+        name: &str,
+        filter: &metriken_storage::Labels,
+        range: Option<(u64, u64)>,
+    ) -> Result<Vec<CounterRows>, QueryError> {
+        let _ = (name, filter, range);
+        Err(QueryError::Unsupported(
+            "source does not support raw counter rows".to_string(),
+        ))
+    }
 
     /// Convenience: the `source` key from file metadata (e.g. `"rezolus"`).
     /// Returns an empty string if absent.

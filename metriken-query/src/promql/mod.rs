@@ -1404,6 +1404,12 @@ impl QueryEngine {
             .map_or_else(Vec::new, |g| g.conflicts.notices())
     }
 
+    /// The process-group plan, when some recordings have multiple members.
+    #[cfg(feature = "archive")]
+    pub(crate) fn source_groups(&self) -> Option<&streaming::per_source::SourceGroups> {
+        self.groups.as_deref()
+    }
+
     /// The underlying `DataSource` this engine queries against — an `Arc`
     /// clone (refcount bump), not a copy. Lets a reader that wraps a
     /// `QueryEngine` (`ParquetReader`, `SegmentedParquetReader`) hand its raw
