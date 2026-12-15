@@ -8408,46 +8408,42 @@ fn date_functions_of_a_vector() {
     }
 }
 
-/// With no argument, an evaluation time 1 ns before 2024-03-01 00:00:00 is
-/// still 2024-02-29 23:59:59: the nanosecond time is truncated to whole
-/// seconds, never rounded up.
+/// With no argument, each function is `f(vector(time()))`: the field of the
+/// time a point is reported at, also where a sub-second step puts a point
+/// within nanoseconds of a whole second.
 #[test]
-fn date_functions_without_an_argument_floor_a_nanosecond_time() {
+fn date_functions_without_an_argument_match_a_vector_of_time() {
     let mut source = Memory::new(1000);
-    let ts: Vec<u64> = vec![1_709_251_100 * 1_000_000_000];
     source.add_gauge(
         "g",
         Gauge {
             labels: Labels::default(),
-            timestamps: ts,
+            timestamps: vec![1_709_251_100 * 1_000_000_000],
             values: vec![1i64].into(),
             windows: None,
         },
     );
     let engine = QueryEngine::new(Arc::new(source));
-    let t: u64 = 1_709_251_200 * 1_000_000_000 - 1;
-    let points: Arc<[u64]> = vec![t].into();
-    for (func, want) in [
-        ("hour", 23.0),
-        ("minute", 59.0),
-        ("day_of_month", 29.0),
-        ("month", 2.0),
-    ] {
-        let query = format!("{func}()");
-        let result = engine
-            .query_range_opts(
-                &query,
-                1_709_251_100.0,
-                1_709_251_300.0,
-                1.0,
-                &QueryOptions::with_rate_mode(RateMode::Grid)
-                    .with_eval_timestamps(Some(points.clone())),
-            )
-            .unwrap_or_else(|e| panic!("{query}: {e}"));
-        let vals = get_matrix_values(&result);
-        assert_eq!(vals.len(), 1, "{query}: {vals:?}");
-        assert_eq!(vals[0].len(), 1, "{query}: {vals:?}");
-        assert_eq!(vals[0][0].1, want, "{query}");
+    for mode in [RateMode::Grid, RateMode::Raw] {
+        for func in ["hour", "minute", "day_of_month", "month"] {
+            let run = |q: &str| {
+                let result = engine
+                    .query_range_opts(
+                        q,
+                        1_709_251_199.0,
+                        1_709_251_200.0,
+                        0.9999999,
+                        &QueryOptions::with_rate_mode(mode),
+                    )
+                    .unwrap_or_else(|e| panic!("{q}: {e}"));
+                get_matrix_values(&result)
+            };
+            let bare = run(&format!("{func}()"));
+            let of_time = run(&format!("{func}(vector(time()))"));
+            assert_eq!(bare.len(), 1, "{func}: {bare:?}");
+            assert_eq!(bare[0].len(), 2, "{func}: {bare:?}");
+            assert_eq!(bare, of_time, "{func} {mode:?}");
+        }
     }
 }
 
