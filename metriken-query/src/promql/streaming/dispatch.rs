@@ -1877,11 +1877,16 @@ impl DateField {
     /// `dateWrapper` does: `v` is floored to a whole second (so -0.5 is
     /// 1969-12-31 23:59:59) and converted to an integer. Go leaves that
     /// conversion of NaN and infinities to the platform; here NaN is 0
-    /// (1970-01-01 00:00:00) and the infinities saturate.
+    /// (1970-01-01 00:00:00) and the infinities are clamped to ±2^55 seconds.
     fn of(self, v: f64) -> f64 {
-        // `as` saturates and maps NaN to 0. Bound the day count so the
-        // arithmetic below cannot overflow.
-        let secs = (v.floor() as i64).clamp(-(1 << 55), 1 << 55);
+        // `as` saturates and maps NaN to 0.
+        self.of_secs(v.floor() as i64)
+    }
+
+    /// The field of the Unix time `secs`, in whole seconds.
+    fn of_secs(self, secs: i64) -> f64 {
+        // Bound the day count so the arithmetic below cannot overflow.
+        let secs = secs.clamp(-(1 << 55), 1 << 55);
         let days = secs.div_euclid(86_400);
         let rem = secs.rem_euclid(86_400);
         // Howard Hinnant's civil_from_days.
@@ -2442,7 +2447,7 @@ where
         // No argument is `f(vector(time()))`: one series, no labels.
         let points: Vec<Point> = eval_times(ctx)
             .into_iter()
-            .map(|t| Point::at(t, field.of(crate::time::secs(t))))
+            .map(|t| Point::at(t, field.of_secs((t / 1_000_000_000) as i64)))
             .collect();
         return Ok(Built::Series {
             series: vec![LabeledSeries::new(

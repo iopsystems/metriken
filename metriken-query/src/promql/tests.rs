@@ -8344,7 +8344,8 @@ fn timestamp_is_the_samples_time_over_a_selector() {
 }
 
 /// A gauge `ts` whose series hold Unix times: the epoch, a leap day, the last
-/// second of a year and the last second of a 31-day month.
+/// second of a year, the last second of a 31-day month and the first second
+/// of March in a leap year.
 fn create_date_source() -> Memory {
     let mut source = Memory::new(1000);
     let ts: Vec<u64> = (0u64..6).map(|s| (1000 + s) * 1_000_000_000).collect();
@@ -8404,6 +8405,49 @@ fn date_functions_of_a_vector() {
                 assert!(!named, "{query}: __name__ is dropped");
             }
         }
+    }
+}
+
+/// With no argument, an evaluation time 1 ns before 2024-03-01 00:00:00 is
+/// still 2024-02-29 23:59:59: the nanosecond time is truncated to whole
+/// seconds, never rounded up.
+#[test]
+fn date_functions_without_an_argument_floor_a_nanosecond_time() {
+    let mut source = Memory::new(1000);
+    let ts: Vec<u64> = vec![1_709_251_100 * 1_000_000_000];
+    source.add_gauge(
+        "g",
+        Gauge {
+            labels: Labels::default(),
+            timestamps: ts,
+            values: vec![1i64].into(),
+            windows: None,
+        },
+    );
+    let engine = QueryEngine::new(Arc::new(source));
+    let t: u64 = 1_709_251_200 * 1_000_000_000 - 1;
+    let points: Arc<[u64]> = vec![t].into();
+    for (func, want) in [
+        ("hour", 23.0),
+        ("minute", 59.0),
+        ("day_of_month", 29.0),
+        ("month", 2.0),
+    ] {
+        let query = format!("{func}()");
+        let result = engine
+            .query_range_opts(
+                &query,
+                1_709_251_100.0,
+                1_709_251_300.0,
+                1.0,
+                &QueryOptions::with_rate_mode(RateMode::Grid)
+                    .with_eval_timestamps(Some(points.clone())),
+            )
+            .unwrap_or_else(|e| panic!("{query}: {e}"));
+        let vals = get_matrix_values(&result);
+        assert_eq!(vals.len(), 1, "{query}: {vals:?}");
+        assert_eq!(vals[0].len(), 1, "{query}: {vals:?}");
+        assert_eq!(vals[0][0].1, want, "{query}");
     }
 }
 
