@@ -1060,6 +1060,131 @@ fn range_functions_over_a_record_and_a_dump_read_each_member() {
     assert!(changes.iter().all(|p| p.1 == 10.0), "{changes:?}");
 }
 
+/// A restart inside one recording (one source, producer epochs e1 and e2
+/// at 10:05) is inside the windows that span it for `resets`, `changes`,
+/// `delta` and `predict_linear`: they read the source's rows across its
+/// epochs, as the same rows with one epoch are read. The counter drops
+/// from about 1e10 to 5e9 and the gauge `g` from 100 to 0 at the restart,
+/// so at 10:05:30 over `[1m]` there is one reset, one change and a `delta`
+/// of -100.
+#[test]
+fn range_functions_see_a_restart_inside_one_recording() {
+    let dir = tempfile::tempdir().unwrap();
+    let restart = at(10, 5, 0);
+    let read = move |ts: u64| {
+        let (value, g) = if ts < restart {
+            (10_000_000_000 + (ts - BASE) / MS, 100)
+        } else {
+            (5_000_000_000 + (ts - restart) / MS, 0)
+        };
+        Read {
+            counters: vec![("cpu_cycles", value)],
+            gauges: vec![("g", g)],
+            histograms: Vec::new(),
+            window: MS,
+        }
+    };
+    let epochs = dir.path().join("epochs.dendro");
+    write(
+        &epochs,
+        &[spec(
+            &[("host", "a")],
+            &[("e1", at(10, 0, 0)), ("e2", restart)],
+            rows(at(10, 0, 0), at(10, 10, 0), S),
+            read,
+        )],
+    );
+    let one = dir.path().join("one.dendro");
+    write(
+        &one,
+        &[spec(
+            &[("host", "a")],
+            &[("e1", at(10, 0, 0))],
+            rows(at(10, 0, 0), at(10, 10, 0), S),
+            read,
+        )],
+    );
+    // A dump of the same process from 10:04 to 10:06 (another source,
+    // the same two epochs) beside the recording: a group of two sources of
+    // two epochs each. Each source's epochs are read as one member, and
+    // the sources are members apart.
+    let dump = dir.path().join("dump.dendro");
+    write(
+        &dump,
+        &[spec(
+            &[("host", "a")],
+            &[("e1", at(10, 0, 0)), ("e2", restart)],
+            rows(at(10, 4, 0), at(10, 6, 0), S),
+            read,
+        )],
+    );
+    let both = dir.path().join("both.dendro");
+    combine(&both, &[(&epochs, None), (&dump, None)]);
+    let (epochs, one, both) = (open(&epochs), open(&one), open(&both));
+    assert_eq!(epochs.read_groups().len(), 1);
+    assert_eq!(both.sources().len(), 2);
+    assert_eq!(both.read_groups().len(), 1);
+    let at_restart = (at(10, 5, 30), at(10, 5, 30), 1.0);
+    for (query, want) in [
+        ("resets(cpu_cycles[1m])", 1.0),
+        ("changes(g[1m])", 1.0),
+        ("delta(g[1m])", -100.0),
+    ] {
+        let s = one_series(&epochs, query, at_restart);
+        assert_eq!(s.points.len(), 1, "{query}");
+        assert_eq!(s.points[0].1, want, "{query}");
+    }
+    let window = (at(10, 3, 0), at(10, 7, 0), 1.0);
+    for query in [
+        "resets(cpu_cycles[1m])",
+        "changes(g[1m])",
+        "delta(g[1m])",
+        "delta(cpu_cycles[1m])",
+        "predict_linear(g[1m], 60)",
+    ] {
+        let want = one_series(&one, query, window);
+        let raw = QueryOptions::with_rate_mode(metriken_query::RateMode::Raw);
+        let raw_points = |reader: &ArchiveReader| {
+            let got = from_matrix(
+                reader
+                    .query_range_opts(
+                        query,
+                        window.0 as f64 / 1e9,
+                        window.1 as f64 / 1e9,
+                        1.0,
+                        &raw,
+                    )
+                    .unwrap(),
+            );
+            assert_eq!(got.len(), 1, "{query} raw");
+            got.into_iter().next().unwrap().points
+        };
+        let raw_want = raw_points(&one);
+        for (got, want, what) in [
+            (
+                one_series(&epochs, query, window).points,
+                &want.points,
+                "epochs",
+            ),
+            (
+                one_series(&both, query, window).points,
+                &want.points,
+                "record and dump",
+            ),
+            (raw_points(&epochs), &raw_want, "epochs, raw"),
+            (raw_points(&both), &raw_want, "record and dump, raw"),
+        ] {
+            assert_eq!(got.len(), want.len(), "{query} ({what})");
+            for (a, b) in got.iter().zip(want) {
+                assert!(
+                    a.0 == b.0 && (a.1 - b.1).abs() <= 1e-9 * b.1.abs().max(1.0),
+                    "{query} ({what}): {a:?} against one epoch's {b:?}"
+                );
+            }
+        }
+    }
+}
+
 /// `absent_over_time` over two dumps of one buffer (10:00 to 10:05 and
 /// 10:20 to 10:25): 1 exactly where neither dump holds a row in the 5 s
 /// before the point, in grid and raw mode.

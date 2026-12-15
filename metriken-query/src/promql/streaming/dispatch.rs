@@ -3658,6 +3658,19 @@ where
                 members.iter().filter(|m| held(m.source.as_ref())).collect()
             }
         };
+        // A range function that compares a window's samples with each other
+        // (`resets`, `changes`, `delta`, `predict_linear`) reads each
+        // source's epochs as one member, so a window spanning a restart
+        // sees the drop at it. Different sources are still members apart,
+        // one answering each point.
+        let joined: Vec<per_source::Member>;
+        let members: Vec<&per_source::Member> = match leaf {
+            Leaf::Call(call) if is_range_fn(call.func.name) => {
+                joined = per_source::join_epochs(&members);
+                joined.iter().collect()
+            }
+            _ => members,
+        };
         if members.is_empty() {
             continue;
         }
