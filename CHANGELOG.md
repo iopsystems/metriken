@@ -42,11 +42,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   difference to its edges as Prometheus does for a gauge, except that the
   window includes a sample exactly at its start (`[t - r, t]`), as this
   crate's other range functions' windows do, where Prometheus 3 excludes it.
-  `predict_linear` takes its offset in seconds as a constant (`600`, `4*3600`); one that
-  varies with time is refused. `absent_over_time` is 1 where the selector
-  has no sample of a gauge or counter in the window, labelled from its
-  equality matchers as `absent` labels its series. No result carries an
-  uncertainty band.
+  `predict_linear` takes its offset in seconds as a constant (`600`,
+  `4*3600`); one that varies with time is refused. `absent_over_time` is 1
+  where the selector has no sample of a gauge or counter in the window,
+  labelled from its equality matchers as `absent` labels its series. No
+  result carries an uncertainty band.
 
 ### metriken-query 0.53.2
 
