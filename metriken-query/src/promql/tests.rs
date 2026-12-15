@@ -8245,6 +8245,32 @@ fn same_value(a: f64, b: f64) -> bool {
     (a.is_nan() && b.is_nan()) || (a - b).abs() < 1e-9
 }
 
+/// A math function of a series with a band gives a result with none: a
+/// bound on the argument is not a bound on the function's value.
+#[test]
+fn math_functions_drop_the_band() {
+    let engine = QueryEngine::new(Arc::new(comparison_source()));
+    let range = |q: &str| {
+        let QueryResult::Matrix { result, .. } = engine
+            .query_range(q, 1005.0, 1010.0, 1.0)
+            .unwrap_or_else(|e| panic!("{q}: {e}"))
+        else {
+            panic!("{q}: not a matrix");
+        };
+        result
+    };
+    assert!(range("rate(c[5s])").iter().all(|s| s.intervals.is_some()));
+    for f in ["sin", "cos", "atan", "tanh", "deg", "rad", "sqrt", "abs"] {
+        let q = format!("{f}(rate(c[5s]))");
+        let got = range(&q);
+        assert_eq!(got.len(), 2, "{q}");
+        for s in &got {
+            assert!(s.intervals.is_none(), "{q}: {:?}", s.intervals);
+            assert!(s.bands.is_none(), "{q}: {:?}", s.bands);
+        }
+    }
+}
+
 /// Each math function over a selector and over an aggregation, against
 /// the values -9, 4 and 7 of series a, b and c.
 #[test]
@@ -8312,18 +8338,26 @@ fn instant_vector_math_functions() {
         ("clamp(X, NaN, 10)", [nan, nan, nan]),
         ("clamp(X, -10, NaN)", [nan, nan, nan]),
     ];
+    let engine = QueryEngine::new(Arc::new(create_instant_fn_source()));
     for (template, want) in cases {
         for input in ["g", "sum by (id) (g)"] {
             let query = template.replace('X', input);
-            let mut got = instant_fn_query(&query).unwrap_or_else(|e| panic!("{query}: {e}"));
-            got.sort_by(|a, b| a.0.cmp(&b.0));
-            assert_eq!(got.len(), 3, "{query}: {got:?}");
-            for ((labels, value, named), (id, want)) in
-                got.iter().zip(["id=a", "id=b", "id=c"].iter().zip(want))
-            {
-                assert!(labels.starts_with(id), "{query}: {labels}");
-                assert!(same_value(*value, *want), "{query} {id}: {value} != {want}");
-                assert!(!named, "{query}: __name__ is dropped");
+            let range = instant_fn_query(&query);
+            let instant = instant_fn_rows(engine.query(&query, Some(1003.0)).unwrap());
+            for (kind, got) in [("range", range), ("instant", instant)] {
+                let mut got = got.unwrap_or_else(|e| panic!("{kind} {query}: {e}"));
+                got.sort_by(|a, b| a.0.cmp(&b.0));
+                assert_eq!(got.len(), 3, "{kind} {query}: {got:?}");
+                for ((labels, value, named), (id, want)) in
+                    got.iter().zip(["id=a", "id=b", "id=c"].iter().zip(want))
+                {
+                    assert!(labels.starts_with(id), "{kind} {query}: {labels}");
+                    assert!(
+                        same_value(*value, *want),
+                        "{kind} {query} {id}: {value} != {want}"
+                    );
+                    assert!(!named, "{kind} {query}: __name__ is dropped");
+                }
             }
         }
     }

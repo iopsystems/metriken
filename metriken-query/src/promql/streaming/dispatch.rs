@@ -33,10 +33,13 @@
 //! * `label_join(v, dst, separator, src...)` — sets `dst` to the `src`
 //!   values joined by `separator`.
 //! * `abs`, `ceil`, `floor`, `round(v [, to_nearest])`, `clamp`, `clamp_min`,
-//!   `clamp_max`, `sqrt`, `exp`, `ln`, `log2`, `log10`, `sgn` — the function
+//!   `clamp_max`, `sqrt`, `exp`, `ln`, `log2`, `log10`, `sgn`, `sin`, `cos`, `tan`,
+//!   `asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`,
+//!   `deg`, `rad` — the function
 //!   of each point of an instant vector, without `__name__`; `timestamp(v)`
 //!   — the time in seconds of the sample behind each point over a selector,
 //!   else of the point.
+//! * `time()` and `pi()` — a scalar at each evaluation time.
 //! * `sort(v)` and `sort_desc(v)` — order the series of an instant query by
 //!   value; a range query is returned unchanged.
 //! * `NumberLiteral` — produces a `Built::Scalar`; usable on either
