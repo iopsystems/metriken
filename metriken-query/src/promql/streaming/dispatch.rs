@@ -1920,8 +1920,8 @@ impl DateField {
 
 /// A function of one instant vector ([`InstantFn`]): the function of each
 /// point's value, from a vector `v` of any shape (a selector, an
-/// aggregation, `rate(..)`). The math functions and `timestamp` drop the
-/// name, as Prometheus does, and do not keep bands or rate edges: a bound on
+/// aggregation, `rate(..)`). The math and date functions and `timestamp` drop
+/// the name, as Prometheus does, and do not keep bands or rate edges: a bound on
 /// the argument is not one on the result. A point of a series that is
 /// interpolated stays so; a timing point passes unchanged.
 ///

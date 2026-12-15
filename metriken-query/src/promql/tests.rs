@@ -8407,6 +8407,46 @@ fn date_functions_of_a_vector() {
     }
 }
 
+/// A year divisible by 100 is a leap year only when it is also divisible
+/// by 400: 1900 and 2100 are not, 2000 is.
+#[test]
+fn date_functions_follow_the_century_leap_rules() {
+    let mut source = Memory::new(1000);
+    let ts: Vec<u64> = (0u64..6).map(|s| (1000 + s) * 1_000_000_000).collect();
+    for (id, value) in [
+        ("1900-02-01", -2_206_310_400i64),
+        ("1900-03-01", -2_203_891_200),
+        ("2000-02-29", 951_782_400),
+        ("2100-02-28", 4_107_456_000),
+        ("2100-03-01", 4_107_542_400),
+    ] {
+        source.add_gauge(
+            "ts",
+            Gauge {
+                labels: make_labels(&[("id", id)]),
+                timestamps: ts.clone(),
+                values: vec![value; ts.len()].into(),
+                windows: None,
+            },
+        );
+    }
+    let engine = QueryEngine::new(Arc::new(source));
+    // (function, values in id order: 1900-02-01, 1900-03-01, 2000-02-29,
+    // 2100-02-28, 2100-03-01)
+    let cases: [(&str, [f64; 5]); 3] = [
+        ("days_in_month", [28.0, 31.0, 29.0, 28.0, 31.0]),
+        ("day_of_year", [32.0, 60.0, 60.0, 59.0, 60.0]),
+        ("day_of_week", [4.0, 4.0, 2.0, 0.0, 1.0]),
+    ];
+    for (func, want) in cases {
+        let query = format!("{func}(ts)");
+        let mut got = instant_fn_rows(engine.query(&query, Some(1003.0)).unwrap()).unwrap();
+        got.sort_by(|a, b| a.0.cmp(&b.0));
+        let got: Vec<f64> = got.iter().map(|(_, v, _)| *v).collect();
+        assert_eq!(got, want, "{query}");
+    }
+}
+
 /// With no argument each is the function of the evaluation time, as one
 /// series with no labels, at every step.
 #[test]
