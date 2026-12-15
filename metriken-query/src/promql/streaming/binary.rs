@@ -66,6 +66,12 @@ pub enum BinOp {
     Sub,
     Mul,
     Div,
+    /// `^`: `l` to the power `r` (`powf`, as Go's `math.Pow`).
+    Pow,
+    /// `%`: the remainder, with the sign of the dividend (Go's `math.Mod`).
+    Mod,
+    /// `atan2`: the angle of the point `(r, l)`.
+    Atan2,
     /// A comparison; `bool` when it has the `bool` modifier.
     Cmp {
         cmp: Cmp,
@@ -152,6 +158,9 @@ impl BinOp {
             "-" => Some(Self::Sub),
             "*" => Some(Self::Mul),
             "/" => Some(Self::Div),
+            "^" => Some(Self::Pow),
+            "%" => Some(Self::Mod),
+            "atan2" => Some(Self::Atan2),
             "==" => cmp(Cmp::Eq),
             "!=" => cmp(Cmp::Ne),
             ">" => cmp(Cmp::Gt),
@@ -184,6 +193,9 @@ impl BinOp {
                     None
                 }
             }
+            Self::Pow => Some(lhs.powf(rhs)),
+            Self::Mod => Some(lhs % rhs),
+            Self::Atan2 => Some(lhs.atan2(rhs)),
             Self::Cmp { cmp, bool: true } => Some(f64::from(u8::from(cmp.holds(lhs, rhs)))),
             Self::Cmp { cmp, bool: false } => cmp.holds(lhs, rhs).then_some(lhs),
         }
@@ -255,6 +267,9 @@ pub(crate) fn interval_binop(op: BinOp, l: (f64, f64), r: (f64, f64)) -> Option<
             }
             [a / c, a / d, b / c, b / d]
         }
+        // None of these is monotone in both operands over every sign, so
+        // their results carry no band.
+        BinOp::Pow | BinOp::Mod | BinOp::Atan2 => return None,
         // A comparison's band is not interval arithmetic (`compare_band`).
         BinOp::Cmp { .. } => return None,
     };
