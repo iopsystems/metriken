@@ -62,7 +62,10 @@ pub(crate) use binary::{
     braces, distinct_label_sets, interval_binop, matrix_grouped_op, matrix_matrix_op,
     matrix_scalar_op, matrix_set_op, scalar_point, BinOp, MatchSpec, OneSide, SetOp,
 };
-pub(crate) use gauge::{AtPoints, GaugeDeriv, GaugeIdelta, GaugeOverTime, GaugeStepGrid, OverTime};
+pub(crate) use gauge::{
+    AtPoints, GaugeDeriv, GaugeIdelta, GaugeOverTime, GaugeRangeFn, GaugeStepGrid, OverTime,
+    RangeFn,
+};
 pub(crate) use rate::{
     counter_increase, increase_point, range_start, CounterGridRate, CounterPairwiseRate,
     SPACING_PROBE,

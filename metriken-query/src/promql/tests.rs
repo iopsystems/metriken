@@ -9774,6 +9774,321 @@ fn a_step_of_1_001_s_stays_on_the_millisecond() {
     }
 }
 
+/// A gauge `g` and a counter `c` (which resets once), both `{id="0"}`,
+/// every 10 s from 1000 s to 1060 s, a gauge `one{id="1"}` with one sample,
+/// at 1030 s, and a float gauge `holes{id="2"}` of 1, NaN, NaN, 2, 2 at 1020 s
+/// to 1060 s.
+fn range_fn_source() -> Memory {
+    const S: u64 = 1_000_000_000;
+    let ts: Vec<u64> = (0..7u64).map(|k| (1000 + 10 * k) * S).collect();
+    let mut m = Memory::new(10_000);
+    m.add_gauge(
+        "g",
+        Gauge {
+            labels: make_labels(&[("id", "0")]),
+            timestamps: ts.clone(),
+            values: vec![5i64, 7, 7, 4, 10, 10, 16].into(),
+            windows: None,
+        },
+    );
+    m.add_counter(
+        "c",
+        Counter {
+            labels: make_labels(&[("id", "0")]),
+            timestamps: ts,
+            values: vec![0u64, 10, 20, 5, 15, 25, 35].into(),
+            windows: None,
+        },
+    );
+    m.add_gauge(
+        "one",
+        Gauge {
+            labels: make_labels(&[("id", "1")]),
+            timestamps: vec![1030 * S],
+            values: vec![3i64].into(),
+            windows: None,
+        },
+    );
+    m.add_gauge(
+        "holes",
+        Gauge {
+            labels: make_labels(&[("id", "2")]),
+            timestamps: (2..7u64).map(|k| (1000 + 10 * k) * S).collect(),
+            values: vec![1.0, f64::NAN, f64::NAN, 2.0, 2.0].into(),
+            windows: None,
+        },
+    );
+    m
+}
+
+/// The series of `query` evaluated at `t` alone: each one's labels and its
+/// value there.
+fn series_at(
+    engine: &QueryEngine,
+    query: &str,
+    t: f64,
+) -> Vec<(std::collections::HashMap<String, String>, f64)> {
+    let r = engine.query_range(query, t, t, 1.0).unwrap();
+    let QueryResult::Matrix { result, .. } = r else {
+        panic!("{query}: {r:?}");
+    };
+    result
+        .into_iter()
+        .map(|s| {
+            assert_eq!(s.values.len(), 1, "{query}: {:?}", s.values);
+            assert_eq!(s.values[0].0, t, "{query}");
+            assert!(
+                s.intervals.is_none() && s.bands.is_none(),
+                "{query}: a band"
+            );
+            (s.metric, s.values[0].1)
+        })
+        .collect()
+}
+
+fn id(v: &str) -> std::collections::HashMap<String, String> {
+    std::collections::HashMap::from([("id".to_string(), v.to_string())])
+}
+
+/// `delta`, `changes`, `resets` and `predict_linear` at 1055 s over 50 s
+/// (the samples from 1010 s to 1050 s: `g` 7, 7, 4, 10, 10 and `c` 10, 20,
+/// 5, 15, 25), as Prometheus computes them, without `__name__`.
+#[test]
+fn range_functions_give_prometheus_values() {
+    let engine = QueryEngine::new(Arc::new(range_fn_source()));
+    for (query, want) in [
+        // 10 − 7 over 40 s of samples, extrapolated 5 s to each edge (under
+        // 1.1 of the 10 s average spacing): 3 × 50 / 40.
+        ("delta(g[50s])", 3.75),
+        // A counter's as read, across its reset: (25 − 10) × 50 / 40.
+        ("delta(c[50s])", 18.75),
+        // Over 100 s (1000 s to 1050 s: 5 to 10), the start 45 s from the
+        // first sample, past 1.1 of the spacing, extrapolates half a
+        // spacing: 5 × (50 + 5 + 5) / 50.
+        ("delta(g[100s])", 6.0),
+        ("changes(g[50s])", 2.0),
+        ("changes(c[50s])", 4.0),
+        ("resets(g[50s])", 1.0),
+        ("resets(c[50s])", 1.0),
+        // Slope 90 / 1000 /s through mean (−25 s, 7.6) from 1055 s: 9.85
+        // at 1055 s, and 9 more 100 s later.
+        ("predict_linear(g[50s], 100)", 18.85),
+        // Slope 250 / 1000 /s through (−25 s, 15): 21.25 + 25.
+        ("predict_linear(c[50s], 100)", 46.25),
+        ("predict_linear(c[50s], -(100))", 21.25 - 25.0),
+        // A constant offset is folded: 4 h, 100 s and −300 s.
+        ("predict_linear(c[50s], 4*3600)", 21.25 + 3600.0),
+        ("predict_linear(c[50s], (2*50))", 46.25),
+        ("predict_linear(c[50s], -60*5)", 21.25 - 75.0),
+        ("predict_linear(c[50s], 200/2 - 100)", 21.25),
+        ("predict_linear(c[50s], 10^2)", 46.25),
+        ("predict_linear(c[50s], 700 % 300)", 46.25),
+        ("predict_linear(c[50s], -700 % 300)", 21.25 - 25.0),
+    ] {
+        let got = series_at(&engine, query, 1055.0);
+        assert_eq!(got.len(), 1, "{query}: {got:?}");
+        assert_eq!(got[0].0, id("0"), "{query}: labels");
+        assert!(
+            (got[0].1 - want).abs() < 1e-9,
+            "{query}: {} != {want}",
+            got[0].1
+        );
+    }
+}
+
+/// `changes` counts a step to or from NaN, but not NaN to NaN, as
+/// Prometheus does: 1, NaN, NaN, 2, 2 changes twice.
+#[test]
+fn changes_counts_nan_to_nan_as_no_change() {
+    let engine = QueryEngine::new(Arc::new(range_fn_source()));
+    assert_eq!(
+        series_at(&engine, "changes(holes[1m])", 1060.0),
+        vec![(id("2"), 2.0)]
+    );
+}
+
+/// `predict_linear`'s offset must be a constant: one that varies with
+/// time is refused, saying so.
+#[test]
+fn predict_linear_refuses_a_time_varying_offset() {
+    let engine = QueryEngine::new(Arc::new(range_fn_source()));
+    for query in [
+        "predict_linear(g[50s], time())",
+        "predict_linear(g[50s], 60 * scalar(one))",
+    ] {
+        match engine.query_range(query, 1055.0, 1055.0, 1.0) {
+            Err(QueryError::Unsupported(msg)) => {
+                assert!(msg.contains("constant number of seconds"), "{query}: {msg}")
+            }
+            other => panic!("{query}: {other:?}"),
+        }
+    }
+}
+
+/// A window with one sample: no `delta` or `predict_linear`, and no change
+/// or reset in it.
+#[test]
+fn range_functions_over_one_sample() {
+    let engine = QueryEngine::new(Arc::new(range_fn_source()));
+    for query in ["delta(one[1m])", "predict_linear(one[1m], 60)"] {
+        assert!(series_at(&engine, query, 1055.0).is_empty(), "{query}");
+    }
+    for query in ["changes(one[1m])", "resets(one[1m])"] {
+        assert_eq!(series_at(&engine, query, 1055.0), vec![(id("1"), 0.0)]);
+    }
+}
+
+/// On a range: `resets` over 25 s windows at a 10 s step, and in raw mode
+/// `delta` and `changes` at each sample, over the 50 s before it.
+#[test]
+fn range_functions_on_the_grid_and_raw() {
+    let engine = QueryEngine::new(Arc::new(range_fn_source()));
+    let r = engine
+        .query_range("resets(c[25s])", 1020.0, 1060.0, 10.0)
+        .unwrap();
+    assert_eq!(
+        points_from(&r, 0.0),
+        vec![
+            (1020.0, 0.0),
+            (1030.0, 1.0),
+            (1040.0, 1.0),
+            (1050.0, 0.0),
+            (1060.0, 0.0)
+        ]
+    );
+    let raw = QueryOptions::with_rate_mode(RateMode::Raw);
+    for (query, want) in [
+        // At 1050 s 5 to 10, and at 1060 s 7 to 16, both windows from a
+        // sample at their left edge to one at their end.
+        ("delta(g[50s])", [5.0, 9.0]),
+        ("changes(g[50s])", [3.0, 3.0]),
+    ] {
+        let r = engine
+            .query_range_opts(query, 1050.0, 1060.0, 10.0, &raw)
+            .unwrap();
+        assert_eq!(
+            points_from(&r, 0.0),
+            vec![(1050.0, want[0]), (1060.0, want[1])],
+            "{query}"
+        );
+    }
+}
+
+/// A raw range function in a join reads back as far as the join holds:
+/// `a`'s point at 998.5 s is held to `c`'s point at the start, 1000 s, for
+/// the 1.7 s gap from `a`'s point before it, and its `[2s]` window reaches
+/// `a`'s sample at 996.8 s, which a read from the start less the range
+/// (998 s) would miss. So the result at 1000 s is the same from any start.
+#[test]
+fn a_raw_range_function_in_a_join_reads_back_the_hold() {
+    const MS: u64 = 1_000_000;
+    let mut m = Memory::new(1000);
+    m.add_gauge(
+        "a",
+        Gauge {
+            labels: Labels::default(),
+            timestamps: vec![996_800 * MS, 998_500 * MS, 1_003_000 * MS],
+            values: vec![1i64, 2, 3].into(),
+            windows: None,
+        },
+    );
+    m.add_gauge(
+        "c",
+        Gauge {
+            labels: Labels::default(),
+            timestamps: vec![1_000_000 * MS, 1_001_000 * MS],
+            values: vec![100i64, 100].into(),
+            windows: None,
+        },
+    );
+    let engine = QueryEngine::new(Arc::new(m));
+    let raw = QueryOptions::with_rate_mode(RateMode::Raw);
+    for q in [
+        "delta(a[2s]) + c",
+        "changes(a[2s]) + c",
+        "resets(a[2s]) + c",
+        "predict_linear(a[2s], 1) + c",
+    ] {
+        let late = engine
+            .query_range_opts(q, 1000.0, 1001.0, 1.0, &raw)
+            .unwrap();
+        let early = engine
+            .query_range_opts(q, 990.0, 1001.0, 1.0, &raw)
+            .unwrap();
+        let early = points_from(&early, 1000.0);
+        assert!(early.iter().any(|p| p.0 == 1000.0), "{q}: {early:?}");
+        assert_eq!(points_from(&late, 1000.0), early, "{q}");
+    }
+}
+
+/// `absent_over_time` of a histogram's name is refused, as `delta` and the
+/// other range functions of it are: they read a gauge or a counter.
+#[test]
+fn absent_over_time_of_a_histogram_is_refused() {
+    let engine = QueryEngine::new(Arc::new(create_columns_histogram_source()));
+    for query in [
+        "absent_over_time(tcp_packet_latency[1m])",
+        "delta(tcp_packet_latency[1m])",
+    ] {
+        match engine.query_range(query, 1002.0, 1002.0, 1.0) {
+            Err(QueryError::Unsupported(msg)) => {
+                assert!(msg.contains("is a histogram"), "{query}: {msg}")
+            }
+            other => panic!("{query}: {other:?}"),
+        }
+    }
+}
+
+/// `absent_over_time`: nothing where the selector has a sample in the
+/// window; 1 where it has none, labelled by the selector's equality
+/// matchers as `absent` labels it, also for a metric the source does not
+/// hold.
+#[test]
+fn absent_over_time_is_one_where_the_window_has_no_sample() {
+    let engine = QueryEngine::new(Arc::new(range_fn_source()));
+    for query in [
+        r#"absent_over_time(one[1m])"#,
+        r#"absent_over_time(g{id="0"}[5s])"#,
+        r#"absent_over_time(c[1m])"#,
+    ] {
+        assert!(series_at(&engine, query, 1060.0).is_empty(), "{query}");
+    }
+    for (query, labels) in [
+        (r#"absent_over_time(one[10s])"#, vec![]),
+        (r#"absent_over_time(g{id="0"}[3s])"#, vec![("id", "0")]),
+        (r#"absent_over_time(c{id="1"}[1m])"#, vec![("id", "1")]),
+        (
+            r#"absent_over_time(nosuch{job="a", id=~"x", k=""}[1m])"#,
+            vec![("job", "a")],
+        ),
+    ] {
+        let want: std::collections::HashMap<String, String> = labels
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        assert_eq!(
+            series_at(&engine, query, 1055.0),
+            vec![(want, 1.0)],
+            "{query}"
+        );
+    }
+    // On a range: 1 where the 10 s window before the point has no sample of
+    // `one`, in grid and raw mode alike.
+    for opts in [
+        QueryOptions::default(),
+        QueryOptions::with_rate_mode(RateMode::Raw),
+    ] {
+        let r = engine
+            .query_range_opts("absent_over_time(one[10s])", 1020.0, 1045.0, 5.0, &opts)
+            .unwrap();
+        assert_eq!(
+            points_from(&r, 0.0),
+            vec![(1020.0, 1.0), (1025.0, 1.0), (1045.0, 1.0)],
+            "{opts:?}"
+        );
+    }
+}
+
 /// `pi()` is a scalar at every step; the functions take it through `vector`.
 #[test]
 fn pi_and_scalar_arguments() {

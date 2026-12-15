@@ -15,7 +15,11 @@
 //! difference between rows of two sources, so a counter reset is always
 //! within one source's rows. A source holding several producer epochs is
 //! one member per epoch, so each epoch's first row starts a new run of rows
-//! and no pair of rows spans a restart.
+//! and no pair of rows spans a restart. The exception is a function that
+//! must see a restart in its window (`resets`, `changes`, `delta`,
+//! `predict_linear`): it reads each source's epochs as one member
+//! ([`join_epochs`]), so a drop at the restart is inside the windows that
+//! span it, as it is in Prometheus. Different sources stay members apart.
 //!
 //! The rules are S1 to S9 of
 //! `docs/journal/2026-10-19-recording-identity-and-views.md`. Aggregation
@@ -89,6 +93,19 @@ impl Member {
             .then(self.position.cmp(&other.position))
     }
 
+    /// Whether `other` is another producer epoch of this member's source,
+    /// not another source: members of one source share its position among
+    /// the reader's sources, its catalog index, its uuid and its first row
+    /// (an epoch member is the source's [`Member`] with `lo`, `hi` and
+    /// `epoch` narrowed to the epoch; `source` and `raw` are not compared,
+    /// since [`SourceGroups::wrapped`] wraps each member's apart).
+    pub(crate) fn same_source(&self, other: &Member) -> bool {
+        self.position == other.position
+            && self.catalog_index == other.catalog_index
+            && self.uuid == other.uuid
+            && self.first_ns == other.first_ns
+    }
+
     /// The source as a conflict names it: its uuid, else its position.
     pub(crate) fn source_name(&self) -> super::conflicts::SourceName {
         super::conflicts::SourceName {
@@ -99,6 +116,28 @@ impl Member {
                 .unwrap_or_else(|| format!("source {}", self.position)),
         }
     }
+}
+
+/// `members` with each source's producer epochs joined into one member
+/// spanning them all (from the first epoch's `lo` to the last's `hi`,
+/// `epoch` `None`), in the order of each source's first member. Members of
+/// different sources stay apart ([`Member::same_source`]). A function whose
+/// window must see a restart (`resets`, `changes`, `delta`,
+/// `predict_linear`) reads one source's rows across its epochs this way, so
+/// a window spanning the restart holds the rows on both sides of it.
+pub(crate) fn join_epochs(members: &[&Member]) -> Vec<Member> {
+    let mut joined: Vec<Member> = Vec::with_capacity(members.len());
+    for m in members {
+        match joined.iter_mut().find(|j| j.same_source(m)) {
+            Some(j) => {
+                j.lo = j.lo.min(m.lo);
+                j.hi = j.hi.max(m.hi);
+                j.epoch = None;
+            }
+            None => joined.push((*m).clone()),
+        }
+    }
+    joined
 }
 
 /// The sources of a query, as the engine reads them when some of them form
@@ -155,7 +194,8 @@ pub(crate) enum Part {
 /// What a leaf's point at `t` reads, for the coverage rule.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Window {
-    /// `[t - range, t]`: `rate`, `avg_over_time`, `idelta`, `deriv`.
+    /// `[t - range, t]`: `rate`, `avg_over_time`, `idelta`, `deriv`,
+    /// `delta`, `changes`, `resets`, `predict_linear`.
     Range(u64),
     /// `[t - step, t]`: `irate` on the grid, or the gap from the previous
     /// explicit evaluation timestamp.

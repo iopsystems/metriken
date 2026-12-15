@@ -11,7 +11,10 @@
 //!   samples in raw mode.
 //! * `avg_over_time(metric[range])` / `idelta(metric[range])` — gauge
 //!   producers; `deriv(metric[range])` — the slope of a gauge's or a
-//!   counter's values.
+//!   counter's values; `delta`, `changes`, `resets` and
+//!   `predict_linear(metric[range], s)` — of a gauge's or a counter's values
+//!   ([`RangeFn`]); `absent_over_time(metric[range])` — 1 where no series
+//!   has a sample in the window.
 //! * `histogram_quantile(q, metric)` and `histogram_quantile(q, sum [by |
 //!   without (..)] (metric))` — single-quantile histogram extraction, per
 //!   group of summed series. Output is `Built::Materialized` since the
@@ -58,8 +61,8 @@ use crate::promql::streaming::{
     aggregate, braces, collect_to_matrix, count_values, distinct_label_sets, interval_binop,
     matrix_grouped_op, matrix_matrix_op, matrix_scalar_op, matrix_set_op, select_k, AggOp,
     AtPoints, BinOp, CounterGridRate, CounterPairwiseRate, GaugeDeriv, GaugeIdelta, GaugeOverTime,
-    GaugeStepGrid, GroupBy, Join, LabeledSeries, MatchSpec, OneSide, OverTime, Pick, Point,
-    Reducer, SeriesSet, SetOp,
+    GaugeRangeFn, GaugeStepGrid, GroupBy, Join, LabeledSeries, MatchSpec, OneSide, OverTime, Pick,
+    Point, RangeFn, Reducer, SeriesSet, SetOp,
 };
 use crate::promql::Selection;
 use crate::promql::{nothing_read, MatrixSample, MetricKind, QueryError, QueryResult};
@@ -2498,6 +2501,7 @@ where
         "scalar" => return build_scalar(ctx, call),
         "vector" => return build_vector(ctx, call),
         "absent" => return build_absent(ctx, call),
+        "absent_over_time" => return build_absent_over_time(ctx, call),
         "pi" => {
             return Ok(Built::ScalarAt(
                 eval_times(ctx)
@@ -2557,9 +2561,13 @@ where
             call.func.name,
             "rate" | "irate" | "increase" | "idelta" | "deriv"
         ) || is_over_time(call.func.name)
+            || is_range_fn(call.func.name)
         {
             return build_per_source(ctx, groups, Leaf::Call(call));
         }
+    }
+    if is_range_fn(call.func.name) {
+        return build_range_fn(ctx, call, range_fn(call)?);
     }
 
     let Some(first) = range_arg(call) else {
@@ -2796,40 +2804,14 @@ where
         "deriv" => {
             // The slope of the values in `[t - range, t]`: a gauge's, or a
             // counter's as read (no reset handling), as in PromQL.
-            let mut values: Vec<(crate::labels::Labels, Vec<u64>, Vec<f64>)> = if let Some(gauges) =
-                ctx.source
-                    .gauges(metric_name, filter, data_start, ctx.end_ns)
-            {
-                gauges
-                    .series
-                    .into_iter()
-                    .map(|g| (g.labels, g.timestamps, g.values.to_f64()))
-                    .collect()
-            } else if let Some(counters) =
-                ctx.source
-                    .counters(metric_name, filter, data_start, ctx.end_ns)
-            {
-                counters
-                    .series
-                    .into_iter()
-                    .map(|c| (c.labels, c.timestamps, c.values.to_f64()))
-                    .collect()
-            } else {
-                // Nothing matched: empty, unless the source holds the name
-                // as neither a gauge nor a counter.
-                let kind = if ctx.source.counter_names().iter().any(|n| n == metric_name) {
-                    MetricKind::Counter
-                } else {
-                    MetricKind::Gauge
-                };
-                nothing_read(ctx.source, metric_name, kind)?;
+            let Some(values) = gauge_or_counter_values(ctx, metric_name, &selection, data_start)?
+            else {
                 return Ok(Built::Series {
                     series: Vec::new(),
                     metric_name: Some(metric_name),
                     metric_name_for_error: None,
                 });
             };
-            selection.retain(&mut values, |(labels, _, _)| labels);
             let series: SeriesSet<'a> = values
                 .into_iter()
                 .map(|(labels, timestamps, values)| {
@@ -2855,6 +2837,243 @@ where
             "function not supported: {other}"
         ))),
     }
+}
+
+/// Each series of `metric_name` that `selection` selects, read from
+/// `data_start` to the range's end as a gauge, or as a counter where the
+/// source holds no gauge of that name: its labels, timestamps and values as
+/// read (no reset handling). `None` where nothing matched and the source
+/// holds the name as a gauge or a counter; an error where it holds neither.
+#[allow(clippy::type_complexity)]
+fn gauge_or_counter_values(
+    ctx: &Ctx<'_>,
+    metric_name: &str,
+    selection: &Selection,
+    data_start: u64,
+) -> Result<Option<Vec<(crate::labels::Labels, Vec<u64>, Vec<f64>)>>, QueryError> {
+    let filter = &selection.filter;
+    let mut values: Vec<(crate::labels::Labels, Vec<u64>, Vec<f64>)> = if let Some(gauges) = ctx
+        .source
+        .gauges(metric_name, filter, data_start, ctx.end_ns)
+    {
+        gauges
+            .series
+            .into_iter()
+            .map(|g| (g.labels, g.timestamps, g.values.to_f64()))
+            .collect()
+    } else if let Some(counters) = ctx
+        .source
+        .counters(metric_name, filter, data_start, ctx.end_ns)
+    {
+        counters
+            .series
+            .into_iter()
+            .map(|c| (c.labels, c.timestamps, c.values.to_f64()))
+            .collect()
+    } else {
+        // Nothing matched: empty, unless the source holds the name as
+        // neither a gauge nor a counter.
+        let kind = if ctx.source.counter_names().iter().any(|n| n == metric_name) {
+            MetricKind::Counter
+        } else {
+            MetricKind::Gauge
+        };
+        nothing_read(ctx.source, metric_name, kind)?;
+        return Ok(None);
+    };
+    selection.retain(&mut values, |(labels, _, _)| labels);
+    Ok(Some(values))
+}
+
+/// Whether `name` is a function [`build_range_fn`] evaluates.
+fn is_range_fn(name: &str) -> bool {
+    name == "predict_linear" || RangeFn::of(name).is_some()
+}
+
+/// The [`RangeFn`] of `call`, one [`is_range_fn`] names. A
+/// `predict_linear`'s offset must be a constant ([`constant`]).
+fn range_fn(call: &parser::Call) -> Result<RangeFn, QueryError> {
+    if let Some(f) = RangeFn::of(call.func.name) {
+        return Ok(f);
+    }
+    match call.args.args.get(1).and_then(|a| constant(a)) {
+        Some(secs) => Ok(RangeFn::PredictLinear(secs)),
+        None => Err(QueryError::Unsupported(
+            "predict_linear takes a constant number of seconds as its second argument: \
+             numbers combined with + - * / ^ %, in parentheses or negated, as in \
+             predict_linear(x[5m], 600) or predict_linear(x[6h], 4*3600)"
+                .to_string(),
+        )),
+    }
+}
+
+/// The value of `e` where it is a constant: numbers combined with `+`,
+/// `-`, `*`, `/`, `^` and `%`, in parentheses or negated, with IEEE float
+/// arithmetic as PromQL's scalar operators have (`1/0` is `+Inf`). `None`
+/// for anything else, a scalar that varies with time (`time()`,
+/// `scalar(..)`) included.
+fn constant(e: &Expr) -> Option<f64> {
+    match e {
+        Expr::NumberLiteral(n) => Some(n.val),
+        Expr::Paren(p) => constant(&p.expr),
+        Expr::Unary(u) => constant(&u.expr).map(|v| -v),
+        Expr::Binary(b) => {
+            let (l, r) = (constant(&b.lhs)?, constant(&b.rhs)?);
+            match b.op.to_string().as_str() {
+                "+" => Some(l + r),
+                "-" => Some(l - r),
+                "*" => Some(l * r),
+                "/" => Some(l / r),
+                "^" => Some(l.powf(r)),
+                "%" => Some(l % r),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `f(name[range])` ([`RangeFn`]) over a gauge, or a counter as read, at
+/// each evaluation time (each sample in raw mode), without `__name__`.
+fn build_range_fn<'a, 'expr>(
+    ctx: &'a Ctx<'a>,
+    call: &'expr parser::Call,
+    f: RangeFn,
+) -> Result<Built<'a>, QueryError>
+where
+    'expr: 'a,
+{
+    let Some(first) = range_arg(call) else {
+        return Err(QueryError::Unsupported(format!(
+            "function {} requires arguments",
+            call.func.name
+        )));
+    };
+    let Expr::MatrixSelector(sel) = first else {
+        return Err(QueryError::Unsupported(format!(
+            "function {} requires a matrix-selector argument",
+            call.func.name
+        )));
+    };
+    let metric_name = sel
+        .vs
+        .name
+        .as_deref()
+        .ok_or_else(|| QueryError::ParseError("Matrix selector missing name".to_string()))?;
+    let selection = Selection::new(Some(metric_name), &sel.vs.matchers);
+    let range_ns = sel.range.as_nanos() as u64;
+    // A point at `t` reads `[t - range, t]`; raw reads as `raw_read_back`
+    // says.
+    let data_start = match ctx.rate_mode {
+        RateMode::Grid => ctx.start_ns.saturating_sub(range_ns),
+        RateMode::Raw => ctx.start_ns.saturating_sub(raw_read_back(ctx, range_ns)),
+    };
+    let values = gauge_or_counter_values(ctx, metric_name, &selection, data_start)?;
+    let series: SeriesSet<'a> = values
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(labels, timestamps, values)| {
+            let producer = ctx.place(GaugeRangeFn::new(
+                timestamps,
+                values,
+                ctx.start_ns,
+                ctx.end_ns,
+                ctx.step_ns,
+                range_ns,
+                matches!(ctx.rate_mode, RateMode::Raw),
+                f,
+            ));
+            LabeledSeries::new(labels, producer)
+        })
+        .collect();
+    Ok(Built::Series {
+        series,
+        metric_name: None,
+        metric_name_for_error: Some(metric_name.to_string()),
+    })
+}
+
+/// `absent_over_time(sel[range])`: 1 at each evaluation time where no
+/// series `sel` selects has a sample in `[t - range, t]`, as one series
+/// with the labels [`absent_labels`] derives from `sel`'s matchers, as
+/// `absent(sel)` has. Over process groups every source of every group is
+/// read alone and their samples pooled: a sample of any copy is a sample,
+/// where a value's member choice ([`build_per_source`]) would leave a
+/// window with samples empty once it is an interval past a member's rows
+/// (S5). A metric the source does not hold has no samples, so the result
+/// is 1 at every evaluation time; a name the source holds as a histogram
+/// (or a gauge histogram) is a `QueryError::Unsupported` error, as the
+/// range functions give for it, since the samples read are a gauge's or a
+/// counter's.
+fn build_absent_over_time<'a, 'expr>(
+    ctx: &'a Ctx<'a>,
+    call: &'expr parser::Call,
+) -> Result<Built<'a>, QueryError>
+where
+    'expr: 'a,
+{
+    let Some(Expr::MatrixSelector(sel)) = only_arg(call) else {
+        return Err(QueryError::Unsupported(
+            "absent_over_time takes one matrix selector, as in absent_over_time(x[5m])".to_string(),
+        ));
+    };
+    let range_ns = sel.range.as_nanos() as u64;
+    let sources: Vec<&dyn DataSource> = match ctx.groups {
+        None => vec![ctx.source],
+        Some(groups) => groups
+            .parts
+            .iter()
+            .flat_map(|part| match part {
+                per_source::Part::Single(s) => vec![s.as_ref()],
+                per_source::Part::Group(members) => {
+                    members.iter().map(|m| m.raw.as_ref()).collect()
+                }
+            })
+            .collect(),
+    };
+    // The times of each window's sample count ([`RangeFn::Count`]).
+    let mut times: Vec<u64> = Vec::new();
+    for source in sources {
+        let one = ctx.over(source);
+        match build_range_fn(&one, call, RangeFn::Count) {
+            Ok(Built::Series { series, .. }) => times.extend(
+                series
+                    .into_iter()
+                    .flat_map(|ls| ls.iter.filter(|p| !p.timing).map(|p| p.t)),
+            ),
+            Ok(_) | Err(QueryError::MetricNotFound(_)) => {}
+            Err(e) => return Err(e),
+        };
+    }
+    // A count point is where its window holds a sample: on the grid, the
+    // point at `t` is the window ending at `t`; in raw mode each sample
+    // has one, so a window holds a sample where a point is in it.
+    let raw = matches!(ctx.rate_mode, RateMode::Raw);
+    times.sort_unstable();
+    times.dedup();
+    let points: Vec<Point> = eval_times(ctx)
+        .into_iter()
+        .filter(|&t| {
+            let from = if raw { t.saturating_sub(range_ns) } else { t };
+            let i = times.partition_point(|&x| x < from);
+            !times.get(i).is_some_and(|&x| x <= t)
+        })
+        .map(|t| Point::at(t, 1.0))
+        .collect();
+    let labels = if sel.vs.matchers.or_matchers.is_empty() {
+        absent_labels(&sel.vs.matchers.matchers)
+    } else {
+        crate::labels::Labels::default()
+    };
+    let series = match points.is_empty() {
+        true => Vec::new(),
+        false => vec![LabeledSeries::new(labels, points.into_iter())],
+    };
+    Ok(Built::Series {
+        series,
+        metric_name: None,
+        metric_name_for_error: None,
+    })
 }
 
 /// The evaluation times of the range: the explicit evaluation timestamps in
@@ -3510,6 +3729,8 @@ impl<'e> Leaf<'e> {
             Leaf::Call(call) => match call.func.name {
                 "rate" | "irate" | "increase" => true,
                 "deriv" => source.counter_names().iter().any(|n| n == name),
+                // `gauge_or_counter_values` reads a gauge where there is one.
+                f if is_range_fn(f) => !source.gauge_names().iter().any(|n| n == name),
                 _ => false,
             },
             Leaf::Selector(_) => false,
@@ -3525,6 +3746,7 @@ impl<'e> Leaf<'e> {
             Leaf::Call(call) => match call.func.name {
                 "rate" | "irate" | "increase" => counter(),
                 "deriv" => counter() || gauge(),
+                f if is_range_fn(f) => counter() || gauge(),
                 _ => gauge(),
             },
             Leaf::Selector(_) => gauge(),
@@ -3632,6 +3854,19 @@ where
                 members.iter().filter(|m| held(m.source.as_ref())).collect()
             }
         };
+        // A range function that compares a window's samples with each other
+        // (`resets`, `changes`, `delta`, `predict_linear`) reads each
+        // source's epochs as one member, so a window spanning a restart
+        // sees the drop at it. Different sources are still members apart,
+        // one answering each point.
+        let joined: Vec<per_source::Member>;
+        let members: Vec<&per_source::Member> = match leaf {
+            Leaf::Call(call) if is_range_fn(call.func.name) => {
+                joined = per_source::join_epochs(&members);
+                joined.iter().collect()
+            }
+            _ => members,
+        };
         if members.is_empty() {
             continue;
         }
@@ -3722,6 +3957,7 @@ where
     }
     let metric_name = match leaf {
         Leaf::Call(call) if call.func.name == "deriv" => Some("deriv"),
+        Leaf::Call(call) if is_range_fn(call.func.name) => None,
         _ => Some(name),
     };
     Ok(Built::Series {
