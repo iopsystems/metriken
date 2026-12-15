@@ -9678,6 +9678,53 @@ fn range_functions_on_the_grid_and_raw() {
     }
 }
 
+/// A raw range function in a join reads back as far as the join holds:
+/// `a`'s point at 998.5 s is held to `c`'s point at the start, 1000 s, for
+/// the 1.7 s gap from `a`'s point before it, and its `[2s]` window reaches
+/// `a`'s sample at 996.8 s, which a read from the start less the range
+/// (998 s) would miss. So the result at 1000 s is the same from any start.
+#[test]
+fn a_raw_range_function_in_a_join_reads_back_the_hold() {
+    const MS: u64 = 1_000_000;
+    let mut m = Memory::new(1000);
+    m.add_gauge(
+        "a",
+        Gauge {
+            labels: Labels::default(),
+            timestamps: vec![996_800 * MS, 998_500 * MS, 1_003_000 * MS],
+            values: vec![1i64, 2, 3].into(),
+            windows: None,
+        },
+    );
+    m.add_gauge(
+        "c",
+        Gauge {
+            labels: Labels::default(),
+            timestamps: vec![1_000_000 * MS, 1_001_000 * MS],
+            values: vec![100i64, 100].into(),
+            windows: None,
+        },
+    );
+    let engine = QueryEngine::new(Arc::new(m));
+    let raw = QueryOptions::with_rate_mode(RateMode::Raw);
+    for q in [
+        "delta(a[2s]) + c",
+        "changes(a[2s]) + c",
+        "resets(a[2s]) + c",
+        "predict_linear(a[2s], 1) + c",
+    ] {
+        let late = engine
+            .query_range_opts(q, 1000.0, 1001.0, 1.0, &raw)
+            .unwrap();
+        let early = engine
+            .query_range_opts(q, 990.0, 1001.0, 1.0, &raw)
+            .unwrap();
+        let early = points_from(&early, 1000.0);
+        assert!(early.iter().any(|p| p.0 == 1000.0), "{q}: {early:?}");
+        assert_eq!(points_from(&late, 1000.0), early, "{q}");
+    }
+}
+
 /// `absent_over_time`: nothing where the selector has a sample in the
 /// window; 1 where it has none, labelled by the selector's equality
 /// matchers as `absent` labels it, also for a metric the source does not
