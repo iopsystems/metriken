@@ -96,6 +96,10 @@ const MVP: u8 = 20;
 const RATE: F = F::Rate(5 * S);
 /// `deriv`'s and `avg_over_time`'s ranges in the queries.
 const DERIV_RANGE: u64 = 20 * S;
+/// The range of `delta`, `changes`, `resets` and `predict_linear` in the
+/// queries, and how far past a point `predict_linear` predicts.
+const FN_RANGE: u64 = 20 * S;
+const PREDICT: u64 = 60 * S;
 const AVG_RANGE: u64 = 10 * S;
 /// How close a band's ends must be to the expected ones, relative to the
 /// larger end's magnitude (a difference of two bands cancels to an end much
@@ -166,6 +170,7 @@ struct Instance {
     offset: u64,
     window: u64,
     stops: bool,
+    resets: bool,
     idle: bool,
 }
 
@@ -238,6 +243,24 @@ impl Instance {
             unreachable!()
         };
         base as f64 + integral(per_s as u64, row) as f64
+    }
+
+    /// A gauge's value at `row`, or a counter's that neither resets nor
+    /// idles.
+    fn value(&self, row: u64) -> f64 {
+        match self.kind {
+            Kind::Gauge { .. } => self.gauge(row),
+            Kind::Counter { per_s } if !self.resets && !self.idle => {
+                (1_000_000 + integral(per_s, row)) as f64
+            }
+            other => unreachable!("{other:?}"),
+        }
+    }
+
+    /// The row a resetting counter starts again from zero at.
+    fn reset_row(&self) -> Option<u64> {
+        self.resets
+            .then(|| self.first() + (RESET - self.first()).div_ceil(self.every) * self.every)
     }
 
     /// The rate or slope this series changes by.
@@ -379,6 +402,7 @@ impl World {
                         offset: table.offset,
                         window: table.window,
                         stops: d.stops,
+                        resets: d.resets,
                         idle: d.idle,
                     });
                 }
@@ -620,6 +644,15 @@ enum F {
     Deriv,
     /// `avg_over_time(metric[10s])`.
     AvgOverTime,
+    /// `delta(metric[20s])`, over a gauge or a counter that does not reset.
+    Delta,
+    /// `changes(metric[20s])`.
+    Changes,
+    /// `resets(metric[20s])`.
+    Resets,
+    /// `predict_linear(metric[20s], 60)`, over a gauge or a counter that
+    /// does not reset.
+    PredictLinear,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -717,6 +750,12 @@ impl E {
                     F::Idelta => format!("idelta({sel}[1m])"),
                     F::Deriv => format!("deriv({sel}[20s])"),
                     F::AvgOverTime => format!("avg_over_time({sel}[10s])"),
+                    F::Delta => format!("delta({sel}[{}s])", FN_RANGE / S),
+                    F::Changes => format!("changes({sel}[{}s])", FN_RANGE / S),
+                    F::Resets => format!("resets({sel}[{}s])", FN_RANGE / S),
+                    F::PredictLinear => {
+                        format!("predict_linear({sel}[{}s], {})", FN_RANGE / S, PREDICT / S)
+                    }
                 }
             }
             E::Agg {
@@ -1127,6 +1166,58 @@ impl World {
                                 }
                                 side(from, row).map(|s| on_side(i.per_s(), s))
                             }
+                            // Over the rows in `[at - range, at]`, every one
+                            // of which differs from the one before it (each
+                            // series moves every row), as Prometheus computes
+                            // each.
+                            (F::Changes | F::Resets, Kind::Gauge { .. } | Kind::Counter { .. }) => {
+                                let from = i.row_from(at.saturating_sub(FN_RANGE))?;
+                                if from > row {
+                                    return None;
+                                }
+                                Some(match f {
+                                    F::Changes => ((row - from) / i.every) as f64,
+                                    _ => {
+                                        let reset =
+                                            i.reset_row().is_some_and(|r| from < r && r <= row);
+                                        f64::from(u8::from(reset))
+                                    }
+                                })
+                            }
+                            (F::Delta, Kind::Gauge { .. } | Kind::Counter { .. }) => {
+                                // The slope across the rows, over the rows'
+                                // span plus each edge's gap to its row, or
+                                // half a spacing for a gap of 1.1 spacings or
+                                // more (`extrapolatedRate`).
+                                let from = i.row_from(at.saturating_sub(FN_RANGE))?;
+                                if from >= row {
+                                    return None;
+                                }
+                                let gap = |d: u64| {
+                                    if d as f64 >= 1.1 * i.every as f64 {
+                                        i.every as f64 / 2.0
+                                    } else {
+                                        d as f64
+                                    }
+                                };
+                                let start = at.saturating_sub(FN_RANGE);
+                                let span = (row - from) as f64 + gap(from - start) + gap(at - row);
+                                side(from, row).map(|s| on_side(i.per_s(), s) * span / S as f64)
+                            }
+                            (F::PredictLinear, Kind::Gauge { .. } | Kind::Counter { .. }) => {
+                                // The rows are on one line, which predicts
+                                // the last row's value plus the slope to
+                                // `PREDICT` past `at`.
+                                let from = i.row_from(at.saturating_sub(FN_RANGE))?;
+                                if from >= row {
+                                    return None;
+                                }
+                                side(from, row).map(|s| {
+                                    i.value(row)
+                                        + on_side(i.per_s(), s) * (at + PREDICT - row) as f64
+                                            / S as f64
+                                })
+                            }
                             (F::AvgOverTime, Kind::Gauge { .. }) => {
                                 let from = i.row_from(at.saturating_sub(AVG_RANGE))?;
                                 let n = (row - from) / i.every + 1;
@@ -1139,7 +1230,16 @@ impl World {
                             labels: i.labels.clone(),
                             v,
                             band,
-                            exact: matches!(f, F::Value | F::AvgOverTime | F::Idelta),
+                            exact: matches!(
+                                f,
+                                F::Value
+                                    | F::AvgOverTime
+                                    | F::Idelta
+                                    | F::Delta
+                                    | F::Changes
+                                    | F::Resets
+                                    | F::PredictLinear
+                            ),
                             edges,
                             interpolated: false,
                             every: i.every,
@@ -1866,6 +1966,18 @@ fn cases() -> Vec<E> {
     out.push(sel(F::Deriv, "c", ""));
     out.push(sel(F::Deriv, "c", r#"cpu="9""#));
     out.push(agg(Agg::Sum, By(vec!["source"]), sel(F::Deriv, "c", "")));
+    for f in [F::Delta, F::Changes, F::Resets, F::PredictLinear] {
+        out.push(sel(f, "g", ""));
+        out.push(sel(f, "g", r#"cpu="9""#));
+        out.push(sel(f, "c", ""));
+        for g in [All, By(vec!["cpu"]), By(vec!["source"])] {
+            out.push(agg(Agg::Sum, g, sel(f, "g", "")));
+        }
+    }
+    for f in [F::Changes, F::Resets] {
+        out.push(sel(f, "cr", ""));
+        out.push(agg(Agg::Sum, By(vec!["source"]), sel(f, "cr", "")));
+    }
     // Combinations of the two samplers of one kind: gauges (the second
     // reading back its range, so both sides have a value at the slow
     // sampler's rows before the range), then rates.

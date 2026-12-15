@@ -2800,10 +2800,12 @@ where
 /// `absent_over_time(sel[range])`: 1 at each evaluation time where no
 /// series `sel` selects has a sample in `[t - range, t]`, as one series
 /// with the labels [`absent_labels`] derives from `sel`'s matchers, as
-/// `absent(sel)` has. Over process groups each member is read for its
-/// samples as other range functions read it ([`build_per_source`]). A
-/// metric the source does not hold has no samples, so the result is 1 at
-/// every evaluation time.
+/// `absent(sel)` has. Over process groups every source of every group is
+/// read alone and their samples pooled: a sample of any copy is a sample,
+/// where a value's member choice ([`build_per_source`]) would leave a
+/// window with samples empty once it is an interval past a member's rows
+/// (S5). A metric the source does not hold has no samples, so the result
+/// is 1 at every evaluation time.
 fn build_absent_over_time<'a, 'expr>(
     ctx: &'a Ctx<'a>,
     call: &'expr parser::Call,
@@ -2817,24 +2819,37 @@ where
         ));
     };
     let range_ns = sel.range.as_nanos() as u64;
-    let counted = match ctx.groups {
-        Some(groups) => build_per_source(ctx, groups, Leaf::Count(call)),
-        None => build_range_fn(ctx, call, RangeFn::Count),
+    let sources: Vec<&dyn DataSource> = match ctx.groups {
+        None => vec![ctx.source],
+        Some(groups) => groups
+            .parts
+            .iter()
+            .flat_map(|part| match part {
+                per_source::Part::Single(s) => vec![s.as_ref()],
+                per_source::Part::Group(members) => {
+                    members.iter().map(|m| m.raw.as_ref()).collect()
+                }
+            })
+            .collect(),
     };
-    let series = match counted {
-        Ok(Built::Series { series, .. }) => series,
-        Ok(_) => Vec::new(),
-        Err(QueryError::MetricNotFound(_)) => Vec::new(),
-        Err(e) => return Err(e),
-    };
+    // The times of each window's sample count ([`RangeFn::Count`]).
+    let mut times: Vec<u64> = Vec::new();
+    for source in sources {
+        let one = ctx.over(source);
+        match build_range_fn(&one, call, RangeFn::Count) {
+            Ok(Built::Series { series, .. }) => times.extend(
+                series
+                    .into_iter()
+                    .flat_map(|ls| ls.iter.filter(|p| !p.timing).map(|p| p.t)),
+            ),
+            Ok(_) | Err(QueryError::MetricNotFound(_)) => {}
+            Err(e) => return Err(e),
+        };
+    }
     // A count point is where its window holds a sample: on the grid, the
     // point at `t` is the window ending at `t`; in raw mode each sample
     // has one, so a window holds a sample where a point is in it.
     let raw = matches!(ctx.rate_mode, RateMode::Raw);
-    let mut times: Vec<u64> = series
-        .into_iter()
-        .flat_map(|ls| ls.iter.filter(|p| !p.timing).map(|p| p.t))
-        .collect();
     times.sort_unstable();
     times.dedup();
     let points: Vec<Point> = eval_times(ctx)
@@ -3474,9 +3489,6 @@ where
 #[derive(Clone, Copy)]
 enum Leaf<'e> {
     Call(&'e parser::Call),
-    /// The sample count of each window of an `absent_over_time` call's
-    /// selector ([`RangeFn::Count`]).
-    Count(&'e parser::Call),
     Selector(&'e parser::VectorSelector),
 }
 
@@ -3484,7 +3496,7 @@ impl<'e> Leaf<'e> {
     /// The metric the leaf reads.
     fn metric(self) -> Option<&'e str> {
         match self {
-            Leaf::Call(call) | Leaf::Count(call) => match range_arg(call) {
+            Leaf::Call(call) => match range_arg(call) {
                 Some(Expr::MatrixSelector(sel)) => sel.vs.name.as_deref(),
                 _ => None,
             },
@@ -3496,7 +3508,7 @@ impl<'e> Leaf<'e> {
     fn window(self, mode: RateMode) -> Window {
         let raw = matches!(mode, RateMode::Raw);
         match self {
-            Leaf::Call(call) | Leaf::Count(call) => {
+            Leaf::Call(call) => {
                 let range = match range_arg(call) {
                     Some(Expr::MatrixSelector(sel)) => sel.range.as_nanos() as u64,
                     _ => 0,
@@ -3518,11 +3530,10 @@ impl<'e> Leaf<'e> {
             Leaf::Call(call) => match call.func.name {
                 "rate" | "irate" | "increase" => true,
                 "deriv" => source.counter_names().iter().any(|n| n == name),
+                // `gauge_or_counter_values` reads a gauge where there is one.
                 f if is_range_fn(f) => !source.gauge_names().iter().any(|n| n == name),
                 _ => false,
             },
-            // `gauge_or_counter_values` reads a gauge where there is one.
-            Leaf::Count(_) => !source.gauge_names().iter().any(|n| n == name),
             Leaf::Selector(_) => false,
         }
     }
@@ -3539,7 +3550,6 @@ impl<'e> Leaf<'e> {
                 f if is_range_fn(f) => counter() || gauge(),
                 _ => gauge(),
             },
-            Leaf::Count(_) => counter() || gauge(),
             Leaf::Selector(_) => gauge(),
         }
     }
@@ -3550,7 +3560,6 @@ impl<'e> Leaf<'e> {
     {
         match self {
             Leaf::Call(call) => build_call(ctx, call),
-            Leaf::Count(call) => build_range_fn(ctx, call, RangeFn::Count),
             Leaf::Selector(sel) => build_vector_selector(ctx, sel),
         }
     }
@@ -3579,7 +3588,7 @@ where
     let Some(name) = leaf.metric() else {
         // The errors the single-source path gives these shapes.
         return Err(match leaf {
-            Leaf::Call(call) | Leaf::Count(call) => match range_arg(call) {
+            Leaf::Call(call) => match range_arg(call) {
                 None => QueryError::Unsupported(format!(
                     "function {} requires arguments",
                     call.func.name
@@ -3671,9 +3680,7 @@ where
                     Some(Expr::MatrixSelector(sel)) => Selection::new(Some(name), &sel.vs.matchers),
                     _ => unreachable!("group_increase_range takes a matrix selector"),
                 },
-                Leaf::Selector(_) | Leaf::Count(_) => {
-                    unreachable!("group_increase_range takes a call")
-                }
+                Leaf::Selector(_) => unreachable!("group_increase_range takes a call"),
             };
             let times: Vec<u64> = match &ctx.eval_timestamps {
                 Some(points) => points
@@ -3739,7 +3746,6 @@ where
     let metric_name = match leaf {
         Leaf::Call(call) if call.func.name == "deriv" => Some("deriv"),
         Leaf::Call(call) if is_range_fn(call.func.name) => None,
-        Leaf::Count(_) => None,
         _ => Some(name),
     };
     Ok(Built::Series {

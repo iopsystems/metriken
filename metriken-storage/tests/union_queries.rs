@@ -1003,6 +1003,131 @@ fn increase_over_a_record_and_a_dump_counts_the_whole_window() {
     }
 }
 
+/// Over a record to 10:10 and a dump from 10:05 to 10:20 of one process,
+/// the range functions read each member as `deriv` does: where the record's
+/// rows end the dump answers, so over 10 s of the gauge `g` (the row's
+/// second, a row a second) every point from 10:08 to 10:15 has 11 rows:
+/// 10 changes, a `delta` of 10, no reset, and a line predicting 60 more a
+/// minute on. The exception is 10:10:01, which the record still answers
+/// (a run holds a member's window to one interval past its last row, S3),
+/// over its 10 rows: 9 changes, the same `delta` and line. The finest
+/// source alone (the record) would give no point after 10:10:10. Raw mode
+/// gives 10 changes at the rows raw `deriv` has points at (each member's
+/// own rows where it is the one chosen), which run to 10:15.
+#[test]
+fn range_functions_over_a_record_and_a_dump_read_each_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let union = record_and_dump(
+        dir.path(),
+        rows(at(10, 0, 0), at(10, 10, 0), S),
+        rows(at(10, 5, 0), at(10, 20, 0), S),
+    );
+    let (from, to) = (at(10, 8, 0), at(10, 15, 0));
+    let second = |t: u64| ((t - BASE) / S) as f64;
+    for (query, want) in [
+        (
+            "changes(g[10s])",
+            (|s| if s == 36_601.0 { 9.0 } else { 10.0 }) as fn(f64) -> f64,
+        ),
+        ("delta(g[10s])", |_| 10.0),
+        ("resets(g[10s])", |_| 0.0),
+        ("resets(cpu_cycles[10s])", |_| 0.0),
+        ("predict_linear(g[10s], 60)", |s| s + 60.0),
+    ] {
+        let s = one_series(&union, query, (from, to, 1.0));
+        let times: Vec<u64> = s.points.iter().map(|p| ns(p.0)).collect();
+        assert_eq!(times, rows(from, to, S), "{query}");
+        for &(t, v) in &s.points {
+            let w = want(second(ns(t)));
+            assert!((v - w).abs() < 1e-6, "{query} at {t}: {v}, expected {w}");
+            assert!(!s.labels.contains_key("__name__"), "{query}");
+        }
+    }
+    let raw = QueryOptions::with_rate_mode(metriken_query::RateMode::Raw);
+    let raw_times = |query: &str| -> Vec<(u64, f64)> {
+        let got = from_matrix(
+            union
+                .query_range_opts(query, from as f64 / 1e9, to as f64 / 1e9, 1.0, &raw)
+                .unwrap(),
+        );
+        assert_eq!(got.len(), 1, "{query}");
+        got[0].points.iter().map(|p| (ns(p.0), p.1)).collect()
+    };
+    let changes = raw_times("changes(g[10s])");
+    let deriv: Vec<u64> = raw_times("deriv(g[10s])").iter().map(|p| p.0).collect();
+    assert_eq!(changes.iter().map(|p| p.0).collect::<Vec<_>>(), deriv);
+    assert_eq!(changes.last().map(|p| p.0), Some(to));
+    assert!(changes.iter().all(|p| p.1 == 10.0), "{changes:?}");
+}
+
+/// `absent_over_time` over two dumps of one buffer (10:00 to 10:05 and
+/// 10:20 to 10:25): 1 exactly where neither dump holds a row in the 5 s
+/// before the point, in grid and raw mode.
+#[test]
+fn absent_over_time_over_a_group_is_one_in_its_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    let buffer = dir.path().join("buffer.dendro");
+    write(
+        &buffer,
+        &[spec(
+            &[("host", "a")],
+            &[("e", at(10, 0, 0))],
+            rows(at(10, 0, 0), at(10, 30, 0), S),
+            cycles,
+        )],
+    );
+    let dumps = dir.path().join("dumps.dendro");
+    combine(
+        &dumps,
+        &[
+            (&buffer, Some((at(10, 0, 0), at(10, 5, 0)))),
+            (&buffer, Some((at(10, 20, 0), at(10, 25, 0)))),
+        ],
+    );
+    let reader = open(&dumps);
+    assert_eq!(reader.read_groups().len(), 1);
+    let spans: Vec<(u64, u64)> = reader
+        .sources()
+        .iter()
+        .map(|s| s.span_ns.unwrap())
+        .collect();
+    let (from, to) = (at(10, 4, 0), at(10, 22, 0));
+    // A row a second within each span.
+    let want: Vec<u64> = rows(from, to, S)
+        .into_iter()
+        .filter(|&t| {
+            !spans
+                .iter()
+                .any(|&(a, b)| a <= t && t.saturating_sub(5 * S) <= b)
+        })
+        .collect();
+    assert!(want.contains(&at(10, 10, 0)) && !want.contains(&at(10, 5, 5)));
+    for opts in [
+        QueryOptions::default(),
+        QueryOptions::with_rate_mode(metriken_query::RateMode::Raw),
+    ] {
+        for query in [
+            r#"absent_over_time(g{host="a"}[5s])"#,
+            r#"absent_over_time(cpu_cycles{host="a"}[5s])"#,
+        ] {
+            let got = from_matrix(
+                reader
+                    .query_range_opts(query, from as f64 / 1e9, to as f64 / 1e9, 1.0, &opts)
+                    .unwrap(),
+            );
+            assert_eq!(got.len(), 1, "{query} {opts:?}");
+            assert_eq!(
+                got[0].labels,
+                Labels::from([("host".to_string(), "a".to_string())]),
+                "{query}"
+            );
+            let times: Vec<u64> = got[0].points.iter().map(|p| ns(p.0)).collect();
+            assert_eq!(times, want, "{query} {opts:?}");
+            assert!(got[0].points.iter().all(|p| p.1 == 1.0));
+        }
+    }
+}
+
 /// Across a hole in the record's rows (10:12:00 to 10:12:19) that the dump
 /// does not cover, a group's `increase` is the record's alone: the
 /// counter's increase between the rows either side of the hole where the

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### metriken-query (unreleased)
+
+- **Added:** the PromQL range functions `delta`, `changes`, `resets`,
+  `absent_over_time` and `predict_linear`, which were refused as
+  `function not supported`. Each reads a gauge, or a counter's values as
+  stored (no reset handling), in grid and raw mode and across a process
+  group's members, and drops `__name__`. `delta` extrapolates the window's
+  first-to-last difference to its edges as Prometheus does for a gauge.
+  `absent_over_time` labels its series from the selector's equality
+  matchers, as `absent` does. `predict_linear` takes its offset in seconds
+  as a number literal. No result carries an uncertainty band.
+
 ### metriken-query 0.53.2
 
 - **Added:** `MetricsSource::counter_rows` returns a counter's stored rows for
