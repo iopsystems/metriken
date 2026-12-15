@@ -348,6 +348,17 @@ Requires dendro 0.8.3.
   carried the old metadata or, for a change of kind, were dropped. Affects
   metriken-storage 0.1.0 through 0.14.2; `MsgpackToArchive` since 0.5.0.
 
+### metriken-recorder (unreleased)
+
+- **Fixed:** a recorder with `retain` ran a retention pass on every tick,
+  including ticks before anything was old enough to drop. Each pass costs
+  the archive writer several statements per stream and a write
+  transaction, which made `rezolus hindsight` (600 s lookback, 1 s
+  interval) use 2.85x the CPU of the recorder it replaced. A pass now runs
+  once the window's start is past the first row staged, and after that
+  once it has moved a sixtieth of the window since the last pass, so a
+  buffer can hold a sixtieth of the window more than before.
+
 ### metriken-recorder 0.17.0
 
 Requires metriken-storage 0.15.0.
