@@ -34,12 +34,15 @@
 //! * `label_join(v, dst, separator, src...)` — sets `dst` to the `src`
 //!   values joined by `separator`.
 //! * `abs`, `ceil`, `floor`, `round(v [, to_nearest])`, `clamp`, `clamp_min`,
-//!   `clamp_max`, `sqrt`, `exp`, `ln`, `log2`, `log10`, `sgn`, `sin`, `cos`, `tan`,
-//!   `asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`,
-//!   `deg`, `rad` — the function
-//!   of each point of an instant vector, without `__name__`; `timestamp(v)`
+//!   `clamp_max`, `sqrt`, `exp`, `ln`, `log2`, `log10`, `sgn`, `sin`, `cos`,
+//!   `tan`, `asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`,
+//!   `atanh`, `deg`, `rad` — the function of each point of an instant vector, without `__name__`; `timestamp(v)`
 //!   — the time in seconds of the sample behind each point over a selector,
 //!   else of the point.
+//! * `day_of_week`, `day_of_month`, `days_in_month`, `day_of_year`, `hour`,
+//!   `minute`, `month`, `year` — the UTC calendar field of each point of an
+//!   instant vector of Unix seconds, without `__name__`; with no argument,
+//!   of the evaluation time.
 //! * `time()` and `pi()` — a scalar at each evaluation time.
 //! * `sort(v)` and `sort_desc(v)` — order the series of an instant query by
 //!   value; a range query is returned unchanged.
