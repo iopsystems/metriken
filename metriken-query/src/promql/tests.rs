@@ -9480,3 +9480,206 @@ fn a_step_of_1_001_s_stays_on_the_millisecond() {
         );
     }
 }
+
+/// A gauge `g` and a counter `c` (which resets once), both `{id="0"}`,
+/// every 10 s from 1000 s to 1060 s, and a gauge `one{id="1"}` with one
+/// sample, at 1030 s.
+fn range_fn_source() -> Memory {
+    const S: u64 = 1_000_000_000;
+    let ts: Vec<u64> = (0..7u64).map(|k| (1000 + 10 * k) * S).collect();
+    let mut m = Memory::new(10_000);
+    m.add_gauge(
+        "g",
+        Gauge {
+            labels: make_labels(&[("id", "0")]),
+            timestamps: ts.clone(),
+            values: vec![5i64, 7, 7, 4, 10, 10, 16].into(),
+            windows: None,
+        },
+    );
+    m.add_counter(
+        "c",
+        Counter {
+            labels: make_labels(&[("id", "0")]),
+            timestamps: ts,
+            values: vec![0u64, 10, 20, 5, 15, 25, 35].into(),
+            windows: None,
+        },
+    );
+    m.add_gauge(
+        "one",
+        Gauge {
+            labels: make_labels(&[("id", "1")]),
+            timestamps: vec![1030 * S],
+            values: vec![3i64].into(),
+            windows: None,
+        },
+    );
+    m
+}
+
+/// The series of `query` evaluated at `t` alone: each one's labels and its
+/// value there.
+fn series_at(
+    engine: &QueryEngine,
+    query: &str,
+    t: f64,
+) -> Vec<(std::collections::HashMap<String, String>, f64)> {
+    let r = engine.query_range(query, t, t, 1.0).unwrap();
+    let QueryResult::Matrix { result, .. } = r else {
+        panic!("{query}: {r:?}");
+    };
+    result
+        .into_iter()
+        .map(|s| {
+            assert_eq!(s.values.len(), 1, "{query}: {:?}", s.values);
+            assert_eq!(s.values[0].0, t, "{query}");
+            assert!(
+                s.intervals.is_none() && s.bands.is_none(),
+                "{query}: a band"
+            );
+            (s.metric, s.values[0].1)
+        })
+        .collect()
+}
+
+fn id(v: &str) -> std::collections::HashMap<String, String> {
+    std::collections::HashMap::from([("id".to_string(), v.to_string())])
+}
+
+/// `delta`, `changes`, `resets` and `predict_linear` at 1055 s over 50 s
+/// (the samples from 1010 s to 1050 s: `g` 7, 7, 4, 10, 10 and `c` 10, 20,
+/// 5, 15, 25), as Prometheus computes them, without `__name__`.
+#[test]
+fn range_functions_give_prometheus_values() {
+    let engine = QueryEngine::new(Arc::new(range_fn_source()));
+    for (query, want) in [
+        // 10 − 7 over 40 s of samples, extrapolated 5 s to each edge (under
+        // 1.1 of the 10 s average spacing): 3 × 50 / 40.
+        ("delta(g[50s])", 3.75),
+        // A counter's as read, across its reset: (25 − 10) × 50 / 40.
+        ("delta(c[50s])", 18.75),
+        // Over 100 s (1000 s to 1050 s: 5 to 10), the start 45 s from the
+        // first sample, past 1.1 of the spacing, extrapolates half a
+        // spacing: 5 × (50 + 5 + 5) / 50.
+        ("delta(g[100s])", 6.0),
+        ("changes(g[50s])", 2.0),
+        ("changes(c[50s])", 4.0),
+        ("resets(g[50s])", 1.0),
+        ("resets(c[50s])", 1.0),
+        // Slope 90 / 1000 /s through mean (−25 s, 7.6) from 1055 s: 9.85
+        // at 1055 s, and 9 more 100 s later.
+        ("predict_linear(g[50s], 100)", 18.85),
+        // Slope 250 / 1000 /s through (−25 s, 15): 21.25 + 25.
+        ("predict_linear(c[50s], 100)", 46.25),
+        ("predict_linear(c[50s], -(100))", 21.25 - 25.0),
+    ] {
+        let got = series_at(&engine, query, 1055.0);
+        assert_eq!(got.len(), 1, "{query}: {got:?}");
+        assert_eq!(got[0].0, id("0"), "{query}: labels");
+        assert!(
+            (got[0].1 - want).abs() < 1e-9,
+            "{query}: {} != {want}",
+            got[0].1
+        );
+    }
+}
+
+/// A window with one sample: no `delta` or `predict_linear`, and no change
+/// or reset in it.
+#[test]
+fn range_functions_over_one_sample() {
+    let engine = QueryEngine::new(Arc::new(range_fn_source()));
+    for query in ["delta(one[1m])", "predict_linear(one[1m], 60)"] {
+        assert!(series_at(&engine, query, 1055.0).is_empty(), "{query}");
+    }
+    for query in ["changes(one[1m])", "resets(one[1m])"] {
+        assert_eq!(series_at(&engine, query, 1055.0), vec![(id("1"), 0.0)]);
+    }
+}
+
+/// On a range: `resets` over 25 s windows at a 10 s step, and in raw mode
+/// `delta` and `changes` at each sample, over the 50 s before it.
+#[test]
+fn range_functions_on_the_grid_and_raw() {
+    let engine = QueryEngine::new(Arc::new(range_fn_source()));
+    let r = engine
+        .query_range("resets(c[25s])", 1020.0, 1060.0, 10.0)
+        .unwrap();
+    assert_eq!(
+        points_from(&r, 0.0),
+        vec![
+            (1020.0, 0.0),
+            (1030.0, 1.0),
+            (1040.0, 1.0),
+            (1050.0, 0.0),
+            (1060.0, 0.0)
+        ]
+    );
+    let raw = QueryOptions::with_rate_mode(RateMode::Raw);
+    for (query, want) in [
+        // At 1050 s 5 to 10, and at 1060 s 7 to 16, both windows from a
+        // sample at their left edge to one at their end.
+        ("delta(g[50s])", [5.0, 9.0]),
+        ("changes(g[50s])", [3.0, 3.0]),
+    ] {
+        let r = engine
+            .query_range_opts(query, 1050.0, 1060.0, 10.0, &raw)
+            .unwrap();
+        assert_eq!(
+            points_from(&r, 0.0),
+            vec![(1050.0, want[0]), (1060.0, want[1])],
+            "{query}"
+        );
+    }
+}
+
+/// `absent_over_time`: nothing where the selector has a sample in the
+/// window; 1 where it has none, labelled by the selector's equality
+/// matchers as `absent` labels it, also for a metric the source does not
+/// hold.
+#[test]
+fn absent_over_time_is_one_where_the_window_has_no_sample() {
+    let engine = QueryEngine::new(Arc::new(range_fn_source()));
+    for query in [
+        r#"absent_over_time(one[1m])"#,
+        r#"absent_over_time(g{id="0"}[5s])"#,
+        r#"absent_over_time(c[1m])"#,
+    ] {
+        assert!(series_at(&engine, query, 1060.0).is_empty(), "{query}");
+    }
+    for (query, labels) in [
+        (r#"absent_over_time(one[10s])"#, vec![]),
+        (r#"absent_over_time(g{id="0"}[3s])"#, vec![("id", "0")]),
+        (r#"absent_over_time(c{id="1"}[1m])"#, vec![("id", "1")]),
+        (
+            r#"absent_over_time(nosuch{job="a", id=~"x", k=""}[1m])"#,
+            vec![("job", "a")],
+        ),
+    ] {
+        let want: std::collections::HashMap<String, String> = labels
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        assert_eq!(
+            series_at(&engine, query, 1055.0),
+            vec![(want, 1.0)],
+            "{query}"
+        );
+    }
+    // On a range: 1 where the 10 s window before the point has no sample of
+    // `one`, in grid and raw mode alike.
+    for opts in [
+        QueryOptions::default(),
+        QueryOptions::with_rate_mode(RateMode::Raw),
+    ] {
+        let r = engine
+            .query_range_opts("absent_over_time(one[10s])", 1020.0, 1045.0, 5.0, &opts)
+            .unwrap();
+        assert_eq!(
+            points_from(&r, 0.0),
+            vec![(1020.0, 1.0), (1025.0, 1.0), (1045.0, 1.0)],
+            "{opts:?}"
+        );
+    }
+}

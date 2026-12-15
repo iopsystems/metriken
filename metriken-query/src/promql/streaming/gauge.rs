@@ -10,6 +10,8 @@
 //! * [`GaugeIdelta`] — `idelta(metric[range])`, last-two-samples delta.
 //! * [`GaugeDeriv`] — `deriv(metric[range])`, least-squares slope of a
 //!   gauge's or a counter's values.
+//! * [`GaugeRangeFn`] — `delta`, `changes`, `resets` and `predict_linear`
+//!   of a gauge's or a counter's values, and a window's sample count.
 
 use super::Point;
 use crate::types::GaugeValues;
@@ -104,7 +106,13 @@ macro_rules! impl_at_points {
     )+};
 }
 
-impl_at_points!(GaugeStepGrid, GaugeOverTime, GaugeIdelta, GaugeDeriv);
+impl_at_points!(
+    GaugeStepGrid,
+    GaugeOverTime,
+    GaugeIdelta,
+    GaugeDeriv,
+    GaugeRangeFn
+);
 
 /// Value `i` of a gauge series, as an `f64`: an integer gauge's converted,
 /// a float gauge's as stored.
@@ -529,6 +537,186 @@ impl Iterator for GaugeDeriv {
             }
             let slope = (n * sum_xy - sum_x * sum_y) / denom;
             return Some(Point::at(t, slope));
+        }
+    }
+}
+
+/// A function of the values in a window, read from a gauge or a counter as
+/// they are (no reset handling), as PromQL computes it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum RangeFn {
+    /// `delta`: the last value less the first, extrapolated to the window's
+    /// edges as Prometheus's `extrapolatedRate` does for a gauge.
+    Delta,
+    /// `changes`: how many times the value differs from the one before it.
+    Changes,
+    /// `resets`: how many times the value is below the one before it.
+    Resets,
+    /// `predict_linear(v, s)`: the least-squares line through the window,
+    /// evaluated `s` seconds after the point's time.
+    PredictLinear(f64),
+    /// How many samples the window holds (`absent_over_time` reads it).
+    Count,
+}
+
+impl RangeFn {
+    /// The function `name` names, but for `predict_linear`'s offset and
+    /// the count, which have no name of their own.
+    pub(crate) fn of(name: &str) -> Option<Self> {
+        Some(match name {
+            "delta" => Self::Delta,
+            "changes" => Self::Changes,
+            "resets" => Self::Resets,
+            _ => return None,
+        })
+    }
+
+    /// The fewest samples a window needs for a value: two for a difference
+    /// or a line, one for a count.
+    fn min_samples(self) -> usize {
+        match self {
+            Self::Delta | Self::PredictLinear(_) => 2,
+            Self::Changes | Self::Resets | Self::Count => 1,
+        }
+    }
+
+    /// The function over the samples `(ts, vs)` of window `[t - range, t]`,
+    /// at least [`Self::min_samples`] of them.
+    fn eval(self, ts: &[u64], vs: &[f64], t: u64, range_ns: u64) -> f64 {
+        match self {
+            Self::Count => vs.len() as f64,
+            Self::Changes => vs
+                .windows(2)
+                .filter(|w| w[1] != w[0] && !(w[1].is_nan() && w[0].is_nan()))
+                .count() as f64,
+            Self::Resets => vs.windows(2).filter(|w| w[1] < w[0]).count() as f64,
+            Self::Delta => {
+                // `extrapolatedRate` with `isCounter` and `isRate` false.
+                let secs = |ns: u64| ns as f64 / 1e9;
+                let (first, last) = (ts[0], ts[ts.len() - 1]);
+                let sampled = secs(last - first);
+                let delta = vs[vs.len() - 1] - vs[0];
+                if sampled == 0.0 {
+                    return delta;
+                }
+                let average = sampled / (vs.len() - 1) as f64;
+                let threshold = average * 1.1;
+                let to_start = secs(first - t.saturating_sub(range_ns));
+                let to_end = secs(t - last);
+                let mut interval = sampled;
+                interval += if to_start >= threshold {
+                    average / 2.0
+                } else {
+                    to_start
+                };
+                interval += if to_end >= threshold {
+                    average / 2.0
+                } else {
+                    to_end
+                };
+                delta * (interval / sampled)
+            }
+            Self::PredictLinear(secs) => {
+                let (slope, intercept) = least_squares(ts, vs, t);
+                slope * secs + intercept
+            }
+        }
+    }
+}
+
+/// The least-squares line through `(ts, vs)`, two or more samples: its
+/// slope per second and its value at `t`, as Prometheus's
+/// `linearRegression` gives them (a slope of 0 for a constant window).
+fn least_squares(ts: &[u64], vs: &[f64], t: u64) -> (f64, f64) {
+    let y0 = vs[0];
+    if vs.iter().all(|v| *v == y0) {
+        if y0.is_infinite() {
+            return (f64::NAN, f64::NAN);
+        }
+        return (0.0, y0);
+    }
+    let n = vs.len() as f64;
+    let (mut sum_x, mut sum_y, mut sum_xy, mut sum_x2) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    // `x` in seconds from `t` and `y` from the first value, as `GaugeDeriv`
+    // takes them, so neither the epoch nor a large counter cancels the fit.
+    for (&ts, &v) in ts.iter().zip(vs) {
+        let x = (ts as i64 - t as i64) as f64 / 1e9;
+        let y = v - y0;
+        sum_x += x;
+        sum_y += y;
+        sum_xy += x * y;
+        sum_x2 += x * x;
+    }
+    let denom = n * sum_x2 - sum_x * sum_x;
+    if denom.abs() < 1e-10 {
+        return (0.0, y0 + sum_y / n);
+    }
+    let slope = (n * sum_xy - sum_x * sum_y) / denom;
+    let intercept = y0 + (sum_y - slope * sum_x) / n;
+    (slope, intercept)
+}
+
+/// `delta`, `changes`, `resets`, `predict_linear` and a window's sample
+/// count over a gauge's or a counter's values ([`RangeFn`]). Gives no point
+/// where the window has fewer samples than the function needs; in raw mode,
+/// a timing point there. No point carries a band.
+pub struct GaugeRangeFn {
+    timestamps: Vec<u64>,
+    values: Vec<f64>,
+    end_ns: u64,
+    range_ns: u64,
+    f: RangeFn,
+    place: Placement,
+}
+
+impl GaugeRangeFn {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        timestamps: Vec<u64>,
+        values: Vec<f64>,
+        start_ns: u64,
+        end_ns: u64,
+        step_ns: u64,
+        range_ns: u64,
+        raw: bool,
+        f: RangeFn,
+    ) -> Self {
+        Self {
+            timestamps,
+            values,
+            end_ns,
+            range_ns,
+            f,
+            place: Placement::new(raw, start_ns, step_ns),
+        }
+    }
+}
+
+impl Iterator for GaugeRangeFn {
+    type Item = Point;
+
+    fn next(&mut self) -> Option<Point> {
+        loop {
+            let t = self.place.next(&self.timestamps, self.end_ns)?;
+
+            let window_start = t.saturating_sub(self.range_ns);
+            let lo = self.timestamps.partition_point(|&ts| ts < window_start);
+            let hi = self.timestamps.partition_point(|&ts| ts <= t);
+            if hi.saturating_sub(lo) < self.f.min_samples() {
+                // In raw mode, a sample with no value is a timing point: a
+                // join holds the next point for the gap from it.
+                if self.place.raw {
+                    return Some(Point::timing_at(t));
+                }
+                continue;
+            }
+            let v = self.f.eval(
+                &self.timestamps[lo..hi],
+                &self.values[lo..hi],
+                t,
+                self.range_ns,
+            );
+            return Some(Point::at(t, v));
         }
     }
 }
