@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### metriken-query (unreleased)
+
+- **Added:** PromQL's date functions `day_of_week`, `day_of_month`,
+  `days_in_month`, `day_of_year`, `hour`, `minute`, `month` and `year`. Each
+  takes an instant vector of Unix times in seconds and returns the UTC
+  calendar field of each value, without `__name__`; a value is floored to a
+  whole second, and NaN counts as 0. With no argument each is the field of the
+  evaluation time, as one series with no labels.
+
 ### metriken-query 0.53.2
 
 - **Added:** `MetricsSource::counter_rows` returns a counter's stored rows for
