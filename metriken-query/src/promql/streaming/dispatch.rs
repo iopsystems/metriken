@@ -2824,7 +2824,10 @@ where
 /// where a value's member choice ([`build_per_source`]) would leave a
 /// window with samples empty once it is an interval past a member's rows
 /// (S5). A metric the source does not hold has no samples, so the result
-/// is 1 at every evaluation time.
+/// is 1 at every evaluation time; a name the source holds as a histogram
+/// (or a gauge histogram) is a `QueryError::Unsupported` error, as the
+/// range functions give for it, since the samples read are a gauge's or a
+/// counter's.
 fn build_absent_over_time<'a, 'expr>(
     ctx: &'a Ctx<'a>,
     call: &'expr parser::Call,

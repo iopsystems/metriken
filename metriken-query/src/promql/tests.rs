@@ -9725,6 +9725,24 @@ fn a_raw_range_function_in_a_join_reads_back_the_hold() {
     }
 }
 
+/// `absent_over_time` of a histogram's name is refused, as `delta` and the
+/// other range functions of it are: they read a gauge or a counter.
+#[test]
+fn absent_over_time_of_a_histogram_is_refused() {
+    let engine = QueryEngine::new(Arc::new(create_columns_histogram_source()));
+    for query in [
+        "absent_over_time(tcp_packet_latency[1m])",
+        "delta(tcp_packet_latency[1m])",
+    ] {
+        match engine.query_range(query, 1002.0, 1002.0, 1.0) {
+            Err(QueryError::Unsupported(msg)) => {
+                assert!(msg.contains("is a histogram"), "{query}: {msg}")
+            }
+            other => panic!("{query}: {other:?}"),
+        }
+    }
+}
+
 /// `absent_over_time`: nothing where the selector has a sample in the
 /// window; 1 where it has none, labelled by the selector's equality
 /// matchers as `absent` labels it, also for a metric the source does not

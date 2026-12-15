@@ -49,11 +49,13 @@
 //!   a gauge's: each edge's gap to its sample is added unless it is 1.1
 //!   times the mean spacing or more, when half the spacing is added
 //!   instead. `predict_linear` evaluates the least-squares line `s` seconds
-//!   (a number) after `t`. Both need two samples; `changes` and `resets`
-//!   count over one or more. `absent_over_time(v[r])` is 1 where no series
-//!   `v` selects has a sample in the window, labelled as `absent(v)` is;
-//!   over a process group it pools every source's samples. None carries a
-//!   band.
+//!   (a constant: numbers combined with `+ - * /`) after `t`. Both need two
+//!   samples; `changes` and `resets` count over one or more. Over a process
+//!   group, a source holding a producer restart is read across it (its
+//!   epochs as one member), so a window spanning the restart sees the drop
+//!   at it. `absent_over_time(v[r])` is 1 where no series `v` selects has a
+//!   sample in the window, labelled as `absent(v)` is; over a process group
+//!   it pools every source's samples. None carries a band.
 //! * A `*_over_time` function of a subquery, `f(expr[r:s])`, evaluates
 //!   `expr` on the grid at the multiples of `s` and aggregates at `t` the
 //!   inner points in `(t − r, t]`, as Prometheus does. Without `s` it is
