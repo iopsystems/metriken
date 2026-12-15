@@ -1779,6 +1779,8 @@ enum InstantFn {
     Clamp(f64, f64),
     /// `timestamp(v)`.
     Timestamp,
+    /// `day_of_week(v)` and the other date functions.
+    Date(DateField),
     /// `sort(v)` (`true` descending for `sort_desc`).
     Sort {
         descending: bool,
@@ -1802,6 +1804,14 @@ impl InstantFn {
             "round" => Self::Round(1.0),
             "clamp" | "clamp_min" | "clamp_max" => Self::Clamp(f64::NEG_INFINITY, f64::INFINITY),
             "timestamp" => Self::Timestamp,
+            "day_of_week" => Self::Date(DateField::DayOfWeek),
+            "day_of_month" => Self::Date(DateField::DayOfMonth),
+            "days_in_month" => Self::Date(DateField::DaysInMonth),
+            "day_of_year" => Self::Date(DateField::DayOfYear),
+            "hour" => Self::Date(DateField::Hour),
+            "minute" => Self::Date(DateField::Minute),
+            "month" => Self::Date(DateField::Month),
+            "year" => Self::Date(DateField::Year),
             "sort" => Self::Sort { descending: false },
             "sort_desc" => Self::Sort { descending: true },
             _ => return None,
@@ -1843,8 +1853,68 @@ impl InstantFn {
                     v.min(max).max(min)
                 }
             }
+            Self::Date(field) => field.of(v),
             Self::Timestamp | Self::Sort { .. } => v,
         }
+    }
+}
+
+/// The UTC calendar field a date function (`hour`, `year`, ...) returns.
+#[derive(Clone, Copy, Debug)]
+enum DateField {
+    DayOfWeek,
+    DayOfMonth,
+    DaysInMonth,
+    DayOfYear,
+    Hour,
+    Minute,
+    Month,
+    Year,
+}
+
+impl DateField {
+    /// The field of the Unix time `v`, in seconds. As Prometheus's
+    /// `dateWrapper` does: `v` is floored to a whole second (so -0.5 is
+    /// 1969-12-31 23:59:59) and converted to an integer. Go leaves that
+    /// conversion of NaN and infinities to the platform; here NaN is 0
+    /// (1970-01-01 00:00:00) and the infinities saturate.
+    fn of(self, v: f64) -> f64 {
+        // `as` saturates and maps NaN to 0. Bound the day count so the
+        // arithmetic below cannot overflow.
+        let secs = (v.floor() as i64).clamp(-(1 << 55), 1 << 55);
+        let days = secs.div_euclid(86_400);
+        let rem = secs.rem_euclid(86_400);
+        // Howard Hinnant's civil_from_days.
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097);
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = yoe + era * 400 + i64::from(month <= 2);
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let dim = match month {
+            2 if leap => 29,
+            2 => 28,
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        };
+        let r = match self {
+            Self::DayOfWeek => (days + 4).rem_euclid(7),
+            Self::DayOfMonth => day,
+            Self::DaysInMonth => dim,
+            Self::DayOfYear => {
+                const CUM: [i64; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+                CUM[month as usize - 1] + day + i64::from(leap && month > 2)
+            }
+            Self::Hour => rem / 3600,
+            Self::Minute => rem % 3600 / 60,
+            Self::Month => month,
+            Self::Year => year,
+        };
+        r as f64
     }
 }
 
@@ -2365,6 +2435,23 @@ where
     }
     if call.func.name == "label_join" {
         return build_label_join(ctx, call);
+    }
+    if let (Some(InstantFn::Date(field)), true) =
+        (InstantFn::of(call.func.name), call.args.args.is_empty())
+    {
+        // No argument is `f(vector(time()))`: one series, no labels.
+        let points: Vec<Point> = eval_times(ctx)
+            .into_iter()
+            .map(|t| Point::at(t, field.of(crate::time::secs(t))))
+            .collect();
+        return Ok(Built::Series {
+            series: vec![LabeledSeries::new(
+                crate::labels::Labels::default(),
+                points.into_iter(),
+            )],
+            metric_name: None,
+            metric_name_for_error: None,
+        });
     }
     if let Some(f) = InstantFn::of(call.func.name) {
         return build_instant_fn(ctx, call, f);

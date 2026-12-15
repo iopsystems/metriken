@@ -8343,6 +8343,131 @@ fn timestamp_is_the_samples_time_over_a_selector() {
     assert!(at("timestamp(g)").iter().all(|(_, v, _)| *v == 1003.0));
 }
 
+/// A gauge `ts` whose series hold Unix times: the epoch, a leap day, the last
+/// second of a year and the last second of a 31-day month.
+fn create_date_source() -> Memory {
+    let mut source = Memory::new(1000);
+    let ts: Vec<u64> = (0u64..6).map(|s| (1000 + s) * 1_000_000_000).collect();
+    for (id, value) in [
+        ("epoch", 0i64),
+        ("leap", 1_709_164_800 + 3661),
+        ("year_end", 1_704_067_199),
+        ("march", 1_709_251_200),
+        ("jan_end", 1_706_745_599),
+    ] {
+        source.add_gauge(
+            "ts",
+            Gauge {
+                labels: make_labels(&[("id", id)]),
+                timestamps: ts.clone(),
+                values: vec![value; ts.len()].into(),
+                windows: None,
+            },
+        );
+    }
+    source
+}
+
+/// Each date function over gauge values that are known Unix times. The
+/// name is dropped.
+#[test]
+fn date_functions_of_a_vector() {
+    let engine = QueryEngine::new(Arc::new(create_date_source()));
+    // (function, [epoch, leap day, year end, end of January, 2024-03-01])
+    let cases: [(&str, [f64; 5]); 8] = [
+        ("day_of_week", [4.0, 4.0, 0.0, 3.0, 5.0]),
+        ("day_of_month", [1.0, 29.0, 31.0, 31.0, 1.0]),
+        ("days_in_month", [31.0, 29.0, 31.0, 31.0, 31.0]),
+        ("day_of_year", [1.0, 60.0, 365.0, 31.0, 61.0]),
+        ("hour", [0.0, 1.0, 23.0, 23.0, 0.0]),
+        ("minute", [0.0, 1.0, 59.0, 59.0, 0.0]),
+        ("month", [1.0, 2.0, 12.0, 1.0, 3.0]),
+        ("year", [1970.0, 2024.0, 2023.0, 2024.0, 2024.0]),
+    ];
+    for (func, want) in cases {
+        for query in [format!("{func}(ts)"), format!("{func}(sum by (id) (ts))")] {
+            let got = instant_fn_rows(engine.query(&query, Some(1003.0)).unwrap()).unwrap();
+            let mut got: Vec<_> = got.into_iter().collect();
+            got.sort_by(|a, b| a.0.cmp(&b.0));
+            let ids = [
+                "id=epoch",
+                "id=jan_end",
+                "id=leap",
+                "id=march",
+                "id=year_end",
+            ];
+            let want = [want[0], want[3], want[1], want[4], want[2]];
+            assert_eq!(got.len(), 5, "{query}: {got:?}");
+            for ((labels, value, named), (id, want)) in got.iter().zip(ids.iter().zip(want)) {
+                assert_eq!(labels, id, "{query}");
+                assert_eq!(*value, want, "{query} {id}");
+                assert!(!named, "{query}: __name__ is dropped");
+            }
+        }
+    }
+}
+
+/// With no argument each is the function of the evaluation time, as one
+/// series with no labels, at every step.
+#[test]
+fn date_functions_without_an_argument() {
+    let engine = QueryEngine::new(Arc::new(create_date_source()));
+    // 2024-02-29 01:01:01 UTC.
+    let at = 1_709_164_800.0 + 3661.0;
+    let cases = [
+        ("day_of_week()", 4.0),
+        ("day_of_month()", 29.0),
+        ("days_in_month()", 29.0),
+        ("day_of_year()", 60.0),
+        ("hour()", 1.0),
+        ("minute()", 1.0),
+        ("month()", 2.0),
+        ("year()", 2024.0),
+    ];
+    for (query, want) in cases {
+        let got = instant_fn_rows(engine.query(query, Some(at)).unwrap()).unwrap();
+        assert_eq!(got, vec![(String::new(), want, false)], "{query}");
+    }
+    // Every step is its own time: 23:59:59, then 00:00:00 on 2024-03-01.
+    let end = 1_709_251_199.0;
+    let QueryResult::Matrix { result, .. } = engine
+        .query_range("day_of_month()", end, end + 1.0, 1.0)
+        .unwrap()
+    else {
+        panic!("not a matrix");
+    };
+    assert_eq!(result.len(), 1);
+    assert_eq!(
+        result[0].values.iter().map(|v| v.1).collect::<Vec<_>>(),
+        [29.0, 1.0]
+    );
+}
+
+/// Fractional input is floored to the second, and NaN is 0 (the epoch);
+/// the infinities saturate. `timestamp(g)` is the argument's sample time.
+#[test]
+fn date_functions_floor_and_handle_non_finite_input() {
+    let engine = QueryEngine::new(Arc::new(create_date_source()));
+    let one = |q: &str| instant_fn_rows(engine.query(q, Some(1003.0)).unwrap()).unwrap()[0].1;
+    assert_eq!(one("year(vector(0.9))"), 1970.0);
+    assert_eq!(one("year(vector(-0.5))"), 1969.0);
+    assert_eq!(one("day_of_month(vector(-0.5))"), 31.0);
+    assert_eq!(one("minute(vector(-0.5))"), 59.0);
+    assert_eq!(one("year(vector(NaN))"), 1970.0);
+    assert!(one("year(vector(Inf))") > 1e6);
+    assert!(one("year(vector(-Inf))") < -1e6);
+    // The time of the sample, 1003 s: 1970-01-01 00:16:43.
+    let got =
+        instant_fn_rows(engine.query("minute(timestamp(ts))", Some(1003.0)).unwrap()).unwrap();
+    assert_eq!(got.len(), 5);
+    assert!(
+        got.iter().all(|(_, v, named)| *v == 16.0 && !named),
+        "{got:?}"
+    );
+    let got = instant_fn_rows(engine.query("hour(timestamp(ts))", Some(1003.0)).unwrap()).unwrap();
+    assert!(got.iter().all(|(_, v, _)| *v == 0.0), "{got:?}");
+}
+
 /// An instant query's series come back ordered by value; NaN is last.
 #[test]
 fn sort_orders_an_instant_query() {
