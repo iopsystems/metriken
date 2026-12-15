@@ -2899,8 +2899,9 @@ fn range_fn(call: &parser::Call) -> Result<RangeFn, QueryError> {
     match call.args.args.get(1).and_then(|a| constant(a)) {
         Some(secs) => Ok(RangeFn::PredictLinear(secs)),
         None => Err(QueryError::Unsupported(
-            "predict_linear takes a constant number of seconds as its second argument, as \
-             in predict_linear(x[5m], 600) or predict_linear(x[6h], 4*3600)"
+            "predict_linear takes a constant number of seconds as its second argument: \
+             numbers combined with + - * / ^ %, in parentheses or negated, as in \
+             predict_linear(x[5m], 600) or predict_linear(x[6h], 4*3600)"
                 .to_string(),
         )),
     }

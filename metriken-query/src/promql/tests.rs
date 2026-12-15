@@ -9883,6 +9883,7 @@ fn range_functions_give_prometheus_values() {
         ("predict_linear(c[50s], 200/2 - 100)", 21.25),
         ("predict_linear(c[50s], 10^2)", 46.25),
         ("predict_linear(c[50s], 700 % 300)", 46.25),
+        ("predict_linear(c[50s], -700 % 300)", 21.25 - 25.0),
     ] {
         let got = series_at(&engine, query, 1055.0);
         assert_eq!(got.len(), 1, "{query}: {got:?}");
