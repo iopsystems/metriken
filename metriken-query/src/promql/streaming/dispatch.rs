@@ -2717,26 +2717,42 @@ fn is_range_fn(name: &str) -> bool {
 }
 
 /// The [`RangeFn`] of `call`, one [`is_range_fn`] names. A
-/// `predict_linear`'s offset must be a number.
+/// `predict_linear`'s offset must be a constant ([`constant`]).
 fn range_fn(call: &parser::Call) -> Result<RangeFn, QueryError> {
     if let Some(f) = RangeFn::of(call.func.name) {
         return Ok(f);
     }
-    fn number(e: &Expr) -> Option<f64> {
-        match e {
-            Expr::NumberLiteral(n) => Some(n.val),
-            Expr::Paren(p) => number(&p.expr),
-            Expr::Unary(u) => number(&u.expr).map(|v| -v),
-            _ => None,
-        }
-    }
-    match call.args.args.get(1).and_then(|a| number(a)) {
+    match call.args.args.get(1).and_then(|a| constant(a)) {
         Some(secs) => Ok(RangeFn::PredictLinear(secs)),
         None => Err(QueryError::Unsupported(
-            "predict_linear takes a number of seconds as its second argument, as in \
-             predict_linear(x[5m], 600)"
+            "predict_linear takes a constant number of seconds as its second argument, as \
+             in predict_linear(x[5m], 600) or predict_linear(x[6h], 4*3600)"
                 .to_string(),
         )),
+    }
+}
+
+/// The value of `e` where it is a constant: numbers combined with `+`,
+/// `-`, `*` and `/`, in parentheses or negated, with IEEE float
+/// arithmetic as PromQL's scalar operators have (`1/0` is `+Inf`). `None`
+/// for anything else, a scalar that varies with time (`time()`,
+/// `scalar(..)`) included.
+fn constant(e: &Expr) -> Option<f64> {
+    match e {
+        Expr::NumberLiteral(n) => Some(n.val),
+        Expr::Paren(p) => constant(&p.expr),
+        Expr::Unary(u) => constant(&u.expr).map(|v| -v),
+        Expr::Binary(b) => {
+            let (l, r) = (constant(&b.lhs)?, constant(&b.rhs)?);
+            match b.op.to_string().as_str() {
+                "+" => Some(l + r),
+                "-" => Some(l - r),
+                "*" => Some(l * r),
+                "/" => Some(l / r),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 

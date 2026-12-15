@@ -1040,7 +1040,24 @@ fn range_functions_over_a_record_and_a_dump_read_each_member() {
         for &(t, v) in &s.points {
             let w = want(second(ns(t)));
             assert!((v - w).abs() < 1e-6, "{query} at {t}: {v}, expected {w}");
-            assert!(!s.labels.contains_key("__name__"), "{query}");
+        }
+        // `from_matrix` drops `__name__`, so the result is read as it comes.
+        for opts in [
+            QueryOptions::default(),
+            QueryOptions::with_rate_mode(metriken_query::RateMode::Raw),
+        ] {
+            let QueryResult::Matrix { result, .. } = union
+                .query_range_opts(query, from as f64 / 1e9, to as f64 / 1e9, 1.0, &opts)
+                .unwrap()
+            else {
+                panic!("{query}: not a matrix");
+            };
+            assert_eq!(result.len(), 1, "{query}");
+            assert!(
+                !result[0].metric.contains_key("__name__"),
+                "{query} {opts:?}: {:?}",
+                result[0].metric
+            );
         }
     }
     let raw = QueryOptions::with_rate_mode(metriken_query::RateMode::Raw);

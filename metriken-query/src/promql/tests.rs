@@ -9482,8 +9482,9 @@ fn a_step_of_1_001_s_stays_on_the_millisecond() {
 }
 
 /// A gauge `g` and a counter `c` (which resets once), both `{id="0"}`,
-/// every 10 s from 1000 s to 1060 s, and a gauge `one{id="1"}` with one
-/// sample, at 1030 s.
+/// every 10 s from 1000 s to 1060 s, a gauge `one{id="1"}` with one sample,
+/// at 1030 s, and a float gauge `holes{id="2"}` of 1, NaN, NaN, 2, 2 at 1020 s
+/// to 1060 s.
 fn range_fn_source() -> Memory {
     const S: u64 = 1_000_000_000;
     let ts: Vec<u64> = (0..7u64).map(|k| (1000 + 10 * k) * S).collect();
@@ -9512,6 +9513,15 @@ fn range_fn_source() -> Memory {
             labels: make_labels(&[("id", "1")]),
             timestamps: vec![1030 * S],
             values: vec![3i64].into(),
+            windows: None,
+        },
+    );
+    m.add_gauge(
+        "holes",
+        Gauge {
+            labels: make_labels(&[("id", "2")]),
+            timestamps: (2..7u64).map(|k| (1000 + 10 * k) * S).collect(),
+            values: vec![1.0, f64::NAN, f64::NAN, 2.0, 2.0].into(),
             windows: None,
         },
     );
@@ -9573,6 +9583,11 @@ fn range_functions_give_prometheus_values() {
         // Slope 250 / 1000 /s through (−25 s, 15): 21.25 + 25.
         ("predict_linear(c[50s], 100)", 46.25),
         ("predict_linear(c[50s], -(100))", 21.25 - 25.0),
+        // A constant offset is folded: 4 h, 100 s and −300 s.
+        ("predict_linear(c[50s], 4*3600)", 21.25 + 3600.0),
+        ("predict_linear(c[50s], (2*50))", 46.25),
+        ("predict_linear(c[50s], -60*5)", 21.25 - 75.0),
+        ("predict_linear(c[50s], 200/2 - 100)", 21.25),
     ] {
         let got = series_at(&engine, query, 1055.0);
         assert_eq!(got.len(), 1, "{query}: {got:?}");
@@ -9582,6 +9597,35 @@ fn range_functions_give_prometheus_values() {
             "{query}: {} != {want}",
             got[0].1
         );
+    }
+}
+
+/// `changes` counts a step to or from NaN, but not NaN to NaN, as
+/// Prometheus does: 1, NaN, NaN, 2, 2 changes twice.
+#[test]
+fn changes_counts_nan_to_nan_as_no_change() {
+    let engine = QueryEngine::new(Arc::new(range_fn_source()));
+    assert_eq!(
+        series_at(&engine, "changes(holes[1m])", 1060.0),
+        vec![(id("2"), 2.0)]
+    );
+}
+
+/// `predict_linear`'s offset must be a constant: one that varies with
+/// time is refused, saying so.
+#[test]
+fn predict_linear_refuses_a_time_varying_offset() {
+    let engine = QueryEngine::new(Arc::new(range_fn_source()));
+    for query in [
+        "predict_linear(g[50s], time())",
+        "predict_linear(g[50s], 60 * scalar(one))",
+    ] {
+        match engine.query_range(query, 1055.0, 1055.0, 1.0) {
+            Err(QueryError::Unsupported(msg)) => {
+                assert!(msg.contains("constant number of seconds"), "{query}: {msg}")
+            }
+            other => panic!("{query}: {other:?}"),
+        }
     }
 }
 
