@@ -8409,8 +8409,8 @@ fn date_functions_of_a_vector() {
 }
 
 /// With no argument, each function is `f(vector(time()))`: the field of the
-/// time a point is reported at, also where a sub-second step puts a point
-/// within nanoseconds of a whole second.
+/// time a point is reported at, also where a sub-second step in raw mode puts
+/// a point within nanoseconds of a whole second.
 #[test]
 fn date_functions_without_an_argument_match_a_vector_of_time() {
     let mut source = Memory::new(1000);
@@ -8425,7 +8425,12 @@ fn date_functions_without_an_argument_match_a_vector_of_time() {
     );
     let engine = QueryEngine::new(Arc::new(source));
     for mode in [RateMode::Grid, RateMode::Raw] {
-        for func in ["hour", "minute", "day_of_month", "month"] {
+        for (func, at_boundary) in [
+            ("hour", 0.0),
+            ("minute", 0.0),
+            ("day_of_month", 1.0),
+            ("month", 3.0),
+        ] {
             let run = |q: &str| {
                 let result = engine
                     .query_range_opts(
@@ -8443,6 +8448,9 @@ fn date_functions_without_an_argument_match_a_vector_of_time() {
             assert_eq!(bare.len(), 1, "{func}: {bare:?}");
             assert_eq!(bare[0].len(), 2, "{func}: {bare:?}");
             assert_eq!(bare, of_time, "{func} {mode:?}");
+            if matches!(mode, RateMode::Raw) {
+                assert_eq!(bare[0][1], (1_709_251_200.0, at_boundary), "{func}");
+            }
         }
     }
 }
