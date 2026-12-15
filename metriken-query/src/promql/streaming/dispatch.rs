@@ -11,7 +11,10 @@
 //!   samples in raw mode.
 //! * `avg_over_time(metric[range])` / `idelta(metric[range])` — gauge
 //!   producers; `deriv(metric[range])` — the slope of a gauge's or a
-//!   counter's values.
+//!   counter's values; `delta`, `changes`, `resets` and
+//!   `predict_linear(metric[range], s)` — of a gauge's or a counter's values
+//!   ([`RangeFn`]); `absent_over_time(metric[range])` — 1 where no series
+//!   has a sample in the window.
 //! * `histogram_quantile(q, metric)` and `histogram_quantile(q, sum [by |
 //!   without (..)] (metric))` — single-quantile histogram extraction, per
 //!   group of summed series. Output is `Built::Materialized` since the

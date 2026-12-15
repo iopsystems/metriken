@@ -155,7 +155,8 @@ pub(crate) enum Part {
 /// What a leaf's point at `t` reads, for the coverage rule.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Window {
-    /// `[t - range, t]`: `rate`, `avg_over_time`, `idelta`, `deriv`.
+    /// `[t - range, t]`: `rate`, `avg_over_time`, `idelta`, `deriv`,
+    /// `delta`, `changes`, `resets`, `predict_linear`.
     Range(u64),
     /// `[t - step, t]`: `irate` on the grid, or the gap from the previous
     /// explicit evaluation timestamp.
