@@ -49,7 +49,7 @@
 //!   a gauge's: each edge's gap to its sample is added unless it is 1.1
 //!   times the mean spacing or more, when half the spacing is added
 //!   instead. `predict_linear` evaluates the least-squares line `s` seconds
-//!   (a constant: numbers combined with `+ - * /`) after `t`. Both need two
+//!   (a constant: numbers combined with `+ - * / ^ %`) after `t`. Both need two
 //!   samples; `changes` and `resets` count over one or more. Over a process
 //!   group, a source holding a producer restart is read across it (its
 //!   epochs as one member), so a window spanning the restart sees the drop

@@ -15,7 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   process groups, and drop `__name__`. `delta`, `changes`, `resets` and
   `predict_linear` read a gauge, or a counter's values as stored (no reset
   handling); over a recording that holds a producer restart they read
-  across it, so a drop at the restart is a reset and a change. `delta`
+  across it, so a drop at the restart is a reset and a change. `deriv`,
+  `idelta` and the `*_over_time` functions still read each side of a
+  restart apart. `delta`
   extrapolates the window's first-to-last difference to its edges as
   Prometheus does for a gauge, except that the window includes a sample
   exactly at its start (`[t - r, t]`), as this crate's other range

@@ -2733,7 +2733,7 @@ fn range_fn(call: &parser::Call) -> Result<RangeFn, QueryError> {
 }
 
 /// The value of `e` where it is a constant: numbers combined with `+`,
-/// `-`, `*` and `/`, in parentheses or negated, with IEEE float
+/// `-`, `*`, `/`, `^` and `%`, in parentheses or negated, with IEEE float
 /// arithmetic as PromQL's scalar operators have (`1/0` is `+Inf`). `None`
 /// for anything else, a scalar that varies with time (`time()`,
 /// `scalar(..)`) included.
@@ -2749,6 +2749,8 @@ fn constant(e: &Expr) -> Option<f64> {
                 "-" => Some(l - r),
                 "*" => Some(l * r),
                 "/" => Some(l / r),
+                "^" => Some(l.powf(r)),
+                "%" => Some(l % r),
                 _ => None,
             }
         }
