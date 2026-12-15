@@ -8245,8 +8245,8 @@ fn same_value(a: f64, b: f64) -> bool {
     (a.is_nan() && b.is_nan()) || (a - b).abs() < 1e-9
 }
 
-/// A math function of a series with a band gives a result with none: a
-/// bound on the argument is not a bound on the function's value.
+/// Like `sqrt`, a math function of a series with a band gives a result with
+/// no band.
 #[test]
 fn math_functions_drop_the_band() {
     let engine = QueryEngine::new(Arc::new(comparison_source()));
@@ -9787,6 +9787,9 @@ fn pi_and_scalar_arguments() {
     assert_eq!(instant("scalar(rad(vector(180)))"), instant("pi()"));
     assert_eq!(instant("scalar(rad(vector(180))) == bool pi()"), 1.0);
     assert!(instant("scalar(asin(vector(2)))").is_nan());
+    assert_eq!(instant("scalar(atanh(vector(1)))"), f64::INFINITY);
+    assert_eq!(instant("scalar(atanh(vector(-1)))"), f64::NEG_INFINITY);
+    assert_eq!(instant("scalar(acosh(vector(1)))"), 0.0);
     assert!((instant("scalar(sin(vector(pi() / 2)))") - 1.0).abs() < 1e-12);
     let QueryResult::Matrix { result, .. } =
         engine.query_range("pi()", 1002.0, 1005.0, 1.0).unwrap()
@@ -9801,6 +9804,7 @@ fn pi_and_scalar_arguments() {
         .all(|&(_, v)| v == std::f64::consts::PI));
     let got = instant_fn_query("sin(g) * 0 + pi()").unwrap();
     assert_eq!(got.len(), 3);
+    assert!(got.iter().all(|r| r.1 == std::f64::consts::PI), "{got:?}");
 }
 
 /// Unary minus and `^`, `%` and `atan2` over [`create_instant_fn_source`]'s
