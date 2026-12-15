@@ -36,9 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   process groups, and drop `__name__`. `delta`, `changes`, `resets` and
   `predict_linear` read a gauge, or a counter's values as stored (no reset
   handling); over a recording that holds a producer restart they read
-  across it, so a drop at the restart is a reset and a change. `deriv`,
-  `idelta` and the `*_over_time` functions still read each side of a
-  restart apart. `delta` extrapolates the window's first-to-last
+  across it, so a drop at the restart is a reset and a change. `delta`
+  extrapolates the window's first-to-last
   difference to its edges as Prometheus does for a gauge, except that the
   window includes a sample exactly at its start (`[t - r, t]`), as this
   crate's other range functions' windows do, where Prometheus 3 excludes it.
@@ -47,6 +46,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   where the selector has no sample of a gauge or counter in the window,
   labelled from its equality matchers as `absent` labels its series. No
   result carries an uncertainty band.
+
+- **Fixed:** over a recording whose producer restarted, `deriv`, `idelta`
+  and the `*_over_time` functions read only one side of the restart: a
+  window spanning it saw only one producer epoch's samples, so
+  `max_over_time(g[1m])` just after a gauge fell from 100 to 50 gave 50
+  rather than 100, and `deriv` gave a slope without the fall, unlike
+  `predict_linear` over the same window. They now read the recording's
+  samples across the restart, as Prometheus does and as the same samples
+  recorded without a restart give. `deriv` over a counter reads its values
+  as stored, so a window spanning a restart has the drop in its slope.
+  `rate`, `irate` and `increase` still take a restart as a counter reset.
+  In metriken-query 0.42.0 through 0.53.2 for `deriv`, `idelta` and
+  `avg_over_time`, and 0.51.0 through 0.53.2 for the other `*_over_time`
+  functions.
 
 ### metriken-query 0.53.2
 

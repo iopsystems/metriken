@@ -53,7 +53,9 @@
 //!   samples; `changes` and `resets` count over one or more. Over a process
 //!   group, a source holding a producer restart is read across it (its
 //!   epochs as one member), so a window spanning the restart sees the drop
-//!   at it. `absent_over_time(v[r])` is 1 where no series `v` selects has a
+//!   at it; so is it for `deriv`, `idelta` and the `*_over_time` functions
+//!   (but not `rate`, `irate` or `increase`, for which a restart is a
+//!   counter reset). `absent_over_time(v[r])` is 1 where no series `v` selects has a
 //!   sample in the window, labelled as `absent(v)` is; over a process group
 //!   it pools every source's samples. None carries a band.
 //! * A `*_over_time` function of a subquery, `f(expr[r:s])`, evaluates

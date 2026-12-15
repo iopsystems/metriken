@@ -2885,6 +2885,15 @@ fn gauge_or_counter_values(
     Ok(Some(values))
 }
 
+/// Whether `name` is a range function that reads a source's rows across
+/// its producer epochs ([`per_source::join_epochs`]): one that reads a
+/// window's values as they are, so a restart's drop is in the windows that
+/// span it, as it is in Prometheus. Not `rate`, `irate` or `increase`, for
+/// which a restart is a counter reset.
+fn joins_epochs(name: &str) -> bool {
+    matches!(name, "deriv" | "idelta") || is_over_time(name) || is_range_fn(name)
+}
+
 /// Whether `name` is a function [`build_range_fn`] evaluates.
 fn is_range_fn(name: &str) -> bool {
     name == "predict_linear" || RangeFn::of(name).is_some()
@@ -3854,14 +3863,17 @@ where
                 members.iter().filter(|m| held(m.source.as_ref())).collect()
             }
         };
-        // A range function that compares a window's samples with each other
-        // (`resets`, `changes`, `delta`, `predict_linear`) reads each
-        // source's epochs as one member, so a window spanning a restart
-        // sees the drop at it. Different sources are still members apart,
-        // one answering each point.
+        // A range function that reads a window's values as they are
+        // (`resets`, `changes`, `delta`, `predict_linear`, `deriv`, `idelta`
+        // and the `*_over_time` functions) reads each source's epochs as one
+        // member, so a window spanning a restart holds the rows on both
+        // sides of it, as Prometheus reads them. `rate`, `irate` and
+        // `increase` keep each epoch apart: a restart is a counter reset.
+        // Different sources are still members apart, one answering each
+        // point.
         let joined: Vec<per_source::Member>;
         let members: Vec<&per_source::Member> = match leaf {
-            Leaf::Call(call) if is_range_fn(call.func.name) => {
+            Leaf::Call(call) if joins_epochs(call.func.name) => {
                 joined = per_source::join_epochs(&members);
                 joined.iter().collect()
             }
