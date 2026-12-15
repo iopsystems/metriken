@@ -8423,6 +8423,219 @@ fn timestamp_is_the_samples_time_over_a_selector() {
     assert!(at("timestamp(g)").iter().all(|(_, v, _)| *v == 1003.0));
 }
 
+/// A gauge `ts` whose series hold Unix times: the epoch, a leap day, the last
+/// second of a year, the last second of a 31-day month and the first second
+/// of March in a leap year.
+fn create_date_source() -> Memory {
+    let mut source = Memory::new(1000);
+    let ts: Vec<u64> = (0u64..6).map(|s| (1000 + s) * 1_000_000_000).collect();
+    for (id, value) in [
+        ("epoch", 0i64),
+        ("leap", 1_709_164_800 + 3661),
+        ("year_end", 1_704_067_199),
+        ("march", 1_709_251_200),
+        ("jan_end", 1_706_745_599),
+    ] {
+        source.add_gauge(
+            "ts",
+            Gauge {
+                labels: make_labels(&[("id", id)]),
+                timestamps: ts.clone(),
+                values: vec![value; ts.len()].into(),
+                windows: None,
+            },
+        );
+    }
+    source
+}
+
+/// Each date function over gauge values that are known Unix times. The
+/// name is dropped.
+#[test]
+fn date_functions_of_a_vector() {
+    let engine = QueryEngine::new(Arc::new(create_date_source()));
+    // (function, [epoch, leap day, year end, end of January, 2024-03-01])
+    let cases: [(&str, [f64; 5]); 8] = [
+        ("day_of_week", [4.0, 4.0, 0.0, 3.0, 5.0]),
+        ("day_of_month", [1.0, 29.0, 31.0, 31.0, 1.0]),
+        ("days_in_month", [31.0, 29.0, 31.0, 31.0, 31.0]),
+        ("day_of_year", [1.0, 60.0, 365.0, 31.0, 61.0]),
+        ("hour", [0.0, 1.0, 23.0, 23.0, 0.0]),
+        ("minute", [0.0, 1.0, 59.0, 59.0, 0.0]),
+        ("month", [1.0, 2.0, 12.0, 1.0, 3.0]),
+        ("year", [1970.0, 2024.0, 2023.0, 2024.0, 2024.0]),
+    ];
+    for (func, want) in cases {
+        for query in [format!("{func}(ts)"), format!("{func}(sum by (id) (ts))")] {
+            let got = instant_fn_rows(engine.query(&query, Some(1003.0)).unwrap()).unwrap();
+            let mut got: Vec<_> = got.into_iter().collect();
+            got.sort_by(|a, b| a.0.cmp(&b.0));
+            let ids = [
+                "id=epoch",
+                "id=jan_end",
+                "id=leap",
+                "id=march",
+                "id=year_end",
+            ];
+            let want = [want[0], want[3], want[1], want[4], want[2]];
+            assert_eq!(got.len(), 5, "{query}: {got:?}");
+            for ((labels, value, named), (id, want)) in got.iter().zip(ids.iter().zip(want)) {
+                assert_eq!(labels, id, "{query}");
+                assert_eq!(*value, want, "{query} {id}");
+                assert!(!named, "{query}: __name__ is dropped");
+            }
+        }
+    }
+}
+
+/// With no argument, each function is `f(vector(time()))`: the field of the
+/// time a point is reported at, also where a sub-second step in raw mode puts
+/// a point within nanoseconds of a whole second.
+#[test]
+fn date_functions_without_an_argument_match_a_vector_of_time() {
+    let mut source = Memory::new(1000);
+    source.add_gauge(
+        "g",
+        Gauge {
+            labels: Labels::default(),
+            timestamps: vec![1_709_251_100 * 1_000_000_000],
+            values: vec![1i64].into(),
+            windows: None,
+        },
+    );
+    let engine = QueryEngine::new(Arc::new(source));
+    for mode in [RateMode::Grid, RateMode::Raw] {
+        for (func, at_boundary) in [
+            ("hour", 0.0),
+            ("minute", 0.0),
+            ("day_of_month", 1.0),
+            ("month", 3.0),
+        ] {
+            let run = |q: &str| {
+                let result = engine
+                    .query_range_opts(
+                        q,
+                        1_709_251_199.0,
+                        1_709_251_200.0,
+                        0.9999999,
+                        &QueryOptions::with_rate_mode(mode),
+                    )
+                    .unwrap_or_else(|e| panic!("{q}: {e}"));
+                get_matrix_values(&result)
+            };
+            let bare = run(&format!("{func}()"));
+            let of_time = run(&format!("{func}(vector(time()))"));
+            assert_eq!(bare.len(), 1, "{func}: {bare:?}");
+            assert_eq!(bare[0].len(), 2, "{func}: {bare:?}");
+            assert_eq!(bare, of_time, "{func} {mode:?}");
+            if matches!(mode, RateMode::Raw) {
+                assert_eq!(bare[0][1], (1_709_251_200.0, at_boundary), "{func}");
+            }
+        }
+    }
+}
+
+/// A year divisible by 100 is a leap year only when it is also divisible
+/// by 400: 1900 and 2100 are not, 2000 is.
+#[test]
+fn date_functions_follow_the_century_leap_rules() {
+    let mut source = Memory::new(1000);
+    let ts: Vec<u64> = (0u64..6).map(|s| (1000 + s) * 1_000_000_000).collect();
+    for (id, value) in [
+        ("1900-02-01", -2_206_310_400i64),
+        ("1900-03-01", -2_203_891_200),
+        ("2000-02-29", 951_782_400),
+        ("2100-02-28", 4_107_456_000),
+        ("2100-03-01", 4_107_542_400),
+    ] {
+        source.add_gauge(
+            "ts",
+            Gauge {
+                labels: make_labels(&[("id", id)]),
+                timestamps: ts.clone(),
+                values: vec![value; ts.len()].into(),
+                windows: None,
+            },
+        );
+    }
+    let engine = QueryEngine::new(Arc::new(source));
+    // (function, values in id order: 1900-02-01, 1900-03-01, 2000-02-29,
+    // 2100-02-28, 2100-03-01)
+    let cases: [(&str, [f64; 5]); 3] = [
+        ("days_in_month", [28.0, 31.0, 29.0, 28.0, 31.0]),
+        ("day_of_year", [32.0, 60.0, 60.0, 59.0, 60.0]),
+        ("day_of_week", [4.0, 4.0, 2.0, 0.0, 1.0]),
+    ];
+    for (func, want) in cases {
+        let query = format!("{func}(ts)");
+        let mut got = instant_fn_rows(engine.query(&query, Some(1003.0)).unwrap()).unwrap();
+        got.sort_by(|a, b| a.0.cmp(&b.0));
+        let got: Vec<f64> = got.iter().map(|(_, v, _)| *v).collect();
+        assert_eq!(got, want, "{query}");
+    }
+}
+
+/// With no argument each is the function of the evaluation time, as one
+/// series with no labels, at every step.
+#[test]
+fn date_functions_without_an_argument() {
+    let engine = QueryEngine::new(Arc::new(create_date_source()));
+    // 2024-02-29 01:01:01 UTC.
+    let at = 1_709_164_800.0 + 3661.0;
+    let cases = [
+        ("day_of_week()", 4.0),
+        ("day_of_month()", 29.0),
+        ("days_in_month()", 29.0),
+        ("day_of_year()", 60.0),
+        ("hour()", 1.0),
+        ("minute()", 1.0),
+        ("month()", 2.0),
+        ("year()", 2024.0),
+    ];
+    for (query, want) in cases {
+        let got = instant_fn_rows(engine.query(query, Some(at)).unwrap()).unwrap();
+        assert_eq!(got, vec![(String::new(), want, false)], "{query}");
+    }
+    // Every step is its own time: 23:59:59, then 00:00:00 on 2024-03-01.
+    let end = 1_709_251_199.0;
+    let QueryResult::Matrix { result, .. } = engine
+        .query_range("day_of_month()", end, end + 1.0, 1.0)
+        .unwrap()
+    else {
+        panic!("not a matrix");
+    };
+    assert_eq!(result.len(), 1);
+    assert_eq!(
+        result[0].values.iter().map(|v| v.1).collect::<Vec<_>>(),
+        [29.0, 1.0]
+    );
+}
+
+/// Fractional input is floored to the second, and NaN is 0 (the epoch);
+/// the infinities saturate. `timestamp(g)` is the argument's sample time.
+#[test]
+fn date_functions_floor_and_handle_non_finite_input() {
+    let engine = QueryEngine::new(Arc::new(create_date_source()));
+    let one = |q: &str| instant_fn_rows(engine.query(q, Some(1003.0)).unwrap()).unwrap()[0].1;
+    assert_eq!(one("year(vector(0.9))"), 1970.0);
+    assert_eq!(one("year(vector(-0.5))"), 1969.0);
+    assert_eq!(one("day_of_month(vector(-0.5))"), 31.0);
+    assert_eq!(one("minute(vector(-0.5))"), 59.0);
+    assert_eq!(one("year(vector(NaN))"), 1970.0);
+    assert!(one("year(vector(Inf))") > 1e6);
+    assert!(one("year(vector(-Inf))") < -1e6);
+    // The time of the sample, 1003 s: 1970-01-01 00:16:43.
+    let got =
+        instant_fn_rows(engine.query("minute(timestamp(ts))", Some(1003.0)).unwrap()).unwrap();
+    assert_eq!(got.len(), 5);
+    assert!(
+        got.iter().all(|(_, v, named)| *v == 16.0 && !named),
+        "{got:?}"
+    );
+    let got = instant_fn_rows(engine.query("hour(timestamp(ts))", Some(1003.0)).unwrap()).unwrap();
+    assert!(got.iter().all(|(_, v, _)| *v == 0.0), "{got:?}");
+}
+
 /// An instant query's series come back ordered by value; NaN is last.
 #[test]
 fn sort_orders_an_instant_query() {
@@ -9588,4 +9801,173 @@ fn pi_and_scalar_arguments() {
         .all(|&(_, v)| v == std::f64::consts::PI));
     let got = instant_fn_query("sin(g) * 0 + pi()").unwrap();
     assert_eq!(got.len(), 3);
+}
+
+/// Unary minus and `^`, `%` and `atan2` over [`create_instant_fn_source`]'s
+/// `g` (-9, 4 and 7 in series a, b and c), as range and instant queries,
+/// each against the value Prometheus gives.
+#[test]
+fn unary_minus_and_the_power_modulo_and_atan2_operators() {
+    let nan = f64::NAN;
+    let inf = f64::INFINITY;
+    let cases: &[(&str, [f64; 3])] = &[
+        ("-g", [9.0, -4.0, -7.0]),
+        ("(-g)", [9.0, -4.0, -7.0]),
+        ("- -g", [-9.0, 4.0, 7.0]),
+        ("-sum by (id) (g)", [9.0, -4.0, -7.0]),
+        ("g ^ 2", [81.0, 16.0, 49.0]),
+        ("2 ^ g", [2f64.powi(-9), 16.0, 128.0]),
+        ("g ^ g", [(-9f64).powf(-9.0), 256.0, 7f64.powf(7.0)]),
+        ("(-g) ^ 0.5", [3.0, nan, nan]),
+        ("g ^ 0", [1.0, 1.0, 1.0]),
+        ("g % 7", [-2.0, 4.0, 0.0]),
+        ("g % -7", [-2.0, 4.0, 0.0]),
+        ("g % 0", [nan, nan, nan]),
+        ("7 % g", [7.0, 3.0, 0.0]),
+        ("g % g", [0.0, 0.0, 0.0]),
+        ("g % on(id) sum by (id) (g * 0 + 5)", [-4.0, 4.0, 2.0]),
+        (
+            "g % ignoring(zone) sum by (id) (g * 0 + 5)",
+            [-4.0, 4.0, 2.0],
+        ),
+        (
+            "g atan2 g",
+            [(-9f64).atan2(-9.0), 4f64.atan2(4.0), 7f64.atan2(7.0)],
+        ),
+        (
+            "g atan2 1",
+            [(-9f64).atan2(1.0), 4f64.atan2(1.0), 7f64.atan2(1.0)],
+        ),
+        (
+            "1 atan2 g",
+            [1f64.atan2(-9.0), 1f64.atan2(4.0), 1f64.atan2(7.0)],
+        ),
+        ("0 ^ -1 + g * 0", [inf, inf, inf]),
+    ];
+    let engine = QueryEngine::new(Arc::new(create_instant_fn_source()));
+    for (query, want) in cases {
+        let range = instant_fn_rows(engine.query_range(query, 1002.0, 1005.0, 1.0).unwrap());
+        let instant = instant_fn_rows(engine.query(query, Some(1003.0)).unwrap());
+        for (kind, got) in [("range", range), ("instant", instant)] {
+            let mut got = got.unwrap_or_else(|e| panic!("{kind} {query}: {e}"));
+            got.sort_by(|a, b| a.0.cmp(&b.0));
+            assert_eq!(got.len(), 3, "{kind} {query}: {got:?}");
+            for ((labels, value, named), (id, want)) in
+                got.iter().zip(["id=a", "id=b", "id=c"].iter().zip(want))
+            {
+                assert!(labels.starts_with(id), "{kind} {query}: {labels}");
+                assert!(
+                    same_value(*value, *want) || value == want,
+                    "{kind} {query} {id}: {value} != {want}"
+                );
+                assert!(!named, "{kind} {query}: __name__ is dropped");
+            }
+        }
+    }
+}
+
+/// The label set of `-g` is `g`'s, less `__name__`.
+#[test]
+fn unary_minus_keeps_labels_and_drops_the_name() {
+    let mut got = instant_fn_query("-g").unwrap();
+    got.sort_by(|a, b| a.0.cmp(&b.0));
+    let labels: Vec<&str> = got.iter().map(|r| r.0.as_str()).collect();
+    assert_eq!(labels, ["id=a,zone=us", "id=b,zone=eu", "id=c,zone=us"]);
+    assert!(got.iter().all(|r| !r.2));
+    // Unary plus is a no-op, as in Prometheus: the series keep their name.
+    let plus = instant_fn_query("+g").unwrap();
+    assert_eq!(plus.len(), 3);
+    assert!(plus.iter().all(|r| r.2));
+}
+
+/// Unary minus on each kind of operand: a rate's band flips to
+/// `(-hi, -lo)`, a scalar of time negates at each step, and a
+/// `histogram_quantile` result negates value and band (keeping its name,
+/// as a scalar operator on it does).
+#[test]
+fn unary_minus_flips_bands_and_negates_every_operand_kind() {
+    let matrix = |engine: &QueryEngine, q: &str| {
+        let QueryResult::Matrix { mut result, .. } = engine
+            .query_range(q, 1005.0, 1010.0, 1.0)
+            .unwrap_or_else(|e| panic!("{q}: {e}"))
+        else {
+            panic!("{q}: not a matrix");
+        };
+        result.sort_by(|a, b| {
+            format!("{:?}", a.metric.get("x")).cmp(&format!("{:?}", b.metric.get("x")))
+        });
+        result
+    };
+    let engine = QueryEngine::new(Arc::new(comparison_source()));
+    let plain = matrix(&engine, "rate(c[5s])");
+    let negated = matrix(&engine, "-rate(c[5s])");
+    assert_eq!(plain.len(), 2);
+    assert_eq!(negated.len(), 2);
+    for (p, n) in plain.iter().zip(&negated) {
+        let want: Vec<(f64, f64)> = p.values.iter().map(|(t, v)| (*t, -v)).collect();
+        assert_eq!(n.values, want);
+        let bands = p.intervals.as_ref().expect("rate over windows has a band");
+        let flipped: Vec<(f64, f64)> = bands.iter().map(|(lo, hi)| (-hi, -lo)).collect();
+        assert_eq!(n.intervals.as_ref(), Some(&flipped));
+        for ((_, v), (lo, hi)) in n.values.iter().zip(&flipped) {
+            assert!(lo <= v && v <= hi, "{v} outside ({lo}, {hi})");
+        }
+    }
+
+    let QueryResult::Matrix { result, .. } =
+        engine.query_range("-time()", 1005.0, 1007.0, 1.0).unwrap()
+    else {
+        panic!("-time(): not a matrix");
+    };
+    assert_eq!(
+        result[0].values,
+        vec![(1005.0, -1005.0), (1006.0, -1006.0), (1007.0, -1007.0)]
+    );
+
+    let mut source = Memory::new(1000);
+    let ts: Vec<u64> = (0u64..=20).map(|s| (1000 + s) * 1_000_000_000).collect();
+    source.add_histogram(
+        "lat",
+        Histogram {
+            labels: Labels::default(),
+            config: ::histogram::Config::new(4, 16).unwrap(),
+            timestamps: ts,
+            snapshots: (0u64..=20).map(hist_snap_cumulative).collect(),
+        },
+    );
+    let engine = QueryEngine::new(Arc::new(source));
+    let q = matrix(&engine, "histogram_quantile(0.5, lat)");
+    let n = matrix(&engine, "-histogram_quantile(0.5, lat)");
+    let want: Vec<(f64, f64)> = q[0].values.iter().map(|(t, v)| (*t, -v)).collect();
+    assert!(want.iter().any(|(_, v)| *v != 0.0));
+    assert_eq!(n[0].values, want);
+    let flipped: Vec<(f64, f64)> = q[0]
+        .intervals
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|(lo, hi)| (-hi, -lo))
+        .collect();
+    assert_eq!(n[0].intervals.as_ref(), Some(&flipped));
+    assert_eq!(n[0].metric.get("__name__").map(String::as_str), Some("lat"));
+}
+
+/// `^` binds tighter than unary minus and is right-associative.
+#[test]
+fn power_precedence_and_associativity() {
+    let engine = QueryEngine::new(Arc::new(create_instant_fn_source()));
+    let scalar = |q: &str| match engine.query(q, Some(1003.0)).unwrap() {
+        QueryResult::Scalar { result, .. } => result.1,
+        other => panic!("{q}: {other:?}"),
+    };
+    assert_eq!(scalar("-2 ^ 2"), -4.0);
+    assert_eq!(scalar("(-2) ^ 2"), 4.0);
+    assert_eq!(scalar("2 ^ 3 ^ 2"), 512.0);
+    assert_eq!(scalar("-(2 ^ 2)"), -4.0);
+    assert_eq!(scalar("7 % 3 * 2"), 2.0);
+    assert!(scalar("5 % 0").is_nan());
+    assert_eq!(scalar("-5 % 3"), -2.0);
+    assert_eq!(scalar("1 atan2 1"), std::f64::consts::FRAC_PI_4);
+    let got = instant_fn_rows(engine.query("-2 ^ 2 + g", Some(1003.0)).unwrap()).unwrap();
+    assert!(got.iter().any(|r| r.1 == 3.0), "{got:?}");
 }
