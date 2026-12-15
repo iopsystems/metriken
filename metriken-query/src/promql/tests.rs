@@ -8245,6 +8245,32 @@ fn same_value(a: f64, b: f64) -> bool {
     (a.is_nan() && b.is_nan()) || (a - b).abs() < 1e-9
 }
 
+/// Like `sqrt`, a math function of a series with a band gives a result with
+/// no band.
+#[test]
+fn math_functions_drop_the_band() {
+    let engine = QueryEngine::new(Arc::new(comparison_source()));
+    let range = |q: &str| {
+        let QueryResult::Matrix { result, .. } = engine
+            .query_range(q, 1005.0, 1010.0, 1.0)
+            .unwrap_or_else(|e| panic!("{q}: {e}"))
+        else {
+            panic!("{q}: not a matrix");
+        };
+        result
+    };
+    assert!(range("rate(c[5s])").iter().all(|s| s.intervals.is_some()));
+    for f in ["sin", "cos", "atan", "tanh", "deg", "rad", "sqrt", "abs"] {
+        let q = format!("{f}(rate(c[5s]))");
+        let got = range(&q);
+        assert_eq!(got.len(), 2, "{q}");
+        for s in &got {
+            assert!(s.intervals.is_none(), "{q}: {:?}", s.intervals);
+            assert!(s.bands.is_none(), "{q}: {:?}", s.bands);
+        }
+    }
+}
+
 /// Each math function over a selector and over an aggregation, against
 /// the values -9, 4 and 7 of series a, b and c.
 #[test]
@@ -8266,6 +8292,44 @@ fn instant_vector_math_functions() {
         ("log2(X)", [nan, 2.0, 7f64.log2()]),
         ("log10(X)", [nan, 4f64.log10(), 7f64.log10()]),
         ("sgn(X)", [-1.0, 1.0, 1.0]),
+        ("sin(X)", [(-9f64).sin(), 4f64.sin(), 7f64.sin()]),
+        ("cos(X)", [(-9f64).cos(), 4f64.cos(), 7f64.cos()]),
+        ("tan(X)", [(-9f64).tan(), 4f64.tan(), 7f64.tan()]),
+        (
+            "asin(X / 10)",
+            [(-0.9f64).asin(), 0.4f64.asin(), 0.7f64.asin()],
+        ),
+        (
+            "acos(X / 10)",
+            [(-0.9f64).acos(), 0.4f64.acos(), 0.7f64.acos()],
+        ),
+        ("atan(X)", [(-9f64).atan(), 4f64.atan(), 7f64.atan()]),
+        ("sinh(X)", [(-9f64).sinh(), 4f64.sinh(), 7f64.sinh()]),
+        ("cosh(X)", [(-9f64).cosh(), 4f64.cosh(), 7f64.cosh()]),
+        ("tanh(X)", [(-9f64).tanh(), 4f64.tanh(), 7f64.tanh()]),
+        ("asinh(X)", [(-9f64).asinh(), 4f64.asinh(), 7f64.asinh()]),
+        ("acosh(X)", [nan, 4f64.acosh(), 7f64.acosh()]),
+        (
+            "atanh(X / 10)",
+            [(-0.9f64).atanh(), 0.4f64.atanh(), 0.7f64.atanh()],
+        ),
+        ("asin(X)", [nan, nan, nan]),
+        (
+            "deg(X)",
+            [
+                -9.0 * 180.0 / std::f64::consts::PI,
+                4.0 * 180.0 / std::f64::consts::PI,
+                7.0 * 180.0 / std::f64::consts::PI,
+            ],
+        ),
+        (
+            "rad(X)",
+            [
+                -9.0 * std::f64::consts::PI / 180.0,
+                4.0 * std::f64::consts::PI / 180.0,
+                7.0 * std::f64::consts::PI / 180.0,
+            ],
+        ),
         ("sgn(sqrt(X))", [nan, 1.0, 1.0]),
         ("sgn(X * 0)", [0.0, 0.0, 0.0]),
         // A NaN sample or bound gives NaN, as Go's math.Min and Max do.
@@ -8274,18 +8338,26 @@ fn instant_vector_math_functions() {
         ("clamp(X, NaN, 10)", [nan, nan, nan]),
         ("clamp(X, -10, NaN)", [nan, nan, nan]),
     ];
+    let engine = QueryEngine::new(Arc::new(create_instant_fn_source()));
     for (template, want) in cases {
         for input in ["g", "sum by (id) (g)"] {
             let query = template.replace('X', input);
-            let mut got = instant_fn_query(&query).unwrap_or_else(|e| panic!("{query}: {e}"));
-            got.sort_by(|a, b| a.0.cmp(&b.0));
-            assert_eq!(got.len(), 3, "{query}: {got:?}");
-            for ((labels, value, named), (id, want)) in
-                got.iter().zip(["id=a", "id=b", "id=c"].iter().zip(want))
-            {
-                assert!(labels.starts_with(id), "{query}: {labels}");
-                assert!(same_value(*value, *want), "{query} {id}: {value} != {want}");
-                assert!(!named, "{query}: __name__ is dropped");
+            let range = instant_fn_query(&query);
+            let instant = instant_fn_rows(engine.query(&query, Some(1003.0)).unwrap());
+            for (kind, got) in [("range", range), ("instant", instant)] {
+                let mut got = got.unwrap_or_else(|e| panic!("{kind} {query}: {e}"));
+                got.sort_by(|a, b| a.0.cmp(&b.0));
+                assert_eq!(got.len(), 3, "{kind} {query}: {got:?}");
+                for ((labels, value, named), (id, want)) in
+                    got.iter().zip(["id=a", "id=b", "id=c"].iter().zip(want))
+                {
+                    assert!(labels.starts_with(id), "{kind} {query}: {labels}");
+                    assert!(
+                        same_value(*value, *want),
+                        "{kind} {query} {id}: {value} != {want}"
+                    );
+                    assert!(!named, "{kind} {query}: __name__ is dropped");
+                }
             }
         }
     }
@@ -8295,7 +8367,15 @@ fn instant_vector_math_functions() {
 /// `sort` and `label_join`.
 #[test]
 fn instant_vector_functions_and_the_metric_name() {
-    for query in ["abs(g)", "clamp_min(g, 1)", "timestamp(g)", "sgn(g)"] {
+    for query in [
+        "abs(g)",
+        "clamp_min(g, 1)",
+        "timestamp(g)",
+        "sgn(g)",
+        "sin(g)",
+        "deg(g)",
+        "rad(g)",
+    ] {
         let got = instant_fn_query(query).unwrap();
         assert_eq!(got.len(), 3, "{query}");
         assert!(got.iter().all(|(_, _, named)| !named), "{query}: {got:?}");
@@ -9692,6 +9772,39 @@ fn a_step_of_1_001_s_stays_on_the_millisecond() {
             off.first()
         );
     }
+}
+
+/// `pi()` is a scalar at every step; the functions take it through `vector`.
+#[test]
+fn pi_and_scalar_arguments() {
+    let engine = QueryEngine::new(Arc::new(create_instant_fn_source()));
+    let instant = |q: &str| match engine.query(q, Some(1003.0)).unwrap() {
+        QueryResult::Scalar { result, .. } => result.1,
+        other => panic!("{q}: not a scalar: {other:?}"),
+    };
+    assert_eq!(instant("pi()"), std::f64::consts::PI);
+    assert!((instant("scalar(deg(vector(pi())))") - 180.0).abs() < 1e-9);
+    assert_eq!(instant("scalar(rad(vector(180)))"), instant("pi()"));
+    assert_eq!(instant("scalar(rad(vector(180))) == bool pi()"), 1.0);
+    assert!(instant("scalar(asin(vector(2)))").is_nan());
+    assert_eq!(instant("scalar(atanh(vector(1)))"), f64::INFINITY);
+    assert_eq!(instant("scalar(atanh(vector(-1)))"), f64::NEG_INFINITY);
+    assert_eq!(instant("scalar(acosh(vector(1)))"), 0.0);
+    assert!((instant("scalar(sin(vector(pi() / 2)))") - 1.0).abs() < 1e-12);
+    let QueryResult::Matrix { result, .. } =
+        engine.query_range("pi()", 1002.0, 1005.0, 1.0).unwrap()
+    else {
+        panic!("not a matrix");
+    };
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].values.len(), 4);
+    assert!(result[0]
+        .values
+        .iter()
+        .all(|&(_, v)| v == std::f64::consts::PI));
+    let got = instant_fn_query("sin(g) * 0 + pi()").unwrap();
+    assert_eq!(got.len(), 3);
+    assert!(got.iter().all(|r| r.1 == std::f64::consts::PI), "{got:?}");
 }
 
 /// Unary minus and `^`, `%` and `atan2` over [`create_instant_fn_source`]'s

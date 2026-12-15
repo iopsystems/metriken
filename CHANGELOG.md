@@ -24,6 +24,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does under `*`. A negated series keeps its uncertainty band, flipped; the
   results of `^`, `%` and `atan2` carry none.
 
+- **Added:** PromQL `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `sinh`,
+  `cosh`, `tanh`, `asinh`, `acosh` and `atanh`, `deg` and `rad`, and the
+  scalar `pi()`. An input outside a function's domain, such as 2 for `asin`,
+  gives NaN; `atanh` of 1 and -1 gives +Inf and -Inf. Like `sqrt`, the
+  functions drop `__name__` and carry no band.
+
 ### metriken-query 0.53.2
 
 - **Added:** `MetricsSource::counter_rows` returns a counter's stored rows for
