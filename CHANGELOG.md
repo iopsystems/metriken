@@ -13,7 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `^`, `%` and `atan2` binary operators, which were refused as unsupported.
   They evaluate as Prometheus does (`%` takes the dividend's sign and gives
   NaN for a zero divisor; `^` binds tighter than unary minus) and drop
-  `__name__`. A negated series keeps its uncertainty band, flipped; the
+  `__name__`, except on a `histogram_quantile` result, which keeps it as it
+  does under `*`. A negated series keeps its uncertainty band, flipped; the
   results of `^`, `%` and `atan2` carry none.
 
 ### metriken-query 0.53.2

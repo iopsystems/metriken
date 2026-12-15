@@ -22,7 +22,8 @@
 //! * `topk/bottomk(k, ...) [by | without (..)]` — the `k` series per group
 //!   with the largest or smallest value at each step; `k` a number, or
 //!   arithmetic on numbers.
-//! * `lhs OP rhs` where OP ∈ {`+`, `-`, `*`, `/`} — binary ops
+//! * `-expr` — every value negated, a band flipped.
+//! * `lhs OP rhs` where OP ∈ {`+`, `-`, `*`, `/`, `^`, `%`, `atan2`} — binary ops
 //!   between two series sets or between a series set and a number
 //!   literal. Honors `on(..)` and `ignoring(..)` matching modifiers.
 //!   With no modifier, an unmatched left set is broadcast against a
@@ -1123,8 +1124,9 @@ where
     }
 }
 
-/// `-expr`: every value times -1, which flips a band exactly and, as for
-/// the arithmetic operators, drops the metric name.
+/// `-expr`: every value times -1, which flips a band exactly. As for the
+/// arithmetic operators, a series loses its metric name; a
+/// `histogram_quantile` result keeps it, as it does under `* -1`.
 fn build_negate<'a, 'expr>(ctx: &'a Ctx<'a>, expr: &'expr Expr) -> Result<Built<'a>, QueryError>
 where
     'expr: 'a,

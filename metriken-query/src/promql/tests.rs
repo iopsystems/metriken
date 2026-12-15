@@ -9558,6 +9558,78 @@ fn unary_minus_keeps_labels_and_drops_the_name() {
     assert!(plus.iter().all(|r| r.2));
 }
 
+/// Unary minus on each kind of operand: a rate's band flips to
+/// `(-hi, -lo)`, a scalar of time negates at each step, and a
+/// `histogram_quantile` result negates value and band (keeping its name,
+/// as a scalar operator on it does).
+#[test]
+fn unary_minus_flips_bands_and_negates_every_operand_kind() {
+    let matrix = |engine: &QueryEngine, q: &str| {
+        let QueryResult::Matrix { mut result, .. } = engine
+            .query_range(q, 1005.0, 1010.0, 1.0)
+            .unwrap_or_else(|e| panic!("{q}: {e}"))
+        else {
+            panic!("{q}: not a matrix");
+        };
+        result.sort_by(|a, b| {
+            format!("{:?}", a.metric.get("x")).cmp(&format!("{:?}", b.metric.get("x")))
+        });
+        result
+    };
+    let engine = QueryEngine::new(Arc::new(comparison_source()));
+    let plain = matrix(&engine, "rate(c[5s])");
+    let negated = matrix(&engine, "-rate(c[5s])");
+    assert_eq!(plain.len(), 2);
+    assert_eq!(negated.len(), 2);
+    for (p, n) in plain.iter().zip(&negated) {
+        let want: Vec<(f64, f64)> = p.values.iter().map(|(t, v)| (*t, -v)).collect();
+        assert_eq!(n.values, want);
+        let bands = p.intervals.as_ref().expect("rate over windows has a band");
+        let flipped: Vec<(f64, f64)> = bands.iter().map(|(lo, hi)| (-hi, -lo)).collect();
+        assert_eq!(n.intervals.as_ref(), Some(&flipped));
+        for ((_, v), (lo, hi)) in n.values.iter().zip(&flipped) {
+            assert!(lo <= v && v <= hi, "{v} outside ({lo}, {hi})");
+        }
+    }
+
+    let QueryResult::Matrix { result, .. } =
+        engine.query_range("-time()", 1005.0, 1007.0, 1.0).unwrap()
+    else {
+        panic!("-time(): not a matrix");
+    };
+    assert_eq!(
+        result[0].values,
+        vec![(1005.0, -1005.0), (1006.0, -1006.0), (1007.0, -1007.0)]
+    );
+
+    let mut source = Memory::new(1000);
+    let ts: Vec<u64> = (0u64..=20).map(|s| (1000 + s) * 1_000_000_000).collect();
+    source.add_histogram(
+        "lat",
+        Histogram {
+            labels: Labels::default(),
+            config: ::histogram::Config::new(4, 16).unwrap(),
+            timestamps: ts,
+            snapshots: (0u64..=20).map(hist_snap_cumulative).collect(),
+        },
+    );
+    let engine = QueryEngine::new(Arc::new(source));
+    let q = matrix(&engine, "histogram_quantile(0.5, lat)");
+    let n = matrix(&engine, "-histogram_quantile(0.5, lat)");
+    let want: Vec<(f64, f64)> = q[0].values.iter().map(|(t, v)| (*t, -v)).collect();
+    assert!(want.iter().any(|(_, v)| *v != 0.0));
+    assert_eq!(n[0].values, want);
+    let flipped: Vec<(f64, f64)> = q[0]
+        .intervals
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|(lo, hi)| (-hi, -lo))
+        .collect();
+    assert_eq!(n[0].intervals.as_ref(), Some(&flipped));
+    assert_eq!(n[0].metric.get("__name__").map(String::as_str), Some("lat"));
+}
+
 /// `^` binds tighter than unary minus and is right-associative.
 #[test]
 fn power_precedence_and_associativity() {
