@@ -8266,6 +8266,44 @@ fn instant_vector_math_functions() {
         ("log2(X)", [nan, 2.0, 7f64.log2()]),
         ("log10(X)", [nan, 4f64.log10(), 7f64.log10()]),
         ("sgn(X)", [-1.0, 1.0, 1.0]),
+        ("sin(X)", [(-9f64).sin(), 4f64.sin(), 7f64.sin()]),
+        ("cos(X)", [(-9f64).cos(), 4f64.cos(), 7f64.cos()]),
+        ("tan(X)", [(-9f64).tan(), 4f64.tan(), 7f64.tan()]),
+        (
+            "asin(X / 10)",
+            [(-0.9f64).asin(), 0.4f64.asin(), 0.7f64.asin()],
+        ),
+        (
+            "acos(X / 10)",
+            [(-0.9f64).acos(), 0.4f64.acos(), 0.7f64.acos()],
+        ),
+        ("atan(X)", [(-9f64).atan(), 4f64.atan(), 7f64.atan()]),
+        ("sinh(X)", [(-9f64).sinh(), 4f64.sinh(), 7f64.sinh()]),
+        ("cosh(X)", [(-9f64).cosh(), 4f64.cosh(), 7f64.cosh()]),
+        ("tanh(X)", [(-9f64).tanh(), 4f64.tanh(), 7f64.tanh()]),
+        ("asinh(X)", [(-9f64).asinh(), 4f64.asinh(), 7f64.asinh()]),
+        ("acosh(X)", [nan, 4f64.acosh(), 7f64.acosh()]),
+        (
+            "atanh(X / 10)",
+            [(-0.9f64).atanh(), 0.4f64.atanh(), 0.7f64.atanh()],
+        ),
+        ("asin(X)", [nan, nan, nan]),
+        (
+            "deg(X)",
+            [
+                -9.0 * 180.0 / std::f64::consts::PI,
+                4.0 * 180.0 / std::f64::consts::PI,
+                7.0 * 180.0 / std::f64::consts::PI,
+            ],
+        ),
+        (
+            "rad(X)",
+            [
+                -9.0 * std::f64::consts::PI / 180.0,
+                4.0 * std::f64::consts::PI / 180.0,
+                7.0 * std::f64::consts::PI / 180.0,
+            ],
+        ),
         ("sgn(sqrt(X))", [nan, 1.0, 1.0]),
         ("sgn(X * 0)", [0.0, 0.0, 0.0]),
         // A NaN sample or bound gives NaN, as Go's math.Min and Max do.
@@ -8295,7 +8333,15 @@ fn instant_vector_math_functions() {
 /// `sort` and `label_join`.
 #[test]
 fn instant_vector_functions_and_the_metric_name() {
-    for query in ["abs(g)", "clamp_min(g, 1)", "timestamp(g)", "sgn(g)"] {
+    for query in [
+        "abs(g)",
+        "clamp_min(g, 1)",
+        "timestamp(g)",
+        "sgn(g)",
+        "sin(g)",
+        "deg(g)",
+        "rad(g)",
+    ] {
         let got = instant_fn_query(query).unwrap();
         assert_eq!(got.len(), 3, "{query}");
         assert!(got.iter().all(|(_, _, named)| !named), "{query}: {got:?}");
@@ -9479,4 +9525,33 @@ fn a_step_of_1_001_s_stays_on_the_millisecond() {
             off.first()
         );
     }
+}
+
+/// `pi()` is a scalar at every step; the functions take it through `vector`.
+#[test]
+fn pi_and_scalar_arguments() {
+    let engine = QueryEngine::new(Arc::new(create_instant_fn_source()));
+    let instant = |q: &str| match engine.query(q, Some(1003.0)).unwrap() {
+        QueryResult::Scalar { result, .. } => result.1,
+        other => panic!("{q}: not a scalar: {other:?}"),
+    };
+    assert_eq!(instant("pi()"), std::f64::consts::PI);
+    assert!((instant("scalar(deg(vector(pi())))") - 180.0).abs() < 1e-9);
+    assert_eq!(instant("scalar(rad(vector(180)))"), instant("pi()"));
+    assert_eq!(instant("scalar(rad(vector(180))) == bool pi()"), 1.0);
+    assert!(instant("scalar(asin(vector(2)))").is_nan());
+    assert!((instant("scalar(sin(vector(pi() / 2)))") - 1.0).abs() < 1e-12);
+    let QueryResult::Matrix { result, .. } =
+        engine.query_range("pi()", 1002.0, 1005.0, 1.0).unwrap()
+    else {
+        panic!("not a matrix");
+    };
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].values.len(), 4);
+    assert!(result[0]
+        .values
+        .iter()
+        .all(|&(_, v)| v == std::f64::consts::PI));
+    let got = instant_fn_query("sin(g) * 0 + pi()").unwrap();
+    assert_eq!(got.len(), 3);
 }

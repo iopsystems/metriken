@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### metriken-query (unreleased)
+
+- **Added:** PromQL `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `sinh`,
+  `cosh`, `tanh`, `asinh`, `acosh` and `atanh`, `deg` and `rad`, and the
+  scalar `pi()`. Out-of-domain input (`asin(2)`) gives NaN. Like `sqrt`, the
+  functions drop `__name__` and carry no band.
+
 ### metriken-query 0.53.2
 
 - **Added:** `MetricsSource::counter_rows` returns a counter's stored rows for
