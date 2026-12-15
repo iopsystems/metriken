@@ -9,6 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### metriken-query (unreleased)
 
+- **Added:** PromQL's date functions `day_of_week`, `day_of_month`,
+  `days_in_month`, `day_of_year`, `hour`, `minute`, `month` and `year`. Each
+  takes an instant vector of Unix times in seconds and returns the UTC
+  calendar field of each value, without `__name__`; a value is floored to a
+  whole second, and NaN counts as 0. With no argument each is the field of the
+  evaluation time, as one series with no labels.
+
+- **Added:** PromQL unary minus (`-g`, `-sum(g)`, `-rate(c[1m])`) and the
+  `^`, `%` and `atan2` binary operators, which were refused as unsupported.
+  They evaluate as Prometheus does (`%` takes the dividend's sign and gives
+  NaN for a zero divisor; `^` binds tighter than unary minus) and drop
+  `__name__`, except on a `histogram_quantile` result, which keeps it as it
+  does under `*`. A negated series keeps its uncertainty band, flipped; the
+  results of `^`, `%` and `atan2` carry none.
+
+- **Added:** PromQL `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `sinh`,
+  `cosh`, `tanh`, `asinh`, `acosh` and `atanh`, `deg` and `rad`, and the
+  scalar `pi()`. An input outside a function's domain, such as 2 for `asin`,
+  gives NaN; `atanh` of 1 and -1 gives +Inf and -Inf. Like `sqrt`, the
+  functions drop `__name__` and carry no band.
+
 - **Added:** the PromQL range functions `delta`, `changes`, `resets`,
   `absent_over_time` and `predict_linear`, which were refused as
   `function not supported`. They evaluate in grid and raw mode and over
@@ -17,12 +38,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   handling); over a recording that holds a producer restart they read
   across it, so a drop at the restart is a reset and a change. `deriv`,
   `idelta` and the `*_over_time` functions still read each side of a
-  restart apart. `delta`
-  extrapolates the window's first-to-last difference to its edges as
-  Prometheus does for a gauge, except that the window includes a sample
-  exactly at its start (`[t - r, t]`), as this crate's other range
-  functions' windows do, where Prometheus 3 excludes it. `predict_linear`
-  takes its offset in seconds as a constant (`600`, `4*3600`); one that
+  restart apart. `delta` extrapolates the window's first-to-last
+  difference to its edges as Prometheus does for a gauge, except that the
+  window includes a sample exactly at its start (`[t - r, t]`), as this
+  crate's other range functions' windows do, where Prometheus 3 excludes it.
+  `predict_linear` takes its offset in seconds as a constant (`600`, `4*3600`); one that
   varies with time is refused. `absent_over_time` is 1 where the selector
   has no sample of a gauge or counter in the window, labelled from its
   equality matchers as `absent` labels its series. No result carries an
