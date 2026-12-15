@@ -1116,10 +1116,36 @@ where
         Expr::MatrixSelector(_) => Err(QueryError::Unsupported(
             "bare matrix selector cannot be evaluated; wrap in rate/irate/etc.".to_string(),
         )),
+        Expr::Unary(u) => build_negate(ctx, &u.expr),
         other => Err(QueryError::Unsupported(format!(
             "expression shape not supported: {other:?}"
         ))),
     }
+}
+
+/// `-expr`: every value times -1, which flips a band exactly and, as for
+/// the arithmetic operators, drops the metric name.
+fn build_negate<'a, 'expr>(ctx: &'a Ctx<'a>, expr: &'expr Expr) -> Result<Built<'a>, QueryError>
+where
+    'expr: 'a,
+{
+    let raw = matches!(ctx.rate_mode, RateMode::Raw);
+    let op = BinOp::Mul;
+    Ok(match build(ctx, expr)? {
+        Built::Scalar(v) => Built::Scalar(-v),
+        Built::ScalarAt(points) => {
+            Built::ScalarAt(points.into_iter().map(|p| Point::at(p.t, -p.v)).collect())
+        }
+        Built::Series { series, .. } => Built::Series {
+            series: matrix_scalar_op(series, op, -1.0, false, raw),
+            metric_name: None,
+            metric_name_for_error: None,
+        },
+        Built::Materialized { result, name } => Built::Materialized {
+            result: scalar_op_matrix(result, op, -1.0, false),
+            name,
+        },
+    })
 }
 
 fn build_aggregate<'a, 'expr>(
