@@ -361,7 +361,7 @@ Requires dendro 0.8.3.
   carried the old metadata or, for a change of kind, were dropped. Affects
   metriken-storage 0.1.0 through 0.14.2; `MsgpackToArchive` since 0.5.0.
 
-### metriken-recorder (unreleased)
+### metriken-recorder 0.17.1
 
 - **Fixed:** a recorder with `retain` ran a retention pass on every tick,
   including ticks before anything was old enough to drop. Each pass costs
