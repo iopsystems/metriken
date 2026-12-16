@@ -51,10 +51,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the `*_over_time` functions read only one side of the restart: a
   window spanning it saw only one producer epoch's samples, so
   `max_over_time(g[1m])` just after a gauge fell from 100 to 50 gave 50
-  rather than 100, and `deriv` gave a slope without the fall, unlike
-  `predict_linear` over the same window. They now read the recording's
-  samples across the restart, as Prometheus does and as the same samples
-  recorded without a restart give. `deriv` over a counter reads its values
+  rather than 100, and `deriv` gave a slope without the fall. They now
+  read the recording's samples across the restart, as Prometheus does and
+  as the same samples recorded without a restart give. `deriv` over a counter reads its values
   as stored, so a window spanning a restart has the drop in its slope.
   `rate`, `irate` and `increase` still take a restart as a counter reset.
   In metriken-query 0.42.0 through 0.53.2 for `deriv`, `idelta` and

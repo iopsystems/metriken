@@ -1222,9 +1222,6 @@ fn range_functions_see_a_restart_inside_one_recording() {
 /// grid and raw mode and as an instant query. The gauge `g` steps from
 /// about 100 down to about 50 at the restart (varying a little within each
 /// epoch, so `last`, `stddev` and the quantile have something to read).
-/// Read one epoch at a time, `max_over_time(g[1m])` at 10:05:30 was 50
-/// where Prometheus gives 100, `deriv(g[1m])` was 0 and `idelta(g[5s])`
-/// just after the restart was 0.
 #[test]
 fn gauge_range_functions_read_across_a_restart_inside_one_recording() {
     let dir = tempfile::tempdir().unwrap();
@@ -1343,8 +1340,8 @@ fn gauge_range_functions_read_across_a_restart_inside_one_recording() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    // The values the review measured, at 10:05:30 over `[1m]`: the window
-    // holds e1's rows from 10:04:30, so its maximum is e1's.
+    // At 10:05:30 over `[1m]` the window holds e1's rows from 10:04:30, so
+    // its maximum is e1's 104, and `deriv` equals `predict_linear`'s slope.
     let at_30 = at(10, 5, 30);
     assert_eq!(instant(&epochs, "max_over_time(g[1m])", at_30), vec![104.0]);
     let slope = instant(&epochs, "deriv(g[1m])", at_30)[0];
