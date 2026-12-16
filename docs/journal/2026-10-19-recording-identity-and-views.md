@@ -2412,10 +2412,19 @@ Identity and naming:
   metadata, one key per layer holding JSON, under the `metriken.` prefix
   metriken uses for its handshake keys (`metriken.frame_interval`) and segment
   keys (`metriken.layout`). Decided 2026-10-27: each layer is a list of entries:
-  `metriken.layer.user = {"labels": {…}, "metadata": {…}, "entries": [{"id": …,
-  "seq": …, "ts": …, "by": …, "labels": {…}, "metadata": {…}, "unset_labels":
-  […], "unset_metadata": […]}, …]}`, and likewise `metriken.layer.producer` and
-  `metriken.layer.recorder`, whose entries also carry `from_ts`. `id` is random
+  `metriken.layer.user = {"entries": [{"id": …, "seq": …, "ts": …, "by": …,
+  "labels": {…}, "metadata": {…}, "unset_labels": […], "unset_metadata": […]},
+  …]}`, and likewise `metriken.layer.producer` and `metriken.layer.recorder`,
+  whose entries also carry `from_ts`. A layer document stores its entries only;
+  a reader folds them (amended 2026-12-16: through metriken-storage 0.15 each
+  layer document also stored `"labels"` and `"metadata"`, a cache of its own
+  fold. That cache repeated every value the entries set, so a producer whose
+  handshake metadata carries a large template had it stored three times per
+  source, in the entry, in the cache and in the merged top-level key. A reader
+  ignores a stored cache and rebuilds it from the entries; every metriken-storage
+  with layers (0.6 on) already read the merged result from the entries and
+  parses a document without the cache, and an older writer appending to such a
+  source writes the cache back, which the next newer write drops). `id` is random
   per entry, except a derived entry's (below) and an `external` entry's,
   `external-<seq>-<id of the entry being appended>`. `seq` is one more than the
   highest `seq` in the layer when the entry is written (the first entry in an
