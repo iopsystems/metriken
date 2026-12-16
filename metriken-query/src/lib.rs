@@ -56,8 +56,9 @@
 //!   at it. `deriv`, `idelta` and the `*_over_time` functions read across a
 //!   restart the same way; `rate`, `irate` and `increase` do not, and take a
 //!   restart as a counter reset. `absent_over_time(v[r])` is 1 where no
-//!   series `v` selects has a sample in the window, labelled as `absent(v)` is; over a process group
-//!   it pools every source's samples. None carries a band.
+//!   series `v` selects has a sample in the window, labelled as
+//!   `absent(v)` is; over a process group it pools every source's samples.
+//!   None carries a band.
 //! * A `*_over_time` function of a subquery, `f(expr[r:s])`, evaluates
 //!   `expr` on the grid at the multiples of `s` and aggregates at `t` the
 //!   inner points in `(t − r, t]`, as Prometheus does. Without `s` it is
