@@ -900,10 +900,10 @@ const QUEUE_CAP: usize = 1024;
 const RETAIN_STEPS: u64 = 60;
 
 /// The cutoff to run a retention pass at for a recording whose oldest
-/// staged stamp is `first`, newest `newest` and last pass `last`, or
-/// `None` when there is nothing to do yet: the cutoff is not past the
-/// first stamp, so nothing older than it was staged, or it is less than a
-/// step past the last pass's.
+/// staged stamp is `first`, last staged stamp `newest` and last pass
+/// `last`, or `None` when there is nothing to do yet: the cutoff is not
+/// past the oldest stamp, so nothing older than it was staged, or it is
+/// less than a step past the last pass's.
 fn retention_cutoff(retain: Duration, first: u64, newest: u64, last: Option<u64>) -> Option<u64> {
     let back = retain.as_nanos().min(u64::MAX as u128) as u64;
     let cutoff = newest.saturating_sub(back);
@@ -1343,9 +1343,10 @@ impl Slot {
     fn staged(&mut self, ts: u64, wall_offset: i64) {
         self.first_ts.get_or_insert(ts);
         self.rec_first_ts = Some(self.rec_first_ts.map_or(ts, |f| f.min(ts)));
-        // A step back starts the step over, or the next pass would wait for
-        // the new stamps to pass the old cutoff.
-        if self.last_stamp.is_some_and(|(last, _)| ts < last) {
+        // A stamp below the last pass's cutoff is a row older than the
+        // window that no pass would drop until the cutoff moved a step past
+        // the old one; a stamp above it leaves nothing for a pass to drop.
+        if self.evicted_to.is_some_and(|cutoff| ts < cutoff) {
             self.evicted_to = None;
         }
         self.last_stamp = Some((ts, wall_offset));
@@ -3449,9 +3450,10 @@ mod tests {
     }
 
     /// A slot staging a row a second with a 600 s window runs its first
-    /// pass at the 601st row, then one every 10 s. A new recording starts
-    /// over from its own first row, even when its stamps are lower than the
-    /// old recording's.
+    /// pass at the 601st row, then one every 10 s, also when every other
+    /// stamp is a millisecond behind the one before. A new recording, and a
+    /// stamp below the last pass's cutoff inside one, starts over from the
+    /// oldest row.
     #[test]
     fn a_slot_runs_a_retention_pass_a_step_and_starts_over_per_recording() {
         let s = |n: u64| n * 1_000_000_000;
@@ -3473,6 +3475,18 @@ mod tests {
         assert_eq!(passes.len(), 120, "{passes:?}");
         assert_eq!(passes[0], (601, s(10_001)));
         assert_eq!(passes[1], (611, s(10_011)));
+
+        // Stamps that jitter back by a millisecond run no extra pass.
+        slot.new_recording();
+        let mut jittered = 0;
+        for n in 0..1800 {
+            let ts = s(30_000 + n) - if n % 2 == 1 { 1_001_000_000 } else { 0 };
+            slot.staged(ts, 0);
+            if slot.retention_pass(retain).is_some() {
+                jittered += 1;
+            }
+        }
+        assert!(jittered <= 121, "{jittered} passes");
 
         // A producer change to a timeline an hour behind.
         slot.new_recording();
