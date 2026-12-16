@@ -16,8 +16,9 @@
 //! within one source's rows. A source holding several producer epochs is
 //! one member per epoch, so each epoch's first row starts a new run of rows
 //! and no pair of rows spans a restart. The exception is a function that
-//! must see a restart in its window (`resets`, `changes`, `delta`,
-//! `predict_linear`): it reads each source's epochs as one member
+//! reads a window's values as they are (`resets`, `changes`, `delta`,
+//! `predict_linear`, `deriv`, `idelta` and the `*_over_time` functions): it
+//! reads each source's epochs as one member
 //! ([`join_epochs`]), so a drop at the restart is inside the windows that
 //! span it, as it is in Prometheus. Different sources stay members apart.
 //!
@@ -121,10 +122,11 @@ impl Member {
 /// `members` with each source's producer epochs joined into one member
 /// spanning them all (from the first epoch's `lo` to the last's `hi`,
 /// `epoch` `None`), in the order of each source's first member. Members of
-/// different sources stay apart ([`Member::same_source`]). A function whose
-/// window must see a restart (`resets`, `changes`, `delta`,
-/// `predict_linear`) reads one source's rows across its epochs this way, so
-/// a window spanning the restart holds the rows on both sides of it.
+/// different sources stay apart ([`Member::same_source`]). A function that
+/// reads a window's values as they are (`resets`, `changes`, `delta`,
+/// `predict_linear`, `deriv`, `idelta`, the `*_over_time` functions) reads
+/// one source's rows across its epochs this way, so a window spanning the
+/// restart holds the rows on both sides of it.
 pub(crate) fn join_epochs(members: &[&Member]) -> Vec<Member> {
     let mut joined: Vec<Member> = Vec::with_capacity(members.len());
     for m in members {
