@@ -899,7 +899,7 @@ const QUEUE_CAP: usize = 1024;
 /// transactions whether or not anything is old enough to drop.
 const RETAIN_STEPS: u64 = 60;
 
-/// The cutoff to run a retention pass at for a recording whose first
+/// The cutoff to run a retention pass at for a recording whose oldest
 /// staged stamp is `first`, newest `newest` and last pass `last`, or
 /// `None` when there is nothing to do yet: the cutoff is not past the
 /// first stamp, so nothing older than it was staged, or it is less than a
@@ -1261,7 +1261,7 @@ struct Slot {
     passes_total: u64,
     first_ts: Option<u64>,
     last_stamp: Option<(u64, i64)>,
-    /// The first stamp staged into the current recording; `first_ts` counts
+    /// The oldest stamp staged into the current recording; `first_ts` counts
     /// the endpoint across producer changes.
     rec_first_ts: Option<u64>,
     /// The cutoff of the current recording's last retention pass
@@ -1342,7 +1342,7 @@ impl Slot {
 
     fn staged(&mut self, ts: u64, wall_offset: i64) {
         self.first_ts.get_or_insert(ts);
-        self.rec_first_ts.get_or_insert(ts);
+        self.rec_first_ts = Some(self.rec_first_ts.map_or(ts, |f| f.min(ts)));
         self.last_stamp = Some((ts, wall_offset));
         self.passes_total += 1;
         self.committed_this_tick = true;
@@ -3479,6 +3479,17 @@ mod tests {
             }
         }
         assert_eq!(first, Some(601));
+
+        // A stamp behind the recording's first moves its start back, so the
+        // first pass waits for the window to pass that stamp.
+        slot.new_recording();
+        slot.staged(s(5_000), 0);
+        slot.staged(s(4_900), 0);
+        assert_eq!(slot.retention_pass(retain), None);
+        slot.staged(s(5_500), 0);
+        assert_eq!(slot.retention_pass(retain), None);
+        slot.staged(s(5_501), 0);
+        assert_eq!(slot.retention_pass(retain), Some(s(4_901)));
     }
 
     #[test]
