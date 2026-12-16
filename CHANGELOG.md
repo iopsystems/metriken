@@ -355,7 +355,7 @@ Requires dendro 0.8.3.
   the archive writer several statements per stream and two write
   transactions, and a rolling buffer with a 600 s window and a 1 s
   interval spent most of its CPU on them. A pass now runs once the
-  window's start is past the recording's first row, and after that each
+  window's start is past the recording's oldest row, and after that each
   time the start has moved a sixtieth of the window, so up to two
   sixtieths of the window more can be kept. Affects metriken-recorder
   0.1.0 through 0.17.0.

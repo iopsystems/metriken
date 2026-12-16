@@ -1343,6 +1343,11 @@ impl Slot {
     fn staged(&mut self, ts: u64, wall_offset: i64) {
         self.first_ts.get_or_insert(ts);
         self.rec_first_ts = Some(self.rec_first_ts.map_or(ts, |f| f.min(ts)));
+        // A step back starts the step over, or the next pass would wait for
+        // the new stamps to pass the old cutoff.
+        if self.last_stamp.is_some_and(|(last, _)| ts < last) {
+            self.evicted_to = None;
+        }
         self.last_stamp = Some((ts, wall_offset));
         self.passes_total += 1;
         self.committed_this_tick = true;
@@ -3490,6 +3495,22 @@ mod tests {
         assert_eq!(slot.retention_pass(retain), None);
         slot.staged(s(5_501), 0);
         assert_eq!(slot.retention_pass(retain), Some(s(4_901)));
+
+        // A recording ahead of the last one starts over from its own first
+        // row, and a step back inside it starts the step over.
+        slot.new_recording();
+        let first_pass = |slot: &mut Slot, from: u64| {
+            let mut first = None;
+            for n in 0..700 {
+                slot.staged(s(from + n), 0);
+                if slot.retention_pass(retain).is_some() {
+                    first.get_or_insert(n);
+                }
+            }
+            first
+        };
+        assert_eq!(first_pass(&mut slot, 20_000), Some(601));
+        assert_eq!(first_pass(&mut slot, 17_000), Some(601));
     }
 
     #[test]
