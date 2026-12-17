@@ -1,11 +1,12 @@
 //! A source's identity in three layers, stored in its dendro metadata.
 //!
 //! Each layer is a JSON document under its own metadata key
-//! ([`Layer::key`]): a list of entries, appended to and never rewritten, and a
-//! cache of their fold. The source's `labels`, and the metadata keys the
-//! layers set, are the layers merged in [`Layer::ORDER`], the last winning.
-//! [`append`] writes them and keeps the layers, their caches and the merged
-//! result in agreement. A label or layered metadata key changed by a write
+//! ([`Layer::key`]): a list of entries, appended to and never rewritten. A
+//! layer's own fold is not stored with it; a reader rebuilds it from the
+//! entries. The source's `labels`, and the metadata keys the layers set, are
+//! the layers merged in [`Layer::ORDER`], the last winning.
+//! [`append`] writes them and keeps the layers and the merged result in
+//! agreement. A label or layered metadata key changed by a write
 //! that did not go through [`append`] (dendro's `update_source_labels` or
 //! `update_source_metadata`) is folded in as a user entry by the next
 //! [`append`] that appends an entry.
@@ -231,15 +232,27 @@ impl Entry {
     }
 }
 
-/// One layer as stored: its entries and the cache of their fold.
+/// One layer: its entries, and a cache of their fold.
+///
+/// Only the entries (and `extra`) are stored. The cache is not serialized,
+/// since it repeats what the entries set, and an entry's value can be large
+/// (a producer whose handshake metadata carries a large template). A
+/// document read through [`Layers::read`] or [`read_recorder`] has its cache
+/// rebuilt from the entries. One deserialized by other means has an empty
+/// cache, or, from a file written by metriken-storage 0.15.1 or earlier, the
+/// cache that file stored.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct LayerDoc {
-    /// The fold's labels, as last written by [`append`].
-    #[serde(default)]
+    /// The fold's labels, as [`Layers::read`], [`read_recorder`] and
+    /// [`Layers::derive_legacy`] set them. Not updated when `entries`
+    /// changes, and not serialized.
+    #[serde(default, skip_serializing)]
     pub labels: BTreeMap<String, String>,
-    /// The fold's metadata, as last written by [`append`].
-    #[serde(default)]
+    /// The fold's metadata, as [`Layers::read`], [`read_recorder`] and
+    /// [`Layers::derive_legacy`] set them. Not updated when `entries`
+    /// changes, and not serialized.
+    #[serde(default, skip_serializing)]
     pub metadata: BTreeMap<String, String>,
     /// Every entry, in the order written.
     #[serde(default)]
@@ -566,10 +579,14 @@ fn read_layer(
     let Some(raw) = metadata.get(layer.key()) else {
         return Ok(None);
     };
-    serde_json::from_str(raw).map(Some).map_err(|e| LayerError {
+    let mut doc: LayerDoc = serde_json::from_str(raw).map_err(|e| LayerError {
         key: layer.key().to_string(),
         message: e.to_string(),
-    })
+    })?;
+    // The stored document has no cache (an older writer's may have a stale
+    // one); the entries are what it records.
+    refresh_cache(&mut doc, layer);
+    Ok(Some(doc))
 }
 
 /// The recorder layer alone, for a reader that needs only it, so a damaged
@@ -1322,8 +1339,9 @@ mod tests {
         assert_eq!(doc["entries"][0]["future"], 1);
     }
 
-    /// The caches in each layer and the top-level maps match the fold after
-    /// every write.
+    /// A stored layer document holds its entries and not the cache of their
+    /// fold; a read rebuilds the cache, and the top-level maps match the
+    /// merged fold after every write.
     #[test]
     fn caches_match_the_fold() {
         let mut labels = map(&[("source", "x")]);
@@ -1334,7 +1352,13 @@ mod tests {
             Layer::Recorder,
             entry("r", "recorder", &[("instance", "http://h:4241")]),
         );
+        for layer in Layer::ORDER {
+            let stored: serde_json::Value = serde_json::from_str(&metadata[layer.key()]).unwrap();
+            let keys: Vec<&String> = stored.as_object().unwrap().keys().collect();
+            assert_eq!(keys, ["entries"], "{} stores {stored}", layer.key());
+        }
         let layers = Layers::read(&metadata).unwrap().unwrap();
+        assert!(!layers.recorder.labels.is_empty());
         for layer in Layer::ORDER {
             let doc = layers.get(layer);
             let folded = doc.fold(layer);
@@ -1344,6 +1368,106 @@ mod tests {
             );
         }
         assert_eq!(labels, layers.merged().labels);
+    }
+
+    /// A layer document written with a cache (by metriken-storage 0.6.0
+    /// through 0.15.1) reads with the cache rebuilt from its entries, a stale
+    /// one included, and the next write drops it.
+    #[test]
+    fn a_stored_cache_is_rebuilt_and_dropped() {
+        let mut labels = BTreeMap::new();
+        let mut metadata = BTreeMap::new();
+        put(
+            &mut labels,
+            &mut metadata,
+            Layer::User,
+            entry("u", "viewer", &[("zone", "a")]),
+        );
+        let mut stored: serde_json::Value = serde_json::from_str(&metadata[USER_KEY]).unwrap();
+        stored["labels"] = serde_json::json!({ "zone": "stale" });
+        stored["metadata"] = serde_json::json!({ "k": "stale" });
+        metadata.insert(USER_KEY.to_string(), stored.to_string());
+
+        let layers = Layers::read(&metadata).unwrap().unwrap();
+        assert_eq!(layers.user.labels, map(&[("zone", "a")]));
+        assert!(layers.user.metadata.is_empty());
+        assert!(layers.user.extra.is_empty(), "{:?}", layers.user.extra);
+
+        put(
+            &mut labels,
+            &mut metadata,
+            Layer::User,
+            entry("v", "viewer", &[("tier", "s")]),
+        );
+        let stored: serde_json::Value = serde_json::from_str(&metadata[USER_KEY]).unwrap();
+        assert!(stored.get("labels").is_none(), "{stored}");
+        assert!(stored.get("metadata").is_none(), "{stored}");
+    }
+
+    /// A producer whose handshake metadata carries a large template: the
+    /// source's metadata holds the template in the producer layer's entry and
+    /// in the merged top-level key, and not a third time in a layer cache.
+    #[test]
+    fn a_large_template_is_stored_twice_not_three_times() {
+        // A JSON document of about 174 kB (170 KiB), quotes and all, as a
+        // template is.
+        let mut template = String::from("{\"sections\":[");
+        let mut i = 0;
+        while template.len() < 170 * 1024 {
+            if i > 0 {
+                template.push(',');
+            }
+            template.push_str(&format!(
+                "{{\"id\":\"panel-{i}\",\"title\":\"Panel {i}\",\
+                 \"query\":\"sum(rate(metric_{i}[5m]))\",\"unit\":\"bytes\"}}"
+            ));
+            i += 1;
+        }
+        template.push_str("]}");
+
+        let mut labels = map(&[("source", "agent")]);
+        let mut metadata = BTreeMap::new();
+        put(
+            &mut labels,
+            &mut metadata,
+            Layer::Recorder,
+            entry("r", "recorder", &[("instance", "http://h:4241")]),
+        );
+        let mut handshake = entry("p", "producer", &[("host", "h")]);
+        handshake.metadata = map(&[
+            ("producer_name", "agent"),
+            ("version", "1.0.0"),
+            ("dashboard", &template),
+        ]);
+        put(&mut labels, &mut metadata, Layer::Producer, handshake);
+
+        let size = |m: &BTreeMap<String, String>| -> usize {
+            m.iter().map(|(k, v)| k.len() + v.len()).sum()
+        };
+        let stored = size(&metadata);
+        // The same source as metriken-storage 0.15 stored it: each layer
+        // document with its cache.
+        let layers = Layers::read(&metadata).unwrap().unwrap();
+        let mut cached = metadata.clone();
+        for layer in Layer::ORDER {
+            let doc = layers.get(layer);
+            let mut value = serde_json::to_value(doc).unwrap();
+            value["labels"] = serde_json::to_value(&doc.labels).unwrap();
+            value["metadata"] = serde_json::to_value(&doc.metadata).unwrap();
+            cached.insert(layer.key().to_string(), value.to_string());
+        }
+        let with_cache = size(&cached);
+        eprintln!(
+            "template {} B; source metadata {stored} B, {with_cache} B with the layer caches",
+            template.len()
+        );
+        assert_eq!(metadata["dashboard"], template);
+        let t = template.len();
+        assert!(
+            stored < 2 * t + 2 * t / 5,
+            "{stored} B for a {t} B template"
+        );
+        assert!(with_cache > 3 * t, "{with_cache} B for a {t} B template");
     }
 
     /// A user entry removes a label the producer declared by setting it to
