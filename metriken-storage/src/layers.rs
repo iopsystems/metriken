@@ -239,7 +239,7 @@ impl Entry {
 /// (a producer whose handshake metadata carries a large template). A
 /// document read through [`Layers::read`] or [`read_recorder`] has its cache
 /// rebuilt from the entries. One deserialized by other means has an empty
-/// cache, or, from a file written by metriken-storage 0.15 or earlier, the
+/// cache, or, from a file written by metriken-storage 0.15.1 or earlier, the
 /// cache that file stored.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -1370,9 +1370,9 @@ mod tests {
         assert_eq!(labels, layers.merged().labels);
     }
 
-    /// A layer document written with a cache (by metriken-storage 0.15 or
-    /// earlier) reads with the cache rebuilt from its entries, a stale one
-    /// included, and the next write drops it.
+    /// A layer document written with a cache (by metriken-storage 0.6.0
+    /// through 0.15.1) reads with the cache rebuilt from its entries, a stale
+    /// one included, and the next write drops it.
     #[test]
     fn a_stored_cache_is_rebuilt_and_dropped() {
         let mut labels = BTreeMap::new();
@@ -1409,7 +1409,8 @@ mod tests {
     /// in the merged top-level key, and not a third time in a layer cache.
     #[test]
     fn a_large_template_is_stored_twice_not_three_times() {
-        // A JSON document of about 174 kB (170 KiB), quotes and all, as a template is.
+        // A JSON document of about 174 kB (170 KiB), quotes and all, as a
+        // template is.
         let mut template = String::from("{\"sections\":[");
         let mut i = 0;
         while template.len() < 170 * 1024 {
