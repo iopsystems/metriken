@@ -36,17 +36,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   process groups, and drop `__name__`. `delta`, `changes`, `resets` and
   `predict_linear` read a gauge, or a counter's values as stored (no reset
   handling); over a recording that holds a producer restart they read
-  across it, so a drop at the restart is a reset and a change. `deriv`,
-  `idelta` and the `*_over_time` functions still read each side of a
-  restart apart. `delta` extrapolates the window's first-to-last
-  difference to its edges as Prometheus does for a gauge, except that the
-  window includes a sample exactly at its start (`[t - r, t]`), as this
-  crate's other range functions' windows do, where Prometheus 3 excludes it.
+  across it, so a drop at the restart is a reset and a change. `delta`
+  extrapolates the window's first-to-last difference to its edges as
+  Prometheus does for a gauge, except that the window includes a sample
+  exactly at its start (`[t - r, t]`), as this crate's other range
+  functions' windows do, where Prometheus 3 excludes it.
   `predict_linear` takes its offset in seconds as a constant (`600`,
   `4*3600`); one that varies with time is refused. `absent_over_time` is 1
   where the selector has no sample of a gauge or counter in the window,
   labelled from its equality matchers as `absent` labels its series. No
   result carries an uncertainty band.
+
+- **Fixed:** over a recording whose producer restarted, `deriv`, `idelta`
+  and the `*_over_time` functions read only one side of the restart: a
+  window spanning it saw only one producer epoch's samples, so
+  `max_over_time(g[1m])` just after a gauge fell from 100 to 50 gave 50
+  rather than 100, and `deriv` gave a slope without the fall. They now
+  read the recording's samples across the restart, as Prometheus does and
+  as the same samples recorded without a restart give. `deriv` over a
+  counter reads its values as stored, so a window spanning a restart has
+  the drop in its slope.
+  `rate`, `irate` and `increase` still take a restart as a counter reset.
+  In metriken-query 0.42.0 through 0.53.2 for `deriv`, `idelta` and
+  `avg_over_time`, and 0.51.0 through 0.53.2 for the other `*_over_time`
+  functions.
 
 ### metriken-query 0.53.2
 
@@ -362,6 +375,18 @@ Requires dendro 0.8.3.
   its rows carry the new metadata; before, its rows up to the next segment
   carried the old metadata or, for a change of kind, were dropped. Affects
   metriken-storage 0.1.0 through 0.14.2; `MsgpackToArchive` since 0.5.0.
+
+### metriken-recorder 0.17.1
+
+- **Fixed:** a recorder with `retain` ran a retention pass on every tick,
+  including ticks before anything was old enough to drop. Each pass costs
+  the archive writer several statements per stream and two write
+  transactions, and a rolling buffer with a 600 s window and a 1 s
+  interval spent most of its CPU on them. A pass now runs once the
+  window's start is past the recording's oldest row, and after that each
+  time the start has moved a sixtieth of the window, so up to two
+  sixtieths of the window more can be kept. Affects metriken-recorder
+  0.1.0 through 0.17.0.
 
 ### metriken-recorder 0.17.0
 

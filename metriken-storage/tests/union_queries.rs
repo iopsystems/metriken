@@ -796,13 +796,7 @@ fn a_restart_is_a_counter_reset_without_a_spike() {
     );
     let reader = open(&path);
     let window = (at(10, 2, 0), at(10, 8, 0), 1.0);
-    // `deriv` reads the counter's values as they are, so it sees a restart
-    // only if rows of two epochs share a window.
-    for query in [
-        "rate(cpu_cycles[1m])",
-        "irate(cpu_cycles[5s])",
-        "deriv(cpu_cycles[30s])",
-    ] {
+    for query in ["rate(cpu_cycles[1m])", "irate(cpu_cycles[5s])"] {
         let s = one_series(&reader, query, window);
         assert!(!s.points.is_empty(), "{query}");
         for &(t, v) in &s.points {
@@ -810,6 +804,25 @@ fn a_restart_is_a_counter_reset_without_a_spike() {
                 (v - 1000.0).abs() < 1e-6,
                 "{query} at {}: {v}",
                 t - BASE as f64 / 1e9
+            );
+        }
+    }
+    // `deriv` reads the counter's values as they are (no reset handling),
+    // as Prometheus does, and reads the source's rows across its epochs: a
+    // window holding rows on both sides of the restart (a point from 10:05
+    // to 10:05:29) has the drop in its slope; every other window's slope is
+    // the counter's 1000/s.
+    let s = one_series(&reader, "deriv(cpu_cycles[30s])", window);
+    assert_eq!(s.points.len(), 361);
+    for &(t, v) in &s.points {
+        let t = ns(t);
+        if (restart..restart + 30 * S).contains(&t) {
+            assert!(v < -1e6, "deriv at {}: {v}", (t - BASE) / S);
+        } else {
+            assert!(
+                (v - 1000.0).abs() < 1e-6,
+                "deriv at {}: {v}",
+                (t - BASE) / S
             );
         }
     }
@@ -1200,6 +1213,144 @@ fn range_functions_see_a_restart_inside_one_recording() {
             }
         }
     }
+}
+
+/// A restart inside one recording (one source, producer epochs e1 and e2
+/// at 10:05) is inside the windows that span it for `deriv`, `idelta` and
+/// each `*_over_time` over a gauge: they read the source's rows across its
+/// epochs, so each gives what the same rows written as one epoch give, in
+/// grid and raw mode and as an instant query. The gauge `g` steps from
+/// about 100 down to about 50 at the restart (varying a little within each
+/// epoch, so `last`, `stddev` and the quantile have something to read).
+#[test]
+fn gauge_range_functions_read_across_a_restart_inside_one_recording() {
+    let dir = tempfile::tempdir().unwrap();
+    let restart = at(10, 5, 0);
+    let read = move |ts: u64| {
+        let s = ((ts - BASE) / S) as i64;
+        let g = if ts < restart {
+            100 + s % 5
+        } else {
+            50 + s % 3
+        };
+        Read {
+            counters: Vec::new(),
+            gauges: vec![("g", g)],
+            histograms: Vec::new(),
+            window: MS,
+        }
+    };
+    let epochs = dir.path().join("epochs.dendro");
+    write(
+        &epochs,
+        &[spec(
+            &[("host", "a")],
+            &[("e1", at(10, 0, 0)), ("e2", restart)],
+            rows(at(10, 0, 0), at(10, 10, 0), S),
+            read,
+        )],
+    );
+    let one = dir.path().join("one.dendro");
+    write(
+        &one,
+        &[spec(
+            &[("host", "a")],
+            &[("e1", at(10, 0, 0))],
+            rows(at(10, 0, 0), at(10, 10, 0), S),
+            read,
+        )],
+    );
+    let (epochs, one) = (open(&epochs), open(&one));
+    assert_eq!(epochs.read_groups().len(), 1);
+    let window = (at(10, 3, 0), at(10, 7, 0), 1.0);
+    let raw = QueryOptions::with_rate_mode(metriken_query::RateMode::Raw);
+    let raw_points = |reader: &ArchiveReader, query: &str| {
+        let got = from_matrix(
+            reader
+                .query_range_opts(
+                    query,
+                    window.0 as f64 / 1e9,
+                    window.1 as f64 / 1e9,
+                    1.0,
+                    &raw,
+                )
+                .unwrap(),
+        );
+        assert_eq!(got.len(), 1, "{query} raw");
+        got.into_iter().next().unwrap().points
+    };
+    let instant = |reader: &ArchiveReader, query: &str, t: u64| -> Vec<f64> {
+        let QueryResult::Vector { result, .. } = reader.query(query, Some(t as f64 / 1e9)).unwrap()
+        else {
+            panic!("{query}: not a vector");
+        };
+        result.iter().map(|s| s.value.1).collect()
+    };
+    let close =
+        |a: f64, b: f64| (a.is_nan() && b.is_nan()) || (a - b).abs() <= 1e-9 * b.abs().max(1.0);
+    // Every function is checked before failing, so a run names each one
+    // that reads one side of the restart.
+    let mut wrong: Vec<String> = Vec::new();
+    for query in [
+        "deriv(g[1m])",
+        "idelta(g[5s])",
+        "avg_over_time(g[1m])",
+        "min_over_time(g[1m])",
+        "max_over_time(g[1m])",
+        "sum_over_time(g[1m])",
+        "count_over_time(g[1m])",
+        "last_over_time(g[1m])",
+        "present_over_time(g[1m])",
+        "stddev_over_time(g[1m])",
+        "stdvar_over_time(g[1m])",
+        "quantile_over_time(0.5, g[1m])",
+    ] {
+        let mut check = |got: &[(f64, f64)], want: &[(f64, f64)], what: &str| {
+            let same = got.len() == want.len()
+                && got
+                    .iter()
+                    .zip(want)
+                    .all(|(a, b)| a.0 == b.0 && close(a.1, b.1));
+            if !same {
+                let first = got
+                    .iter()
+                    .zip(want)
+                    .find(|(a, b)| !(a.0 == b.0 && close(a.1, b.1)));
+                wrong.push(format!(
+                    "{query} ({what}): {} points against one epoch's {}, first difference {first:?}",
+                    got.len(),
+                    want.len()
+                ));
+            }
+        };
+        check(
+            &one_series(&epochs, query, window).points,
+            &one_series(&one, query, window).points,
+            "grid",
+        );
+        check(&raw_points(&epochs, query), &raw_points(&one, query), "raw");
+        for t in [restart, at(10, 5, 2), at(10, 5, 30)] {
+            let (got, want) = (instant(&epochs, query, t), instant(&one, query, t));
+            if got.len() != want.len() || !got.iter().zip(&want).all(|(a, b)| close(*a, *b)) {
+                wrong.push(format!(
+                    "{query} (instant at {}): {got:?} against one epoch's {want:?}",
+                    (t - BASE) / S
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // At 10:05:30 over `[1m]` the window holds e1's rows from 10:04:30, so
+    // its maximum is e1's 104, and `deriv` equals `predict_linear`'s slope.
+    let at_30 = at(10, 5, 30);
+    assert_eq!(instant(&epochs, "max_over_time(g[1m])", at_30), vec![104.0]);
+    let slope = instant(&epochs, "deriv(g[1m])", at_30)[0];
+    let line = instant(
+        &epochs,
+        "predict_linear(g[1m], 1) - predict_linear(g[1m], 0)",
+        at_30,
+    )[0];
+    assert!(slope < -1.0 && close(slope, line), "{slope} against {line}");
 }
 
 /// `absent_over_time` over two dumps of one buffer (10:00 to 10:05 and

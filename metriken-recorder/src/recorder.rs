@@ -412,9 +412,10 @@ pub struct RecorderConfig {
     /// Keep only this much of each source, measured back from its newest
     /// row; `None` keeps everything. Retention drops whole segments, and a
     /// segment whose first row falls behind the window is sealed then, so
-    /// up to about twice this much is kept. A recording finalized at a
-    /// producer change ([`Event::ProducerChanged`]) is not evicted after it
-    /// is finalized.
+    /// up to about twice this much is kept. Retention runs each time the
+    /// window's start has moved a sixtieth of the window, which can keep up
+    /// to two sixtieths more. A recording finalized at a producer change
+    /// ([`Event::ProducerChanged`]) is not evicted after it is finalized.
     pub retain: Option<Duration>,
     /// The event channel's capacity.
     pub events: usize,
@@ -892,6 +893,29 @@ struct Archive {
 /// `ProducerChanged` are counted in `Lagged` instead of queued.
 const QUEUE_CAP: usize = 1024;
 
+/// A retention pass runs once the cutoff has moved this fraction of the
+/// window (`retain / RETAIN_STEPS`) past the last pass's cutoff. A pass
+/// costs the writer several statements per stream and two write
+/// transactions whether or not anything is old enough to drop.
+const RETAIN_STEPS: u64 = 60;
+
+/// The cutoff to run a retention pass at for a recording whose oldest
+/// staged stamp is `first`, last staged stamp `newest` and last pass
+/// `last`, or `None` when there is nothing to do yet: the cutoff is not
+/// past the oldest stamp, so nothing older than it was staged, or it is
+/// less than a step past the last pass's.
+fn retention_cutoff(retain: Duration, first: u64, newest: u64, last: Option<u64>) -> Option<u64> {
+    let back = retain.as_nanos().min(u64::MAX as u128) as u64;
+    let cutoff = newest.saturating_sub(back);
+    if cutoff <= first {
+        return None;
+    }
+    match last {
+        Some(last) if cutoff < last.saturating_add(back / RETAIN_STEPS) => None,
+        _ => Some(cutoff),
+    }
+}
+
 /// Sends events without waiting for the caller: `try_send` for every
 /// event, and a queue for the ones that are never dropped. A drop is
 /// recorded in the queue as a `Lagged` at the point it happened, merged
@@ -1237,6 +1261,12 @@ struct Slot {
     passes_total: u64,
     first_ts: Option<u64>,
     last_stamp: Option<(u64, i64)>,
+    /// The oldest stamp staged into the current recording; `first_ts` counts
+    /// the endpoint across producer changes.
+    rec_first_ts: Option<u64>,
+    /// The cutoff of the current recording's last retention pass
+    /// ([`retention_cutoff`]).
+    evicted_to: Option<u64>,
     first_wall_ns: Option<u64>,
     last_wall_ns: Option<u64>,
     committed_this_tick: bool,
@@ -1263,6 +1293,8 @@ impl Slot {
             passes_total: 0,
             first_ts: None,
             last_stamp: None,
+            rec_first_ts: None,
+            evicted_to: None,
             first_wall_ns: None,
             last_wall_ns: None,
             committed_this_tick: false,
@@ -1287,8 +1319,36 @@ impl Slot {
         self.last_wall_ns = Some(wall_ns);
     }
 
+    /// Start a new recording for this slot: its stamps and retention state
+    /// begin again.
+    fn new_recording(&mut self) {
+        self.last_stamp = None;
+        self.rec_first_ts = None;
+        self.evicted_to = None;
+    }
+
+    /// The cutoff of a retention pass due now, recorded as the last pass,
+    /// or `None` when none is due ([`retention_cutoff`]).
+    fn retention_pass(&mut self, retain: Duration) -> Option<u64> {
+        let cutoff = retention_cutoff(
+            retain,
+            self.rec_first_ts?,
+            self.last_stamp?.0,
+            self.evicted_to,
+        )?;
+        self.evicted_to = Some(cutoff);
+        Some(cutoff)
+    }
+
     fn staged(&mut self, ts: u64, wall_offset: i64) {
         self.first_ts.get_or_insert(ts);
+        self.rec_first_ts = Some(self.rec_first_ts.map_or(ts, |f| f.min(ts)));
+        // A stamp below the last pass's cutoff is a row older than the
+        // window that no pass would drop until the cutoff moved a step past
+        // the old one; a stamp above it leaves nothing for a pass to drop.
+        if self.evicted_to.is_some_and(|cutoff| ts < cutoff) {
+            self.evicted_to = None;
+        }
         self.last_stamp = Some((ts, wall_offset));
         self.passes_total += 1;
         self.committed_this_tick = true;
@@ -1587,13 +1647,9 @@ impl Driver {
         let cutoffs: Vec<(usize, u64)> = match retain {
             Some(retain) if maintain => self
                 .slots
-                .iter()
+                .iter_mut()
                 .enumerate()
-                .filter_map(|(i, s)| {
-                    let newest = s.last_stamp?.0;
-                    let back = retain.as_nanos().min(u64::MAX as u128) as u64;
-                    Some((i, newest.saturating_sub(back)))
-                })
+                .filter_map(|(i, s)| Some((i, s.retention_pass(retain)?)))
                 .collect(),
             _ => Vec::new(),
         };
@@ -2106,7 +2162,7 @@ impl Driver {
         self.forget_labels(i, &old.labels);
         let slot = &mut self.slots[i];
         slot.added = false;
-        slot.last_stamp = None;
+        slot.new_recording();
         slot.pending = slot.patches.clone();
         if let Kind::Endpoint(ep) = &mut slot.kind {
             ep.epoch = None;
@@ -3363,6 +3419,112 @@ mod tests {
             .collect();
         assert_eq!(bounds, [s(4), s(8), s(16), s(32), s(60)]);
         assert_eq!(enrich_retry_bound(s(10), 40), ENRICH_RETRY_BOUND);
+    }
+
+    /// No pass runs until the window's start is past the first stamp, and
+    /// after one, none until the start has moved a sixtieth of the window.
+    #[test]
+    fn retention_runs_once_the_cutoff_has_moved_a_step() {
+        let s = |n: u64| n * 1_000_000_000;
+        let retain = Duration::from_secs(600);
+        let first = s(1_000);
+        // Inside the first window: nothing older than the cutoff exists.
+        assert_eq!(retention_cutoff(retain, first, first + s(300), None), None);
+        assert_eq!(retention_cutoff(retain, first, first + s(600), None), None);
+        // Just past it: the first pass.
+        assert_eq!(
+            retention_cutoff(retain, first, first + s(601), None),
+            Some(first + s(1))
+        );
+        // A step is 10 s of a 600 s window.
+        let last = Some(first + s(1));
+        assert_eq!(retention_cutoff(retain, first, first + s(610), last), None);
+        assert_eq!(
+            retention_cutoff(retain, first, first + s(611), last),
+            Some(first + s(11))
+        );
+        // A window shorter than RETAIN_STEPS ns has a step of zero: every
+        // tick past the first window runs a pass.
+        let tiny = Duration::from_nanos(10);
+        assert_eq!(retention_cutoff(tiny, 0, 11, Some(1)), Some(1));
+    }
+
+    /// A slot staging a row a second with a 600 s window runs its first
+    /// pass at the 601st row, then one every 10 s, also when every other
+    /// stamp is a millisecond behind the one before. A new recording, and a
+    /// stamp below the last pass's cutoff inside one, starts over from the
+    /// oldest row.
+    #[test]
+    fn a_slot_runs_a_retention_pass_a_step_and_starts_over_per_recording() {
+        let s = |n: u64| n * 1_000_000_000;
+        let retain = Duration::from_secs(600);
+        let mut slot = Slot::new(
+            SourceId(0),
+            Kind::Local {
+                source: None,
+                identity: SourceIdentity::default(),
+            },
+        );
+        let mut passes = Vec::new();
+        for n in 0..1800 {
+            slot.staged(s(10_000 + n), 0);
+            if let Some(cutoff) = slot.retention_pass(retain) {
+                passes.push((n, cutoff));
+            }
+        }
+        assert_eq!(passes.len(), 120, "{passes:?}");
+        assert_eq!(passes[0], (601, s(10_001)));
+        assert_eq!(passes[1], (611, s(10_011)));
+
+        // Stamps that jitter back by a millisecond run no extra pass.
+        slot.new_recording();
+        let mut jittered = 0;
+        for n in 0..1800 {
+            let ts = s(30_000 + n) - if n % 2 == 1 { 1_001_000_000 } else { 0 };
+            slot.staged(ts, 0);
+            if slot.retention_pass(retain).is_some() {
+                jittered += 1;
+            }
+        }
+        assert!(jittered <= 121, "{jittered} passes");
+
+        // A producer change to a timeline an hour behind.
+        slot.new_recording();
+        let mut first = None;
+        for n in 0..700 {
+            slot.staged(s(6_400 + n), 0);
+            if slot.retention_pass(retain).is_some() {
+                first.get_or_insert(n);
+            }
+        }
+        assert_eq!(first, Some(601));
+
+        // A stamp behind the recording's first moves its start back, so the
+        // first pass waits for the window to pass that stamp.
+        slot.new_recording();
+        slot.staged(s(5_000), 0);
+        slot.staged(s(4_900), 0);
+        assert_eq!(slot.retention_pass(retain), None);
+        slot.staged(s(5_500), 0);
+        assert_eq!(slot.retention_pass(retain), None);
+        slot.staged(s(5_501), 0);
+        assert_eq!(slot.retention_pass(retain), Some(s(4_901)));
+
+        // A recording ahead of the last one starts over from its own first
+        // row, and a step back inside it starts the step over.
+        slot.new_recording();
+        let first_pass = |slot: &mut Slot, from: u64| {
+            let mut first = None;
+            for n in 0..700 {
+                slot.staged(s(from + n), 0);
+                if slot.retention_pass(retain).is_some() {
+                    first.get_or_insert(n);
+                }
+            }
+            first
+        };
+        assert_eq!(first_pass(&mut slot, 20_000), Some(601));
+        assert_eq!(first_pass(&mut slot, 17_000), Some(601));
     }
 
     #[test]
