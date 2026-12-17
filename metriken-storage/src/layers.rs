@@ -2,9 +2,9 @@
 //!
 //! Each layer is a JSON document under its own metadata key
 //! ([`Layer::key`]): a list of entries, appended to and never rewritten. A
-//! reader rebuilds each layer's fold from its entries; the fold is not stored.
-//! The source's `labels`, and the metadata keys the
-//! layers set, are the layers merged in [`Layer::ORDER`], the last winning.
+//! layer's own fold is not stored with it; a reader rebuilds it from the
+//! entries. The source's `labels`, and the metadata keys the layers set, are
+//! the layers merged in [`Layer::ORDER`], the last winning.
 //! [`append`] writes them and keeps the layers and the merged result in
 //! agreement. A label or layered metadata key changed by a write
 //! that did not go through [`append`] (dendro's `update_source_labels` or
@@ -244,12 +244,14 @@ impl Entry {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct LayerDoc {
-    /// The fold's labels: [`fold`](Self::fold)'s, as of the read or the last
-    /// [`append`]. Not stored.
+    /// The fold's labels, as [`Layers::read`], [`read_recorder`] and
+    /// [`Layers::derive_legacy`] set them. Not updated when `entries`
+    /// changes, and not serialized.
     #[serde(default, skip_serializing)]
     pub labels: BTreeMap<String, String>,
-    /// The fold's metadata: [`fold`](Self::fold)'s, as of the read or the
-    /// last [`append`]. Not stored.
+    /// The fold's metadata, as [`Layers::read`], [`read_recorder`] and
+    /// [`Layers::derive_legacy`] set them. Not updated when `entries`
+    /// changes, and not serialized.
     #[serde(default, skip_serializing)]
     pub metadata: BTreeMap<String, String>,
     /// Every entry, in the order written.
@@ -1407,7 +1409,7 @@ mod tests {
     /// in the merged top-level key, and not a third time in a layer cache.
     #[test]
     fn a_large_template_is_stored_twice_not_three_times() {
-        // A JSON document of about 170 KB, quotes and all, as a template is.
+        // A JSON document of about 174 kB (170 KiB), quotes and all, as a template is.
         let mut template = String::from("{\"sections\":[");
         let mut i = 0;
         while template.len() < 170 * 1024 {

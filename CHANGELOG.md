@@ -266,14 +266,16 @@ Requires metriken-storage 0.14.2.
 
 - **Changed:** an identity layer document (`metriken.layer.recorder`,
   `.producer`, `.user`) is stored as its entries alone, without the
-  `labels` and `metadata` cache of their fold, which repeated every value
-  the entries set. A producer whose handshake metadata carries a large
-  template had it stored three times in each source's metadata, and now
-  twice: a source with a 174 KB template goes from 584 KB of metadata to
-  379 KB. `Layers::read` and `read_recorder` rebuild the cache from the
-  entries, and ignore a cache an earlier version stored. Earlier versions
-  read the new form (they fold the entries too), but a `LayerDoc`
-  they read from it has empty `labels` and `metadata`.
+  `labels` and `metadata` cache of their fold. A producer whose handshake
+  metadata carries a large template had it stored three times in each
+  source's metadata, and now twice: a source with a 174,128 B template
+  goes from 584,074 B of metadata to 379,230 B. `LayerDoc`'s `Serialize`
+  output no longer includes `labels` or `metadata`, so a `LayerDoc` a
+  caller serializes and deserializes comes back with them empty.
+  `Layers::read` and `read_recorder` rebuild them from the entries and
+  ignore a cache stored by metriken-storage 0.6.0 through 0.15.1. Those
+  versions read the new form, since they fold the entries too, but a
+  `LayerDoc` they read from it has empty `labels` and `metadata`.
 
 ### metriken-storage 0.15.1
 
