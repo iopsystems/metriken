@@ -245,20 +245,24 @@ fn heap_per_window(
     heap
 }
 
-/// The heap's growth per new identity from window `from` to the last.
+/// The heap's typical growth per new identity from window `from` to the
+/// last: the median of the window-to-window growth, so a single one-off
+/// allocation (a buffer the writer grows once, in whichever window) does
+/// not count, while growth in every window does.
 fn growth(heap: &[isize], from: usize) -> f64 {
-    let identities = (heap.len() - 1 - from) as u64 * WINDOW * CHURN;
-    (heap[heap.len() - 1] - heap[from]) as f64 / identities as f64
+    let mut steps: Vec<isize> = heap[from..].windows(2).map(|w| w[1] - w[0]).collect();
+    steps.sort_unstable();
+    steps[steps.len() / 2] as f64 / (WINDOW * CHURN) as f64
 }
 
 fn check(path: &str, heap: Vec<isize>) {
     let half = heap.len() / 2;
     let per = growth(&heap, half);
     eprintln!("{path}: heap per window {heap:?}; {per:.1} B per new identity after window {half}");
-    // From the middle on, every identity that left has been forgotten and
-    // the writer's one-off allocations are done. A writer that keeps every
-    // identity it has seen grows by 9 to 16 B for each here (its entries;
-    // the maps' last doubling is before the middle). A leak in `described`
+    // From the middle on, every identity that left has been forgotten. A
+    // writer that keeps every identity it has seen grows by 9 to 16 B for
+    // each in every window here (its entries; the maps' last doubling is
+    // before the middle). A leak in `described`
     // alone is too small to see here; the unit test
     // `retention_forgets_an_occupant_and_numbers_it_afresh` covers it.
     assert!(
