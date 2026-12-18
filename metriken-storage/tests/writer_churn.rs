@@ -246,9 +246,9 @@ fn heap_per_window(
 }
 
 /// The heap's typical growth per new identity from window `from` to the
-/// last: the median of the window-to-window growth, so a single one-off
-/// allocation (a buffer the writer grows once, in whichever window) does
-/// not count, while growth in every window does.
+/// last: the median of the window-to-window growth. Growth in under half
+/// of those windows (a buffer the writer grows once, or a map doubling)
+/// does not count; growth in most of them does.
 fn growth(heap: &[isize], from: usize) -> f64 {
     let mut steps: Vec<isize> = heap[from..].windows(2).map(|w| w[1] - w[0]).collect();
     steps.sort_unstable();
@@ -262,8 +262,8 @@ fn check(path: &str, heap: Vec<isize>) {
     // From the middle on, every identity that left has been forgotten. A
     // writer that keeps every identity it has seen grows by 9 to 16 B for
     // each in every window here (its entries; the maps' last doubling is
-    // before the middle). A leak in `described`
-    // alone is too small to see here; the unit test
+    // before the middle). A leak in `described` alone grows the heap only
+    // when the map doubles, which the median does not count; the unit test
     // `retention_forgets_an_occupant_and_numbers_it_afresh` covers it.
     assert!(
         per < 4.0,
