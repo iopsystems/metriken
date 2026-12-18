@@ -275,7 +275,7 @@ Requires metriken-storage 0.14.2.
   kept under a fresh uuid as rows of its origin (metriken-storage's
   `SourceInfo::identity`), as it lists a copy under the origin's uuid.
 
-### metriken-storage (unreleased)
+### metriken-storage 0.15.2
 
 - **Changed:** an identity layer document (`metriken.layer.recorder`,
   `.producer`, `.user`) is stored as its entries alone, without the
