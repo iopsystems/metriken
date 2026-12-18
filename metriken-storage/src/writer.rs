@@ -29,6 +29,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -420,9 +421,11 @@ struct Slot {
     /// The occupant's identity: `__uid__` when it has one, else its labels.
     identity: String,
     labels: Arc<BTreeMap<String, String>>,
-    /// The occupant's number, once looked up. A layout belongs to one group,
-    /// and a slot's labels are fixed within it, so this never changes.
-    number: std::sync::OnceLock<u64>,
+    /// The occupant's number once looked up, [`UNNUMBERED`] before. A
+    /// layout belongs to one group, and a slot's labels are fixed within
+    /// it, so this changes only when retention forgets the occupant
+    /// ([`GroupState::forget_before`]), which resets it.
+    number: AtomicU64,
     /// Per member kind, (member index, column index) pairs.
     counters: Vec<(usize, usize)>,
     gauges: Vec<(usize, usize)>,
@@ -657,7 +660,7 @@ impl LongLayout {
                     slots.push(Slot {
                         identity,
                         labels: Arc::new(labels),
-                        number: std::sync::OnceLock::new(),
+                        number: AtomicU64::new(UNNUMBERED),
                         counters: Vec::new(),
                         gauges: Vec::new(),
                         histograms: Vec::new(),
@@ -705,7 +708,13 @@ struct GroupState {
     /// Long only: the metric columns.
     columns: LongColumns,
     /// Long only: occupant number by identity (`__uid__`, or the labels).
+    /// With retention, an identity not seen since the cutoff is forgotten
+    /// ([`GroupState::forget_before`]); it is numbered afresh if it returns.
     occupants: HashMap<String, u64>,
+    /// Long only: the number the next new identity gets. Counts up for the
+    /// recording, so a number is never given to two identities, even after
+    /// retention forgets the first.
+    next_occupant: u64,
     /// Long only: occupants seen since the last restatement, with labels.
     seen: BTreeMap<u64, Arc<BTreeMap<String, String>>>,
     last_restated: Option<u64>,
@@ -720,8 +729,9 @@ struct GroupState {
     /// yet resolved, resolved by the long row that contains the key.
     announced: HashMap<u64, BTreeMap<String, String>>,
     /// Long only: the occupant numbers whose labels the occupant stream
-    /// already holds.
-    described: HashSet<u64>,
+    /// already holds, each with the timestamp of the newest row it was
+    /// present in.
+    described: HashMap<u64, u64>,
     /// Streamed long rows only: which of the `WARN_*` warnings have been
     /// logged for this group.
     warned: u8,
@@ -739,12 +749,71 @@ const WARN_LABELS: u8 = 8;
 /// for them.
 const WARN_GAUGE_HISTOGRAMS: u8 = 16;
 
+/// A [`Slot`]'s number before it is looked up.
+const UNNUMBERED: u64 = u64::MAX;
+
 impl GroupState {
     /// Whether warning `flag` is to be logged: true the first time only.
     fn first_warning(&mut self, flag: u8) -> bool {
         let first = self.warned & flag == 0;
         self.warned |= flag;
         first
+    }
+
+    /// The occupant number of `identity`, a new one if it has none.
+    fn number(&mut self, identity: &str) -> u64 {
+        if let Some(&n) = self.occupants.get(identity) {
+            return n;
+        }
+        let n = self.next_occupant;
+        self.next_occupant += 1;
+        self.occupants.insert(identity.to_string(), n);
+        n
+    }
+
+    /// Note occupant `number` present in the row at `ts`. True when the
+    /// occupant stream does not hold its labels yet.
+    fn present(&mut self, number: u64, ts: u64) -> bool {
+        self.described.insert(number, ts).is_none()
+    }
+
+    /// Forget the occupants not present in any row at or after `cutoff`:
+    /// their identity, number and labels. Retention has dropped or is about
+    /// to drop their rows; an identity that returns is numbered afresh and
+    /// described again, and its old number is not given out again, so a
+    /// reader keeps the two apart by `__occupant__`. An occupant a
+    /// producer key still maps to is kept, as the producer does not
+    /// describe that key again.
+    fn forget_before(&mut self, cutoff: u64) {
+        let live: HashSet<u64> = self.keys.values().map(|(n, _)| *n).collect();
+        let gone: HashSet<u64> = self
+            .described
+            .iter()
+            .filter(|&(n, &ts)| ts < cutoff && !live.contains(n))
+            .map(|(&n, _)| n)
+            .collect();
+        if gone.is_empty() {
+            return;
+        }
+        self.described.retain(|n, _| !gone.contains(n));
+        self.occupants.retain(|_, n| !gone.contains(n));
+        self.seen.retain(|n, _| !gone.contains(n));
+        for (_, layout) in &self.layouts {
+            if let Layout::Long(l) = layout.as_ref() {
+                for slot in &l.slots {
+                    if gone.contains(&slot.number.load(Ordering::Relaxed)) {
+                        slot.number.store(UNNUMBERED, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        // Shrink once the maps hold under a quarter of what they have room
+        // for (and more than 64 slots), so the memory a burst of occupants
+        // took is given back.
+        if self.occupants.capacity() > 4 * self.occupants.len().max(16) {
+            self.occupants.shrink_to_fit();
+            self.described.shrink_to_fit();
+        }
     }
 }
 
@@ -1225,11 +1294,7 @@ impl SourceRecorder {
                     for (k, v) in &wire.shared {
                         labels.entry(k.clone()).or_insert_with(|| v.clone());
                     }
-                    let next = state.occupants.len() as u64;
-                    let number = *state
-                        .occupants
-                        .entry(occupant_identity(&labels))
-                        .or_insert(next);
+                    let number = state.number(&occupant_identity(&labels));
                     let found = (number, Arc::new(labels));
                     state.keys.insert(o.occupant, found.clone());
                     found
@@ -1245,7 +1310,7 @@ impl SourceRecorder {
                 }
                 continue;
             };
-            if state.described.insert(number) {
+            if state.present(number, ts) {
                 first_seen.push(Occupant {
                     occupant: number,
                     labels: labels.as_ref().clone(),
@@ -1604,17 +1669,20 @@ impl SourceRecorder {
                             )
                         });
                     }
-                    let number = *slot.number.get_or_init(|| {
-                        let next = state.occupants.len() as u64;
-                        let number = *state.occupants.entry(slot.identity.clone()).or_insert(next);
-                        if state.described.insert(number) {
-                            first_seen.push(Occupant {
-                                occupant: number,
-                                labels: slot.labels.as_ref().clone(),
-                            });
+                    let number = match slot.number.load(Ordering::Relaxed) {
+                        UNNUMBERED => {
+                            let number = state.number(&slot.identity);
+                            slot.number.store(number, Ordering::Relaxed);
+                            number
                         }
-                        number
-                    });
+                        number => number,
+                    };
+                    if state.present(number, ts) {
+                        first_seen.push(Occupant {
+                            occupant: number,
+                            labels: slot.labels.as_ref().clone(),
+                        });
+                    }
                     state
                         .seen
                         .entry(number)
@@ -1786,7 +1854,17 @@ impl SourceRecorder {
     /// bounds segment age, and up to about twice the window is kept: a
     /// segment sealed when its first row fell behind holds nearly a window
     /// of rows, all kept until the last of them falls behind too.
+    ///
+    /// A long table's occupants not present in any row since the cutoff are
+    /// forgotten, so a writer whose occupants come and go holds only those
+    /// of the retention window. One that returns is numbered afresh, under
+    /// a number no other occupant had, and its labels are written again: a
+    /// reader shows its rows from before and after as two series that
+    /// differ only in `__occupant__`.
     pub fn evict_before(&mut self, cutoff_ns: u64) -> Result<(), Error> {
+        for state in self.groups.values_mut() {
+            state.forget_before(cutoff_ns);
+        }
         let now = Instant::now();
         let mut batch: Vec<String> = self
             .opened
@@ -1911,5 +1989,117 @@ mod row_form_tests {
         assert_eq!(row_form(&anchored_long), Some(RowForm::Long));
         assert_eq!(row_form(&[]), None);
         assert_eq!(row_form(&[0x93]), None);
+    }
+}
+
+#[cfg(test)]
+mod retention_tests {
+    use std::time::{Duration, SystemTime};
+
+    use super::*;
+
+    const S: u64 = 1_000_000_000;
+    const BASE: u64 = 1_700_000_000 * S;
+
+    /// A slotted group of one gauge per `(slot, uid)`.
+    fn snapshot(t: u64, holders: &[(u64, &str)]) -> Snapshot {
+        let mut schema = GroupSchema::default();
+        let mut gauges = Vec::new();
+        for &(slot, uid) in holders {
+            schema.gauges.push(MetricDesc {
+                name: format!("g/{slot}"),
+                metadata: [("metric", "g"), ("id", &slot.to_string()), ("__uid__", uid)]
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            });
+            gauges.push(Some(t as i64));
+        }
+        Snapshot::V3(metriken_model::SnapshotV3 {
+            systemtime: SystemTime::UNIX_EPOCH + Duration::from_nanos(BASE + t * S),
+            duration: Duration::from_millis(1),
+            metadata: HashMap::new(),
+            groups: vec![GroupSnapshot {
+                name: "t/g".to_string(),
+                schema_hash: schema.hash(),
+                schema: Some(Arc::new(schema)),
+                window: None,
+                counters: Vec::new(),
+                gauges,
+                histograms: Vec::new(),
+                gauge_histograms: Vec::new(),
+                float_counters: Vec::new(),
+                float_gauges: Vec::new(),
+            }],
+        })
+    }
+
+    /// An occupant that retention forgets is numbered afresh when it
+    /// returns, even when its group's schema is one the writer has cached
+    /// with the old number, and the maps keep only the occupants seen
+    /// since the cutoff.
+    #[test]
+    fn retention_forgets_an_occupant_and_numbers_it_afresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer =
+            ArchiveWriter::create(&dir.path().join("a.dendro"), WriterConfig::default()).unwrap();
+        let mut source = writer
+            .add_source(BTreeMap::new(), BTreeMap::new(), BASE)
+            .unwrap();
+        let both = [(0, "a"), (1, "s")];
+        let mut stage = |source: &mut SourceRecorder, t: u64, holders: &[(u64, &str)]| {
+            let staged = source
+                .stage(&snapshot(t, holders), BASE + t * S, 0)
+                .unwrap();
+            writer.commit(vec![staged]).unwrap();
+        };
+        for t in 0..5 {
+            stage(&mut source, t, &both);
+        }
+        for t in 5..12 {
+            stage(&mut source, t, &[(1, "s")]);
+        }
+        let state = &source.groups["t/g"];
+        assert_eq!(state.occupants.len(), 2);
+        source.evict_before(BASE + 10 * S).unwrap();
+        let state = &source.groups["t/g"];
+        assert_eq!(state.occupants.keys().collect::<Vec<_>>(), ["uid:s"]);
+        assert_eq!(state.described.keys().collect::<Vec<_>>(), [&1]);
+        // The schema of ticks 0 to 4 again: its cached layout numbered `a` 0.
+        stage(&mut source, 12, &both);
+        let state = &source.groups["t/g"];
+        assert_eq!(state.occupants["uid:a"], 2);
+        assert_eq!(state.occupants["uid:s"], 1);
+        let mut described: Vec<u64> = state.described.keys().copied().collect();
+        described.sort();
+        assert_eq!(described, [1, 2]);
+        source.finalize((BASE + 12 * S, 0)).unwrap();
+        writer.join().unwrap();
+    }
+
+    /// Without retention nothing is forgotten, and occupants are numbered
+    /// in the order they first appear, as before retention forgot any.
+    #[test]
+    fn without_retention_every_occupant_keeps_its_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer =
+            ArchiveWriter::create(&dir.path().join("a.dendro"), WriterConfig::default()).unwrap();
+        let mut source = writer
+            .add_source(BTreeMap::new(), BTreeMap::new(), BASE)
+            .unwrap();
+        let uids: Vec<String> = (0..50).map(|i| format!("u{i}")).collect();
+        for (t, uid) in uids.iter().enumerate() {
+            let staged = source
+                .stage(&snapshot(t as u64, &[(0, uid)]), BASE + t as u64 * S, 0)
+                .unwrap();
+            writer.commit(vec![staged]).unwrap();
+        }
+        let state = &source.groups["t/g"];
+        for (n, uid) in uids.iter().enumerate() {
+            assert_eq!(state.occupants[&format!("uid:{uid}")], n as u64);
+        }
+        assert_eq!(state.described.len(), uids.len());
+        source.finalize((BASE + 49 * S, 0)).unwrap();
+        writer.join().unwrap();
     }
 }
