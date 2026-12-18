@@ -255,9 +255,12 @@ fn check(path: &str, heap: Vec<isize>) {
     let half = heap.len() / 2;
     let per = growth(&heap, half);
     eprintln!("{path}: heap per window {heap:?}; {per:.1} B per new identity after window {half}");
-    // Once the window is full, an identity that has left is forgotten:
-    // a writer that keeps every identity it has seen grows by a few
-    // hundred bytes for each.
+    // From the middle on, every identity that left has been forgotten and
+    // the writer's one-off allocations are done. A writer that keeps every
+    // identity it has seen grows by 9 to 16 B for each here (its entries;
+    // the maps' last doubling is before the middle). A leak in `described`
+    // alone is too small to see here; the unit test
+    // `retention_forgets_an_occupant_and_numbers_it_afresh` covers it.
     assert!(
         per < 4.0,
         "{path}: the heap grew by {per:.0} B per new identity: {heap:?}"

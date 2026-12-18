@@ -807,8 +807,9 @@ impl GroupState {
                 }
             }
         }
-        // Shrink once the maps hold well under half what they have room
-        // for, so the memory a burst of occupants took is given back.
+        // Shrink once the maps hold under a quarter of what they have room
+        // for (and more than 64 slots), so the memory a burst of occupants
+        // took is given back.
         if self.occupants.capacity() > 4 * self.occupants.len().max(16) {
             self.occupants.shrink_to_fit();
             self.described.shrink_to_fit();

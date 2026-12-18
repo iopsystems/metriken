@@ -275,6 +275,19 @@ Requires metriken-storage 0.14.2.
   kept under a fresh uuid as rows of its origin (metriken-storage's
   `SourceInfo::identity`), as it lists a copy under the origin's uuid.
 
+### metriken-storage (unreleased)
+
+- **Fixed:** in metriken-storage 0.1.0 through 0.15.2 (and the archive
+  writer of metriken-archive 0.2.0 through 0.4.0), a long-running
+  `SourceRecorder` with retention (`evict_before`) whose long tables'
+  occupants come and go grew its memory without bound: it kept every
+  occupant it had seen (its identity string, number and hash-table
+  entries) after retention had dropped the occupant's rows. `evict_before`
+  now forgets the occupants absent since its cutoff. One that returns is
+  numbered afresh and its labels written again, so a reader shows its rows
+  from before and after as two series that differ only in `__occupant__`.
+  Without retention nothing changes.
+
 ### metriken-storage 0.15.2
 
 - **Changed:** an identity layer document (`metriken.layer.recorder`,
@@ -289,15 +302,6 @@ Requires metriken-storage 0.14.2.
   ignore a cache stored by metriken-storage 0.6.0 through 0.15.1. Those
   versions read the new form, since they fold the entries too, but a
   `LayerDoc` they read from it has empty `labels` and `metadata`.
-- **Fixed:** in metriken-storage 0.1.0 through 0.15.1 (and the archive
-  writer of metriken-archive 0.2.0 through 0.4.0), a long-running
-  `SourceRecorder` with retention (`evict_before`) whose long tables'
-  occupants come and go grew its memory without bound: it kept every
-  occupant it had seen, about 65 bytes each, after retention had dropped
-  the occupant's rows. `evict_before` now forgets the occupants absent since
-  its cutoff. One that returns is numbered afresh and its labels written
-  again, so a reader shows its rows from before and after as two series
-  that differ only in `__occupant__`. Without retention nothing changes.
 
 ### metriken-storage 0.15.1
 
