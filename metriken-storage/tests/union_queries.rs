@@ -3211,8 +3211,7 @@ fn rising(ts: u64) -> Read {
 /// `offset` and `@` on a range selector shift a group's window as they do
 /// a single source's: over a source and its copy, and over a record and a
 /// dump of one process, every path gives the single source's answer, the
-/// rate over the shifted window. Before, both were ignored, on a group and
-/// on a single source alike.
+/// rate over the shifted window.
 #[test]
 fn offset_and_at_over_a_group_read_the_shifted_window() {
     let dir = tempfile::tempdir().unwrap();
@@ -3285,6 +3284,61 @@ fn offset_and_at_over_a_group_read_the_shifted_window() {
                     "{query} at {t}: {v}, want {}",
                     want(t)
                 );
+            }
+        }
+    }
+}
+
+/// `timestamp` of a gauge over a group is the time of the sample read, as
+/// over one source, with or without `offset`: rows every 5 s read at every
+/// second give the row's time, not the evaluation time. The record ends
+/// after the window: a gauge at the handover from a record to a dump is
+/// another matter.
+#[test]
+fn timestamp_over_a_group_is_the_sample_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let one = |path: &Path, rows: Vec<u64>| {
+        write(
+            path,
+            &[spec(
+                &[("host", "a"), ("source", "rezolus")],
+                &[("e", at(10, 0, 0))],
+                rows,
+                cycles,
+            )],
+        )
+    };
+    let a = dir.path().join("a.dendro");
+    one(&a, rows(at(10, 0, 0), at(10, 10, 0), 5 * S));
+    let copies = dir.path().join("copies.dendro");
+    combine(&copies, &[(&a, None), (&a, None)]);
+    let record = dir.path().join("record.dendro");
+    one(&record, rows(at(10, 0, 0), at(10, 9, 0), 5 * S));
+    let buffer = dir.path().join("buffer.dendro");
+    one(&buffer, rows(at(10, 4, 0), at(10, 10, 0), 5 * S));
+    let dump = dir.path().join("dump.dendro");
+    combine(&dump, &[(&record, None), (&buffer, None)]);
+    let alone = open(&a);
+    let window = (at(10, 3, 0), at(10, 8, 0), 1.0);
+    // The last row at or before `t`, in seconds.
+    let row_at = |t: f64| (t / 5.0).floor() * 5.0;
+    type Want = Box<dyn Fn(f64) -> f64>;
+    let cases: Vec<(&str, Want)> = vec![
+        ("timestamp(g)", Box::new(row_at)),
+        (
+            "timestamp(g offset 30s)",
+            Box::new(move |t| row_at(t - 30.0)),
+        ),
+    ];
+    for union in [open(&copies), open(&dump)] {
+        assert_eq!(union.read_groups().len(), 1);
+        for (query, want) in &cases {
+            let alone = one_series(&alone, query, window);
+            let got = one_series(&union, query, window);
+            assert_eq!(got.points, alone.points, "{query}");
+            assert_eq!(got.points.len(), 301, "{query}");
+            for &(t, v) in &got.points {
+                assert_eq!(v, want(t), "{query} at {t}");
             }
         }
     }

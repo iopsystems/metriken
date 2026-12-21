@@ -178,6 +178,12 @@ fn make_ctx<'a>(
         },
         raw_depth: join_depth(expr),
         instant: opts.instant,
+        // An instant query over a histogram function is read from a lookback
+        // before the time asked for, which is `end`.
+        query_bounds_ns: match opts.instant {
+            true => (crate::time::nanos(end), crate::time::nanos(end)),
+            false => (raw_start_ns, crate::time::nanos(end)),
+        },
     }
 }
 
@@ -553,6 +559,12 @@ struct Ctx<'a> {
     /// An instant query ([`QueryOptions::instant`]): one result per series,
     /// which `sort` and `sort_desc` order.
     instant: bool,
+    /// The query's own start and end in nanoseconds, which `@ start()` and
+    /// `@ end()` name ([`Shift::at_ns`]): the start as asked, not snapped to
+    /// the step, and the end without [`crate::promql::RANGE_SLACK_NS`]; in
+    /// an instant query, both the time asked for. A subquery's or an
+    /// offset's context keeps them.
+    query_bounds_ns: (u64, u64),
 }
 
 impl<'a> Ctx<'a> {
@@ -572,6 +584,7 @@ impl<'a> Ctx<'a> {
             raw_hold_ns: self.raw_hold_ns,
             raw_depth: self.raw_depth,
             instant: self.instant,
+            query_bounds_ns: self.query_bounds_ns,
         }
     }
 
@@ -601,7 +614,7 @@ impl<'a> Ctx<'a> {
 /// source that does not compute it: the caller then builds the per-series
 /// path.
 fn batch_rates<'a>(
-    ctx: &'a Ctx<'a>,
+    ctx: &Ctx<'a>,
     call: &parser::Call,
     group: Option<(AggOp, GroupBy<'_>)>,
 ) -> Option<(SeriesSet<'a>, String)> {
@@ -1081,7 +1094,7 @@ fn materialized_to_series<'a>(result: Vec<MatrixSample>) -> SeriesSet<'a> {
 /// keeps the off-grid points out of joins and aggregations and carries the
 /// name the top level reports as not found when no source holds it.
 fn build_as_series<'a, 'expr>(
-    ctx: &'a Ctx<'a>,
+    ctx: &Ctx<'a>,
     expr: &'expr Expr,
 ) -> Result<(Built<'a>, Option<String>), QueryError>
 where
@@ -1116,7 +1129,7 @@ fn rematerialize(built: Built<'_>, name: Option<String>) -> Built<'_> {
     }
 }
 
-fn build<'a, 'expr>(ctx: &'a Ctx<'a>, expr: &'expr Expr) -> Result<Built<'a>, QueryError>
+fn build<'a, 'expr>(ctx: &Ctx<'a>, expr: &'expr Expr) -> Result<Built<'a>, QueryError>
 where
     'expr: 'a,
 {
@@ -1125,12 +1138,12 @@ where
         Expr::Aggregate(agg) => build_aggregate(ctx, agg),
         Expr::Call(call) => match range_arg(call) {
             Some(Expr::MatrixSelector(sel)) if Shift::of(&sel.vs).is_some() => {
-                build_shifted(ctx, Leaf::Call(call), &sel.vs, false)
+                build_shifted(ctx, Leaf::Call(call), &sel.vs)
             }
             _ => build_call(ctx, call),
         },
         Expr::VectorSelector(sel) if Shift::of(sel).is_some() => {
-            build_shifted(ctx, Leaf::Selector(sel), sel, false)
+            build_shifted(ctx, Leaf::Selector(sel), sel)
         }
         Expr::VectorSelector(sel) => build_vector_selector(ctx, sel),
         Expr::Binary(bin) => build_binary(ctx, bin),
@@ -1148,7 +1161,7 @@ where
 /// `-expr`: every value times -1, which flips a band exactly. As for the
 /// arithmetic operators, a series loses its metric name; a
 /// `histogram_quantile` result keeps it, as it does under `* -1`.
-fn build_negate<'a, 'expr>(ctx: &'a Ctx<'a>, expr: &'expr Expr) -> Result<Built<'a>, QueryError>
+fn build_negate<'a, 'expr>(ctx: &Ctx<'a>, expr: &'expr Expr) -> Result<Built<'a>, QueryError>
 where
     'expr: 'a,
 {
@@ -1172,7 +1185,7 @@ where
 }
 
 fn build_aggregate<'a, 'expr>(
-    ctx: &'a Ctx<'a>,
+    ctx: &Ctx<'a>,
     agg: &'expr parser::AggregateExpr,
 ) -> Result<Built<'a>, QueryError>
 where
@@ -1265,7 +1278,7 @@ where
 /// `count_values("label", v)`: the number of series holding each value, per
 /// group and step ([`count_values`]).
 fn build_count_values<'a, 'expr>(
-    ctx: &'a Ctx<'a>,
+    ctx: &Ctx<'a>,
     agg: &'expr parser::AggregateExpr,
     group_by: GroupBy<'_>,
 ) -> Result<Built<'a>, QueryError>
@@ -1319,7 +1332,7 @@ where
 /// largest or smallest value, chosen at each step ([`select_k`]). The output
 /// series keep their labels and the inner expression's `__name__`.
 fn build_select_k<'a, 'expr>(
-    ctx: &'a Ctx<'a>,
+    ctx: &Ctx<'a>,
     agg: &'expr parser::AggregateExpr,
     op_name: &str,
     pick: Pick,
@@ -1403,7 +1416,7 @@ fn number_param(ctx: &Ctx<'_>, param: Option<&Expr>) -> Option<f64> {
 /// the two sides' names differ (one may be none), where it carries none.
 /// Under `or` a left and a right series with the same labels are one series.
 fn build_set_op<'a, 'expr>(
-    ctx: &'a Ctx<'a>,
+    ctx: &Ctx<'a>,
     bin: &'expr parser::BinaryExpr,
     op: SetOp,
 ) -> Result<Built<'a>, QueryError>
@@ -1455,7 +1468,7 @@ where
 }
 
 fn build_binary<'a, 'expr>(
-    ctx: &'a Ctx<'a>,
+    ctx: &Ctx<'a>,
     bin: &'expr parser::BinaryExpr,
 ) -> Result<Built<'a>, QueryError>
 where
@@ -1723,7 +1736,7 @@ fn scalar_op_matrix(
 /// Unicode classes, and `$01` is group 1. `dst` or `src` naming `__name__`
 /// is not supported.
 fn build_label_replace<'a, 'expr>(
-    ctx: &'a Ctx<'a>,
+    ctx: &Ctx<'a>,
     call: &'expr parser::Call,
 ) -> Result<Built<'a>, QueryError>
 where
@@ -2043,7 +2056,7 @@ impl DateField {
 /// differently, and so does this: the argument is returned unchanged, with
 /// its name, except over `histogram_quantile`, whose result has no name.
 fn build_instant_fn<'a, 'expr>(
-    ctx: &'a Ctx<'a>,
+    ctx: &Ctx<'a>,
     call: &'expr parser::Call,
     mut f: InstantFn,
 ) -> Result<Built<'a>, QueryError>
@@ -2076,7 +2089,7 @@ where
     };
     let (built, materialized) = match (f, arg) {
         (InstantFn::Timestamp, Expr::VectorSelector(sel)) if Shift::of(sel).is_some() => {
-            (build_shifted(ctx, Leaf::Selector(sel), sel, true)?, None)
+            (build_shifted(ctx, Leaf::SampleTimes(sel), sel)?, None)
         }
         (InstantFn::Timestamp, Expr::VectorSelector(sel)) => {
             (build_vector_selector_with(ctx, sel, true)?, None)
@@ -2102,7 +2115,7 @@ where
 /// [`build_instant_fn`]'s function `f` applied to the series of its
 /// argument `arg`.
 fn apply_instant_fn<'a>(
-    ctx: &'a Ctx<'a>,
+    ctx: &Ctx<'a>,
     f: InstantFn,
     arg: &Expr,
     series: SeriesSet<'a>,
@@ -2149,9 +2162,9 @@ fn apply_instant_fn<'a>(
             metric_name_for_error,
         };
     }
-    // Over a selector not read per process group the values are already the
+    // Over a selector, on one source or a group, the values are already the
     // samples' times; elsewhere the point's own time is the answer.
-    let by_selector = matches!(arg, Expr::VectorSelector(_)) && ctx.groups.is_none();
+    let by_selector = matches!(arg, Expr::VectorSelector(_));
     let series = series
         .into_iter()
         .map(|ls| {
@@ -2187,7 +2200,7 @@ fn apply_instant_fn<'a>(
 /// one label set are an error, as for [`build_label_replace`], and `dst` or
 /// a `src` naming `__name__` is not supported.
 fn build_label_join<'a, 'expr>(
-    ctx: &'a Ctx<'a>,
+    ctx: &Ctx<'a>,
     call: &'expr parser::Call,
 ) -> Result<Built<'a>, QueryError>
 where
@@ -2299,7 +2312,7 @@ const MAX_SUBQUERY_POINTS: u64 = 100_000;
 /// the grid too. A subquery with `offset` or `@`, of a scalar, or of more
 /// than [`MAX_SUBQUERY_POINTS`] inner points per series is refused.
 fn build_subquery_over_time<'a, 'expr>(
-    ctx: &'a Ctx<'a>,
+    ctx: &Ctx<'a>,
     call: &'expr parser::Call,
     sq: &'expr parser::SubqueryExpr,
 ) -> Result<Built<'a>, QueryError>
@@ -2364,6 +2377,7 @@ where
         raw_hold_ns: 0,
         raw_depth: ctx.raw_depth,
         instant: false,
+        query_bounds_ns: ctx.query_bounds_ns,
     };
     /// One inner series: its labels, and its points' times, values and
     /// interpolated flags.
@@ -2504,10 +2518,7 @@ fn over_time_agg(call: &parser::Call) -> Result<OverTime, QueryError> {
     }
 }
 
-fn build_call<'a, 'expr>(
-    ctx: &'a Ctx<'a>,
-    call: &'expr parser::Call,
-) -> Result<Built<'a>, QueryError>
+fn build_call<'a, 'expr>(ctx: &Ctx<'a>, call: &'expr parser::Call) -> Result<Built<'a>, QueryError>
 where
     'expr: 'a,
 {
@@ -2960,7 +2971,7 @@ fn constant(e: &Expr) -> Option<f64> {
 /// `f(name[range])` ([`RangeFn`]) over a gauge, or a counter as read, at
 /// each evaluation time (each sample in raw mode), without `__name__`.
 fn build_range_fn<'a, 'expr>(
-    ctx: &'a Ctx<'a>,
+    ctx: &Ctx<'a>,
     call: &'expr parser::Call,
     f: RangeFn,
 ) -> Result<Built<'a>, QueryError>
@@ -3030,7 +3041,7 @@ where
 /// range functions give for it, since the samples read are a gauge's or a
 /// counter's.
 fn build_absent_over_time<'a, 'expr>(
-    ctx: &'a Ctx<'a>,
+    ctx: &Ctx<'a>,
     call: &'expr parser::Call,
 ) -> Result<Built<'a>, QueryError>
 where
@@ -3183,7 +3194,7 @@ fn only_arg(call: &parser::Call) -> Option<&Expr> {
 /// no point there, since a NaN point at an evaluation time would end the
 /// hold of the value before it early.
 fn build_scalar<'a, 'expr>(
-    ctx: &'a Ctx<'a>,
+    ctx: &Ctx<'a>,
     call: &'expr parser::Call,
 ) -> Result<Built<'a>, QueryError>
 where
@@ -3250,7 +3261,7 @@ where
 /// `vector(s)`: one series without labels holding `s` at each evaluation
 /// time.
 fn build_vector<'a, 'expr>(
-    ctx: &'a Ctx<'a>,
+    ctx: &Ctx<'a>,
     call: &'expr parser::Call,
 ) -> Result<Built<'a>, QueryError>
 where
@@ -3289,7 +3300,7 @@ where
 /// `x * on() group_left absent(nosuch)` is `x`'s points with `x`'s labels
 /// (less `__name__`).
 fn build_absent<'a, 'expr>(
-    ctx: &'a Ctx<'a>,
+    ctx: &Ctx<'a>,
     call: &'expr parser::Call,
 ) -> Result<Built<'a>, QueryError>
 where
@@ -3540,7 +3551,7 @@ fn quantile_operand(
 ///
 /// [`Scales::group_scales`]: crate::promql::scale::Scales::group_scales
 fn build_histogram_quantile<'a, 'expr>(
-    ctx: &'a Ctx<'a>,
+    ctx: &Ctx<'a>,
     call: &'expr parser::Call,
 ) -> Result<Built<'a>, QueryError>
 where
@@ -3618,7 +3629,7 @@ where
 }
 
 fn build_vector_selector<'a, 'expr>(
-    ctx: &'a Ctx<'a>,
+    ctx: &Ctx<'a>,
     sel: &'expr parser::VectorSelector,
 ) -> Result<Built<'a>, QueryError>
 where
@@ -3631,7 +3642,7 @@ where
 /// of the sample behind it when `sample_times` (for `timestamp`). A selector
 /// read per process group ignores `sample_times` and gives its values.
 fn build_vector_selector_with<'a, 'expr>(
-    ctx: &'a Ctx<'a>,
+    ctx: &Ctx<'a>,
     sel: &'expr parser::VectorSelector,
     sample_times: bool,
 ) -> Result<Built<'a>, QueryError>
@@ -3639,7 +3650,11 @@ where
     'expr: 'a,
 {
     if let Some(groups) = ctx.groups {
-        return build_per_source(ctx, groups, Leaf::Selector(sel));
+        let leaf = match sample_times {
+            true => Leaf::SampleTimes(sel),
+            false => Leaf::Selector(sel),
+        };
+        return build_per_source(ctx, groups, leaf);
     }
     let metric_name = sel
         .name
@@ -3735,15 +3750,13 @@ impl Shift {
         })
     }
 
-    /// The `@` time in nanoseconds since the epoch: `start()` is the
-    /// range's start as evaluated (snapped to the step on the grid), and
-    /// `end()` its end, without the slack `range_end_ns` adds.
+    /// The `@` time in nanoseconds since the epoch: `start()` and `end()`
+    /// are the query's ([`Ctx::query_bounds_ns`]), inside a subquery too.
     fn at_ns(&self, ctx: &Ctx<'_>) -> Option<i128> {
+        let (start, end) = ctx.query_bounds_ns;
         Some(match self.at.as_ref()? {
-            parser::AtModifier::Start => i128::from(ctx.start_ns),
-            parser::AtModifier::End => {
-                i128::from(ctx.end_ns.saturating_sub(crate::promql::RANGE_SLACK_NS))
-            }
+            parser::AtModifier::Start => i128::from(start),
+            parser::AtModifier::End => i128::from(end),
             parser::AtModifier::At(t) => match t.duration_since(std::time::UNIX_EPOCH) {
                 Ok(d) => i128::try_from(d.as_nanos()).unwrap_or(i128::MAX),
                 Err(e) => -i128::try_from(e.duration().as_nanos()).unwrap_or(i128::MAX),
@@ -3752,19 +3765,33 @@ impl Shift {
     }
 }
 
+/// `p`, read at `p.t`, stamped at `t`: its acquisition edges move with it,
+/// so they sit relative to `t` as the read sat relative to `p.t`, and a
+/// binary op against an unshifted operand keeps its band.
+fn restamp(p: Point, t: u64) -> Point {
+    let by = t as f64 - p.t as f64;
+    Point {
+        t,
+        edges: p.edges.map(|e| super::RateEdges {
+            left: (e.left.0 + by, e.left.1 + by),
+            right: (e.right.0 + by, e.right.1 + by),
+        }),
+        ..p
+    }
+}
+
 /// `leaf`, whose selector `sel` has an `offset` or an `@` ([`Shift`]), read
 /// in a context moved to the times it reads, its points stamped back at the
-/// query's times. With `offset` alone, the range moves back by the offset
-/// and each point forward by it. With `@`, the leaf is read as an instant
-/// query at the `@` time less the offset, and each series' value there is
-/// its value at every evaluation time. `sample_times` is
-/// [`build_vector_selector_with`]'s. The series are collected here, as the
-/// moved context lives only in this call.
+/// query's times ([`restamp`]). With `offset` alone, the range moves back
+/// by the offset and each point forward by it, as it streams. With `@`, the
+/// leaf is read as an instant query at the `@` time less the offset, and
+/// each series' value there is its value at every evaluation time: the
+/// instant read is collected, one point or a few per series, and the
+/// evaluation times are shared among the series.
 fn build_shifted<'a, 'e>(
-    ctx: &'a Ctx<'a>,
+    ctx: &Ctx<'a>,
     leaf: Leaf<'e>,
     sel: &parser::VectorSelector,
-    sample_times: bool,
 ) -> Result<Built<'a>, QueryError>
 where
     'e: 'a,
@@ -3798,31 +3825,28 @@ where
     }
     let built = match leaf {
         Leaf::Call(call) => build_call(&moved, call)?,
-        Leaf::Selector(sel) => build_vector_selector_with(&moved, sel, sample_times)?,
+        Leaf::Selector(sel) => build_vector_selector_with(&moved, sel, false)?,
+        Leaf::SampleTimes(sel) => build_vector_selector_with(&moved, sel, true)?,
     };
-    let times = at.map(|_| eval_times(ctx));
-    // A point read at `t` is stamped `t + offset`, or, under `@`, the
-    // series' last value is placed at every evaluation time.
-    let restamp = |points: Vec<Point>| -> Vec<Point> {
+    let offset_ns = shift.offset_ns;
+    let read_end = moved.end_ns;
+    let times: Option<std::sync::Arc<[u64]>> = at.map(|_| eval_times(ctx).into());
+    // Each series' points stamped at the query's times: under `@`, its last
+    // value at every evaluation time, and none when it has no value there;
+    // otherwise each point `offset` later.
+    let restamped = |points: Box<dyn Iterator<Item = Point> + 'a>| -> Option<Box<dyn Iterator<Item = Point> + 'a>> {
         match &times {
             Some(times) => {
-                let Some(last) = points
-                    .iter()
-                    .rev()
-                    .find(|p| !p.timing && p.t <= moved.end_ns)
-                    .copied()
-                else {
-                    return Vec::new();
-                };
-                times.iter().map(|&t| Point { t, ..last }).collect()
+                let last = points.filter(|p| !p.timing && p.t <= read_end).last()?;
+                let times = times.clone();
+                Some(Box::new(
+                    (0..times.len()).map(move |i| restamp(last, times[i])),
+                ))
             }
-            None => points
-                .into_iter()
-                .filter_map(|p| {
-                    let t = ns(i128::from(p.t) + shift.offset_ns)?;
-                    Some(Point { t, ..p })
-                })
-                .collect(),
+            None => Some(Box::new(points.filter_map(move |p| {
+                let t = u64::try_from(i128::from(p.t) + offset_ns).ok()?;
+                Some(restamp(p, t))
+            }))),
         }
     };
     Ok(match built {
@@ -3830,31 +3854,25 @@ where
             series,
             metric_name,
             metric_name_for_error,
-        } => {
-            // Under `@`, a series with no value at the `@` time has none.
-            let series: SeriesSet<'a> = series
+        } => Built::Series {
+            series: series
                 .into_iter()
                 .filter_map(|ls| {
-                    let points = restamp(ls.iter.collect());
-                    (times.is_none() || !points.is_empty())
-                        .then(|| LabeledSeries::new(ls.labels, points.into_iter()))
+                    restamped(ls.iter).map(|iter| LabeledSeries {
+                        labels: ls.labels,
+                        iter,
+                    })
                 })
-                .collect();
-            // The name is the leaf's metric or its function's, both of
-            // which outlive the moved context.
-            let metric_name = metric_name.and_then(|n| match (leaf.metric(), leaf) {
-                (Some(m), _) if m == n => Some(m),
-                (_, Leaf::Call(call)) if call.func.name == n => Some(call.func.name),
-                _ => None,
-            });
-            Built::Series {
-                series,
-                metric_name,
-                metric_name_for_error,
-            }
-        }
+                .collect(),
+            metric_name,
+            metric_name_for_error,
+        },
         Built::Scalar(v) => Built::Scalar(v),
-        Built::ScalarAt(points) => Built::ScalarAt(restamp(points)),
+        Built::ScalarAt(points) => Built::ScalarAt(
+            restamped(Box::new(points.into_iter()))
+                .map(Iterator::collect)
+                .unwrap_or_default(),
+        ),
         Built::Materialized { result, name } => Built::Materialized { result, name },
     })
 }
@@ -3874,6 +3892,9 @@ fn shifted_empty<'a>(leaf: Leaf<'a>) -> Built<'a> {
 enum Leaf<'e> {
     Call(&'e parser::Call),
     Selector(&'e parser::VectorSelector),
+    /// A selector whose points' values are their samples' times, for
+    /// `timestamp` ([`build_vector_selector_with`]'s `sample_times`).
+    SampleTimes(&'e parser::VectorSelector),
 }
 
 impl<'e> Leaf<'e> {
@@ -3884,7 +3905,7 @@ impl<'e> Leaf<'e> {
                 Some(Expr::MatrixSelector(sel)) => sel.vs.name.as_deref(),
                 _ => None,
             },
-            Leaf::Selector(sel) => sel.name.as_deref(),
+            Leaf::Selector(sel) | Leaf::SampleTimes(sel) => sel.name.as_deref(),
         }
     }
 
@@ -3903,8 +3924,8 @@ impl<'e> Leaf<'e> {
                     _ => Window::Range(range),
                 }
             }
-            Leaf::Selector(_) if raw => Window::Point,
-            Leaf::Selector(_) => Window::Stale,
+            Leaf::Selector(_) | Leaf::SampleTimes(_) if raw => Window::Point,
+            Leaf::Selector(_) | Leaf::SampleTimes(_) => Window::Stale,
         }
     }
 
@@ -3918,7 +3939,7 @@ impl<'e> Leaf<'e> {
                 f if is_range_fn(f) => !source.gauge_names().iter().any(|n| n == name),
                 _ => false,
             },
-            Leaf::Selector(_) => false,
+            Leaf::Selector(_) | Leaf::SampleTimes(_) => false,
         }
     }
 
@@ -3934,17 +3955,18 @@ impl<'e> Leaf<'e> {
                 f if is_range_fn(f) => counter() || gauge(),
                 _ => gauge(),
             },
-            Leaf::Selector(_) => gauge(),
+            Leaf::Selector(_) | Leaf::SampleTimes(_) => gauge(),
         }
     }
 
-    fn build<'a>(self, ctx: &'a Ctx<'a>) -> Result<Built<'a>, QueryError>
+    fn build<'a>(self, ctx: &Ctx<'a>) -> Result<Built<'a>, QueryError>
     where
         'e: 'a,
     {
         match self {
             Leaf::Call(call) => build_call(ctx, call),
             Leaf::Selector(sel) => build_vector_selector(ctx, sel),
+            Leaf::SampleTimes(sel) => build_vector_selector_with(ctx, sel, true),
         }
     }
 }
@@ -3953,7 +3975,7 @@ impl<'e> Leaf<'e> {
 /// recordings of one member as one evaluation, and each group's members one
 /// by one, combined per series (S9, [`per_source`]).
 fn build_per_source<'a, 'e>(
-    ctx: &'a Ctx<'a>,
+    ctx: &Ctx<'a>,
     groups: &'a SourceGroups,
     leaf: Leaf<'e>,
 ) -> Result<Built<'a>, QueryError>
@@ -3985,7 +4007,9 @@ where
                     call.func.name
                 )),
             },
-            Leaf::Selector(_) => QueryError::ParseError("Vector selector missing name".to_string()),
+            Leaf::Selector(_) | Leaf::SampleTimes(_) => {
+                QueryError::ParseError("Vector selector missing name".to_string())
+            }
         });
     };
     let collect = |built: Built<'_>| -> Vec<(crate::labels::Labels, Vec<super::Point>)> {
@@ -4078,7 +4102,9 @@ where
                     Some(Expr::MatrixSelector(sel)) => Selection::new(Some(name), &sel.vs.matchers),
                     _ => unreachable!("group_increase_range takes a matrix selector"),
                 },
-                Leaf::Selector(_) => unreachable!("group_increase_range takes a call"),
+                Leaf::Selector(_) | Leaf::SampleTimes(_) => {
+                    unreachable!("group_increase_range takes a call")
+                }
             };
             let times: Vec<u64> = match &ctx.eval_timestamps {
                 Some(points) => points
