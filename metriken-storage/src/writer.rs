@@ -26,6 +26,7 @@
 //! its snapshot is recorded once.
 
 use std::borrow::Cow;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher;
 use std::path::Path;
@@ -772,9 +773,25 @@ impl GroupState {
     }
 
     /// Note occupant `number` present in the row at `ts`. True when the
-    /// occupant stream does not hold its labels yet.
+    /// occupant stream does not hold its labels yet. The occupant keeps its
+    /// newest `ts`, which [`forget_before`](Self::forget_before) compares
+    /// with its cutoff. The callers skip a row at or below its stream's
+    /// newest ([`at_or_below`]), so `ts` rises, except after a row whose
+    /// write failed: that row did not advance the newest, so a later row
+    /// below it is noted. Taking the largest keeps an occupant from being
+    /// aged by a row behind.
     fn present(&mut self, number: u64, ts: u64) -> bool {
-        self.described.insert(number, ts).is_none()
+        match self.described.entry(number) {
+            Entry::Occupied(mut e) => {
+                let newest = e.get_mut();
+                *newest = (*newest).max(ts);
+                false
+            }
+            Entry::Vacant(e) => {
+                e.insert(ts);
+                true
+            }
+        }
     }
 
     /// Forget the occupants not present in any row at or after `cutoff`:
@@ -2074,6 +2091,56 @@ mod retention_tests {
         described.sort();
         assert_eq!(described, [1, 2]);
         source.finalize((BASE + 12 * S, 0)).unwrap();
+        writer.join().unwrap();
+    }
+
+    /// An occupant's newest row, not the last one it was noted in, decides
+    /// whether retention forgets it: a row behind an earlier one does not
+    /// make a present occupant look departed.
+    #[test]
+    fn an_occupant_noted_behind_keeps_its_newest_row() {
+        let mut state = GroupState::default();
+        let number = state.number("uid:a");
+        assert!(state.present(number, 10));
+        assert!(!state.present(number, 2));
+        state.forget_before(5);
+        assert_eq!(state.occupants.get("uid:a"), Some(&number));
+        assert_eq!(state.described.get(&number), Some(&10));
+        state.forget_before(11);
+        assert!(state.occupants.is_empty());
+        let again = state.number("uid:a");
+        assert_ne!(again, number);
+        assert!(state.present(again, 12));
+    }
+
+    /// A row staged behind its stream's newest (a clock stepped back) is
+    /// skipped before its occupants are noted, so it neither ages an
+    /// occupant nor splits its series.
+    #[test]
+    fn a_row_staged_behind_does_not_age_an_occupant() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer =
+            ArchiveWriter::create(&dir.path().join("a.dendro"), WriterConfig::default()).unwrap();
+        let mut source = writer
+            .add_source(BTreeMap::new(), BTreeMap::new(), BASE)
+            .unwrap();
+        for t in [10, 2] {
+            let staged = source
+                .stage(&snapshot(t, &[(0, "a")]), BASE + t * S, 0)
+                .unwrap();
+            writer.commit(vec![staged]).unwrap();
+        }
+        assert_eq!(source.rows_behind(), 1);
+        source.evict_before(BASE + 5 * S).unwrap();
+        let state = &source.groups["t/g"];
+        assert_eq!(state.occupants.get("uid:a"), Some(&0));
+        assert_eq!(state.described.get(&0), Some(&(BASE + 10 * S)));
+        let staged = source
+            .stage(&snapshot(11, &[(0, "a")]), BASE + 11 * S, 0)
+            .unwrap();
+        writer.commit(vec![staged]).unwrap();
+        assert_eq!(source.groups["t/g"].occupants["uid:a"], 0);
+        source.finalize((BASE + 11 * S, 0)).unwrap();
         writer.join().unwrap();
     }
 
