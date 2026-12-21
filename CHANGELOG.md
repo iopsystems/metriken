@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### metriken-query (unreleased)
 
+- **Fixed:** `offset` and `@` on a selector were ignored: `rate(c[1m] offset
+  30s)`, `rate(c[1m] @ 1700000000)` and `g offset 5m` gave the same values as
+  without the modifier, over a single recording and over a group of
+  recordings alike, on the range, instant and display paths. Only a grid
+  `increase` over a group of several recordings applied `offset`. Each
+  point now reads its window `offset` earlier (later for a negative
+  offset), and is stamped at its own time; with `@`, every point is the
+  value at the `@` time less any offset, `@ start()` and `@ end()` being
+  the range's. `timestamp(g offset 5m)` gives the time of the sample read,
+  as Prometheus does. A subquery and a histogram function's selector still
+  refuse both modifiers. In every released metriken-query through 0.53.2.
+
 - **Added:** PromQL's date functions `day_of_week`, `day_of_month`,
   `days_in_month`, `day_of_year`, `hour`, `minute`, `month` and `year`. Each
   takes an instant vector of Unix times in seconds and returns the UTC

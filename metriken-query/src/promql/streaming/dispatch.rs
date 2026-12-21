@@ -52,6 +52,9 @@
 //! * `NumberLiteral` — produces a `Built::Scalar`; usable on either
 //!   side of a binary op.
 //! * Parenthesised expressions are unwrapped.
+//! * `offset` and `@` on a selector, in a range function's argument or bare:
+//!   the leaf is read in a context moved to the times it reads and its
+//!   points stamped back ([`build_shifted`]).
 
 use super::histogram::HistogramOps;
 use super::per_source::{self, MemberSeries, SourceGroups, Tap, Window};
@@ -522,6 +525,7 @@ pub(crate) fn try_streaming_display(
     Ok(result)
 }
 
+#[derive(Clone)]
 struct Ctx<'a> {
     source: &'a dyn DataSource,
     /// Where each series' first sample after the end is read
@@ -1119,7 +1123,15 @@ where
     match expr {
         Expr::Paren(p) => build(ctx, &p.expr),
         Expr::Aggregate(agg) => build_aggregate(ctx, agg),
-        Expr::Call(call) => build_call(ctx, call),
+        Expr::Call(call) => match range_arg(call) {
+            Some(Expr::MatrixSelector(sel)) if Shift::of(&sel.vs).is_some() => {
+                build_shifted(ctx, Leaf::Call(call), &sel.vs, false)
+            }
+            _ => build_call(ctx, call),
+        },
+        Expr::VectorSelector(sel) if Shift::of(sel).is_some() => {
+            build_shifted(ctx, Leaf::Selector(sel), sel, false)
+        }
         Expr::VectorSelector(sel) => build_vector_selector(ctx, sel),
         Expr::Binary(bin) => build_binary(ctx, bin),
         Expr::NumberLiteral(num) => Ok(Built::Scalar(num.val)),
@@ -2063,6 +2075,9 @@ where
         a
     };
     let (built, materialized) = match (f, arg) {
+        (InstantFn::Timestamp, Expr::VectorSelector(sel)) if Shift::of(sel).is_some() => {
+            (build_shifted(ctx, Leaf::Selector(sel), sel, true)?, None)
+        }
         (InstantFn::Timestamp, Expr::VectorSelector(sel)) => {
             (build_vector_selector_with(ctx, sel, true)?, None)
         }
@@ -3693,6 +3708,167 @@ where
     })
 }
 
+/// A selector's `offset` and `@`: a leaf with them is evaluated, at each
+/// evaluation time `t`, at `t - offset`, or at the `@` time less the
+/// offset, and stamped `t` ([`build_shifted`]).
+struct Shift {
+    /// The offset in nanoseconds, positive looking back.
+    offset_ns: i128,
+    at: Option<parser::AtModifier>,
+}
+
+impl Shift {
+    /// `sel`'s modifiers; `None` when it has neither.
+    fn of(sel: &parser::VectorSelector) -> Option<Shift> {
+        if sel.offset.is_none() && sel.at.is_none() {
+            return None;
+        }
+        let ns = |d: &std::time::Duration| i128::try_from(d.as_nanos()).unwrap_or(i128::MAX);
+        let offset_ns = match &sel.offset {
+            None => 0,
+            Some(parser::Offset::Pos(d)) => ns(d),
+            Some(parser::Offset::Neg(d)) => -ns(d),
+        };
+        Some(Shift {
+            offset_ns,
+            at: sel.at.clone(),
+        })
+    }
+
+    /// The `@` time in nanoseconds since the epoch: `start()` is the
+    /// range's start as evaluated (snapped to the step on the grid), and
+    /// `end()` its end, without the slack `range_end_ns` adds.
+    fn at_ns(&self, ctx: &Ctx<'_>) -> Option<i128> {
+        Some(match self.at.as_ref()? {
+            parser::AtModifier::Start => i128::from(ctx.start_ns),
+            parser::AtModifier::End => {
+                i128::from(ctx.end_ns.saturating_sub(crate::promql::RANGE_SLACK_NS))
+            }
+            parser::AtModifier::At(t) => match t.duration_since(std::time::UNIX_EPOCH) {
+                Ok(d) => i128::try_from(d.as_nanos()).unwrap_or(i128::MAX),
+                Err(e) => -i128::try_from(e.duration().as_nanos()).unwrap_or(i128::MAX),
+            },
+        })
+    }
+}
+
+/// `leaf`, whose selector `sel` has an `offset` or an `@` ([`Shift`]), read
+/// in a context moved to the times it reads, its points stamped back at the
+/// query's times. With `offset` alone, the range moves back by the offset
+/// and each point forward by it. With `@`, the leaf is read as an instant
+/// query at the `@` time less the offset, and each series' value there is
+/// its value at every evaluation time. `sample_times` is
+/// [`build_vector_selector_with`]'s. The series are collected here, as the
+/// moved context lives only in this call.
+fn build_shifted<'a, 'e>(
+    ctx: &'a Ctx<'a>,
+    leaf: Leaf<'e>,
+    sel: &parser::VectorSelector,
+    sample_times: bool,
+) -> Result<Built<'a>, QueryError>
+where
+    'e: 'a,
+{
+    let shift = Shift::of(sel).expect("build_shifted takes a selector with offset or @");
+    let at = shift.at_ns(ctx);
+    let ns = |t: i128| u64::try_from(t).ok();
+    let mut moved = ctx.clone();
+    match at {
+        Some(at) => {
+            let Some(t) = ns(at - shift.offset_ns) else {
+                return Ok(shifted_empty(leaf));
+            };
+            moved.start_ns = t;
+            moved.end_ns = t;
+            moved.eval_timestamps = None;
+            moved.instant = true;
+        }
+        None => {
+            let back = |t: u64| ns(i128::from(t) - shift.offset_ns);
+            let Some(end) = back(ctx.end_ns) else {
+                return Ok(shifted_empty(leaf));
+            };
+            moved.start_ns = back(ctx.start_ns).unwrap_or(0);
+            moved.end_ns = end;
+            moved.eval_timestamps = ctx
+                .eval_timestamps
+                .as_ref()
+                .map(|points| points.iter().filter_map(|&t| back(t)).collect());
+        }
+    }
+    let built = match leaf {
+        Leaf::Call(call) => build_call(&moved, call)?,
+        Leaf::Selector(sel) => build_vector_selector_with(&moved, sel, sample_times)?,
+    };
+    let times = at.map(|_| eval_times(ctx));
+    // A point read at `t` is stamped `t + offset`, or, under `@`, the
+    // series' last value is placed at every evaluation time.
+    let restamp = |points: Vec<Point>| -> Vec<Point> {
+        match &times {
+            Some(times) => {
+                let Some(last) = points
+                    .iter()
+                    .rev()
+                    .find(|p| !p.timing && p.t <= moved.end_ns)
+                    .copied()
+                else {
+                    return Vec::new();
+                };
+                times.iter().map(|&t| Point { t, ..last }).collect()
+            }
+            None => points
+                .into_iter()
+                .filter_map(|p| {
+                    let t = ns(i128::from(p.t) + shift.offset_ns)?;
+                    Some(Point { t, ..p })
+                })
+                .collect(),
+        }
+    };
+    Ok(match built {
+        Built::Series {
+            series,
+            metric_name,
+            metric_name_for_error,
+        } => {
+            // Under `@`, a series with no value at the `@` time has none.
+            let series: SeriesSet<'a> = series
+                .into_iter()
+                .filter_map(|ls| {
+                    let points = restamp(ls.iter.collect());
+                    (times.is_none() || !points.is_empty())
+                        .then(|| LabeledSeries::new(ls.labels, points.into_iter()))
+                })
+                .collect();
+            // The name is the leaf's metric or its function's, both of
+            // which outlive the moved context.
+            let metric_name = metric_name.and_then(|n| match (leaf.metric(), leaf) {
+                (Some(m), _) if m == n => Some(m),
+                (_, Leaf::Call(call)) if call.func.name == n => Some(call.func.name),
+                _ => None,
+            });
+            Built::Series {
+                series,
+                metric_name,
+                metric_name_for_error,
+            }
+        }
+        Built::Scalar(v) => Built::Scalar(v),
+        Built::ScalarAt(points) => Built::ScalarAt(restamp(points)),
+        Built::Materialized { result, name } => Built::Materialized { result, name },
+    })
+}
+
+/// [`build_shifted`]'s result where the moved range is before the epoch:
+/// no series.
+fn shifted_empty<'a>(leaf: Leaf<'a>) -> Built<'a> {
+    Built::Series {
+        series: Vec::new(),
+        metric_name: leaf.metric(),
+        metric_name_for_error: None,
+    }
+}
+
 /// A leaf a process group's members are read for one by one.
 #[derive(Clone, Copy)]
 enum Leaf<'e> {
@@ -3896,9 +4072,7 @@ where
         ranked.sort_by(|(ia, a), (ib, b)| {
             ia.cmp(ib).then_with(|| a.cmp_ties(b)).then(a.lo.cmp(&b.lo))
         });
-        if let Some((range_ns, offset_ns)) =
-            group_increase_range(ctx, leaf).filter(|_| ranked.len() > 1)
-        {
+        if let Some(range_ns) = group_increase_range(ctx, leaf).filter(|_| ranked.len() > 1) {
             let selection = match leaf {
                 Leaf::Call(call) => match call.args.args.first().map(|a| &**a) {
                     Some(Expr::MatrixSelector(sel)) => Selection::new(Some(name), &sel.vs.matchers),
@@ -3917,16 +4091,7 @@ where
                     .step_by(usize::try_from(ctx.step_ns).unwrap_or(usize::MAX))
                     .collect(),
             };
-            // `offset`: each point is evaluated `offset` before its time
-            // and stamped at its time.
-            let shift = |t: u64| -> Option<u64> {
-                u64::try_from(i128::from(t) - i128::from(offset_ns)).ok()
-            };
-            let (shifted, stamps): (Vec<u64>, Vec<u64>) = times
-                .iter()
-                .filter_map(|&t| shift(t).map(|s| (s, t)))
-                .unzip();
-            let (Some(&first), Some(&last)) = (shifted.first(), shifted.last()) else {
+            let (Some(&first), Some(&last)) = (times.first(), times.last()) else {
                 continue;
             };
             let rows = ranked
@@ -3935,13 +4100,7 @@ where
                     group_increase_rows(m, name, &selection, (first, last), range_ns, interval_ns)
                 })
                 .collect();
-            for (labels, mut points) in super::group_increase::increase(rows, &shifted, range_ns) {
-                for p in points.iter_mut() {
-                    let k = shifted.partition_point(|s| *s < p.t);
-                    p.t = stamps[k];
-                }
-                out.push((labels, points));
-            }
+            out.extend(super::group_increase::increase(rows, &times, range_ns));
             continue;
         }
         // Every member is read over the whole range: a grid point
@@ -3982,10 +4141,11 @@ where
     })
 }
 
-/// The `[range]` and `offset` (positive looking back) of `leaf` when it is
-/// a grid `increase` of a matrix selector without `@`, which over a group
-/// of several members is evaluated by [`super::group_increase`].
-fn group_increase_range(ctx: &Ctx<'_>, leaf: Leaf<'_>) -> Option<(u64, i64)> {
+/// The `[range]` of `leaf` when it is a grid `increase` of a matrix
+/// selector, which over a group of several members is evaluated by
+/// [`super::group_increase`]. An `offset` or `@` is applied around it
+/// ([`build_shifted`]).
+fn group_increase_range(ctx: &Ctx<'_>, leaf: Leaf<'_>) -> Option<u64> {
     let Leaf::Call(call) = leaf else {
         return None;
     };
@@ -3993,15 +4153,7 @@ fn group_increase_range(ctx: &Ctx<'_>, leaf: Leaf<'_>) -> Option<(u64, i64)> {
         return None;
     }
     match call.args.args.first().map(|a| &**a) {
-        Some(Expr::MatrixSelector(sel)) if sel.vs.at.is_none() => {
-            let ns = |d: &std::time::Duration| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX);
-            let offset = match &sel.vs.offset {
-                None => 0,
-                Some(parser::Offset::Pos(d)) => ns(d),
-                Some(parser::Offset::Neg(d)) => -ns(d),
-            };
-            Some((sel.range.as_nanos() as u64, offset))
-        }
+        Some(Expr::MatrixSelector(sel)) => Some(sel.range.as_nanos() as u64),
         _ => None,
     }
 }
