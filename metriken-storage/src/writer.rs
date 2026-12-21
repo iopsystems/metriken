@@ -776,9 +776,10 @@ impl GroupState {
     /// occupant stream does not hold its labels yet. The occupant keeps its
     /// newest `ts`, which [`forget_before`](Self::forget_before) compares
     /// with its cutoff. The callers skip a row at or below its stream's
-    /// newest ([`at_or_below`]), so `ts` only rises today; taking the
-    /// largest keeps an occupant from being aged by a row behind if that
-    /// ever changes.
+    /// newest ([`at_or_below`]), so `ts` rises, except after a row whose
+    /// write failed: that row did not advance the newest, so a later row
+    /// below it is noted. Taking the largest keeps an occupant from being
+    /// aged by a row behind.
     fn present(&mut self, number: u64, ts: u64) -> bool {
         match self.described.entry(number) {
             Entry::Occupied(mut e) => {
