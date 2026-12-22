@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
-### metriken-query (unreleased)
+### metriken-query 0.54.0
 
 - **Fixed:** `offset` and `@` on a selector were ignored, so `rate(c[1m]
   offset 30s)`, `rate(c[1m] @ 1700000000)` and `g offset 5m` gave the values
