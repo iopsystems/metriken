@@ -1775,13 +1775,23 @@ Readings of the rules where the text left a choice:
   Where the member chosen holds `t` only as the interval past its run's
   last row, a member with a result at `t` that holds `t` (for a range
   function, covers the window) and has a later row at or before `t`
-  answers instead. The latest row wins, then rows past `t` in the run
-  holding it (a rate interpolates to the next row), ties by rank, in raw
-  placement too and on the batched rate path. Inside overlapping runs the
-  rank rule stands. (2026-12-22: a record ending inside a dump of one
-  process answered `g`, `last_over_time` and `rate` there from the
-  record's last row, where one recording of the same rows reads the
-  dump's later row.)
+  answers instead. The latest row wins; for a range function only, at the
+  same row, a member whose run goes on past `t` wins (a rate interpolates
+  to the next row); ties by rank, in raw placement too and on the batched
+  rate path. A read of the value (a gauge, `timestamp`) takes only a later
+  row, so where members share their last row and disagree there, the
+  ranked member's value stands until another has a later row. Inside
+  overlapping runs the rank rule stands. (2026-12-22: a record ending
+  inside a dump of one process answered `g`, `last_over_time` and `rate`
+  there from the record's last row, where one recording of the same rows
+  reads the dump's later row.)
+  Open: for a range function, at a row two members share and where one's
+  run ends, the tiebreak picks the member whose run goes on even where its
+  value at that row conflicts with the ranked member's. With a dump's `g`
+  1000 above the record's at every shared row, `last_over_time(g[5s])`
+  at 10:06:01 to 10:06:04 reads the dump's 10:06:00 row (37360) where the
+  rank rule reads the record's (36360). Rank decides the conflict at the
+  row itself; the window past it follows the member that continues.
 - "At each epoch's `from_ts` a series has a counter reset" is implemented as
   a member boundary: no increase is taken across `from_ts`, so the counter's
   first value after a restart never enters a rate. The Prometheus reading

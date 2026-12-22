@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### metriken-query (unreleased)
+
+- **Fixed:** over a process group, a read within one interval after a
+  member's last row now takes another member's later row there. For a range
+  function, that member must hold the whole window, so a window that starts
+  before that member's first row is still read from the member that ended.
+  In metriken-query 0.42.0 through 0.54.0 for gauge reads, `rate`, `irate`,
+  `deriv`, `idelta` and `avg_over_time`, 0.51.0 through 0.54.0 for the other
+  `*_over_time` functions, and 0.54.0 for `delta`, `changes`, `resets` and
+  `predict_linear`.
+
 ### metriken-query 0.54.0
 
 - **Fixed:** `offset` and `@` on a selector were ignored, so `rate(c[1m]
@@ -75,21 +86,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the drop in its slope.
   `rate`, `irate` and `increase` still take a restart as a counter reset.
   In metriken-query 0.42.0 through 0.53.2 for `deriv`, `idelta` and
-  `avg_over_time`, and 0.51.0 through 0.53.2 for the other `*_over_time`
-  functions.
-
-- **Fixed:** over a process group whose members overlap, such as a record
-  and a hindsight dump of one process, a gauge read for an interval past
-  the end of one member's rows gave that member's last value even where
-  another member had a newer row. With rows every 5 s and a record ending
-  at 10:06:00, `g` at 10:06:05 gave the record's 10:06:00 value rather than
-  the dump's 10:06:05 row, and in raw mode the dump's 10:06:05 point was
-  missing; range functions there, such as `last_over_time(g[5s])` and
-  `rate`, read the record's window. A read within one interval after a
-  member's last row now takes another member's later row there, as one
-  recording of the same rows gives. This covers gauge reads and every
-  range function, on the grid and in raw mode. In metriken-query 0.42.0
-  through 0.53.2 for gauge reads, `rate`, `irate`, `deriv`, `idelta` and
   `avg_over_time`, and 0.51.0 through 0.53.2 for the other `*_over_time`
   functions.
 

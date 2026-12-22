@@ -28,6 +28,15 @@ pub fn take_union_rows_held_peak() -> usize {
     crate::batch_rate::UNION_ROWS_HELD_PEAK.with(|p| p.replace(0))
 }
 
+/// The most rows each member series' track in the union stages of the
+/// batched rate reads on this thread kept at once for the latest row at or
+/// before a grid point, summed over the tracks (and over the reads since
+/// the last call), reset to zero.
+#[doc(hidden)]
+pub fn take_union_recent_peak() -> usize {
+    crate::batch_rate::UNION_RECENT_PEAK.with(|p| p.replace(0))
+}
+
 /// The `rate` and `irate` calls on this thread that the batched rate path
 /// answered (since the last call), reset to zero.
 #[doc(hidden)]

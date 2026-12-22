@@ -3334,6 +3334,37 @@ fn range_functions_read_the_newest_rows_after_a_member_ends() {
                 "raw {query}: {a:?} against {b:?}"
             );
         }
+        // The counter's rate takes the batched path's union stage; a range
+        // ending at 10:06:01 to 10:06:04 has its last point where the
+        // record's run is held past its last row and the dump shares that
+        // row, settled as the stage finishes.
+        let batched = query.contains("rate(");
+        for end in rows(at(10, 6, 1), at(10, 6, 4), S)
+            .into_iter()
+            .chain([window.1])
+        {
+            let read = |reader: &ArchiveReader| {
+                metriken_query::fixtures::take_union_held_peak();
+                let got = range(reader, query, (window.0, end, 1.0), Path_::Batched);
+                (got, metriken_query::fixtures::take_union_held_peak())
+            };
+            let ((got, held), (want, _)) = (read(&union), read(&single));
+            if batched {
+                assert!(held > 0, "{query} to {end}: the group's batched scan");
+            }
+            assert_eq!(got.len(), 1, "{query}");
+            assert_eq!(got[0].points.len(), want[0].points.len(), "{query}");
+            for (a, b) in got[0].points.iter().zip(&want[0].points) {
+                assert!(
+                    a.0 == b.0 && close(a.1, b.1),
+                    "batched {query} to {}, at {}: {} against {}",
+                    (end - BASE) / S,
+                    (ns(a.0) - BASE) / S,
+                    a.1,
+                    b.1
+                );
+            }
+        }
         for t in rows(at(10, 5, 55), at(10, 6, 15), S) {
             let value = |reader: &ArchiveReader| {
                 let QueryResult::Vector { result, .. } =
@@ -3351,6 +3382,80 @@ fn range_functions_read_the_newest_rows_after_a_member_ends() {
                 (t - BASE) / S
             );
         }
+    }
+}
+
+/// `curved` with the gauge 1000 higher: a dump whose `g` disagrees with
+/// the record's at every row they share.
+fn curved_conflicting(ts: u64) -> Read {
+    let mut read = curved(ts);
+    read.gauges[0].1 += 1000;
+    read
+}
+
+/// Where the record (to 10:06:00) and the dump (from 10:04:00) disagree at
+/// every row they share, the record answers by rank at its last row, and a
+/// read of the value goes on giving that row until the dump has a later
+/// one: `g` at 10:06:00 to 10:06:04 is the record's 10:06:00 value, the
+/// dump's row first answering at 10:06:05. That the dump's run goes on past
+/// the shared row does not make its value there win. (A range function
+/// such as `last_over_time(g[5s])` still takes the dump's window there, as
+/// a rate must; the journal records it.)
+#[test]
+fn a_value_read_after_a_member_ends_takes_only_a_later_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let record = dir.path().join("record.dendro");
+    let buffer = dir.path().join("buffer.dendro");
+    for (path, rows, read) in [
+        (
+            &record,
+            rows(at(10, 0, 0), at(10, 6, 0), 5 * S),
+            curved as fn(u64) -> Read,
+        ),
+        (
+            &buffer,
+            rows(at(10, 4, 0), at(10, 10, 0), 5 * S),
+            curved_conflicting,
+        ),
+    ] {
+        write(
+            path,
+            &[spec(
+                &[("host", "a"), ("source", "rezolus")],
+                &[("e", at(10, 0, 0))],
+                rows,
+                read,
+            )],
+        );
+    }
+    let both = dir.path().join("both.dendro");
+    combine(&both, &[(&record, None), (&buffer, None)]);
+    let union = open(&both);
+    assert_eq!(union.read_groups().len(), 1);
+    // The record's value at its last row, and the dump's at its next.
+    let (held, next) = (36_360.0, 37_365.0);
+    {
+        let query = "g";
+        let want = |t: u64| if t < at(10, 6, 5) { held } else { next };
+        for t in rows(at(10, 6, 0), at(10, 6, 5), S) {
+            let QueryResult::Vector { result, .. } =
+                union.query(query, Some(t as f64 / 1e9)).unwrap()
+            else {
+                panic!("not a vector");
+            };
+            assert_eq!(result.len(), 1, "{query} at {t}");
+            assert_eq!(
+                result[0].value.1,
+                want(t),
+                "instant {query} at {}",
+                (t - BASE) / S
+            );
+        }
+        let got = one_series(&union, query, (at(10, 6, 0), at(10, 6, 5), 1.0));
+        for (t, v) in &got.points {
+            assert_eq!(*v, want(ns(*t)), "{query} at {}", (ns(*t) - BASE) / S);
+        }
+        assert_eq!(got.points.len(), 6, "{query}");
     }
 }
 

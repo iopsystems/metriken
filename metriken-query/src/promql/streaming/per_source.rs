@@ -11,7 +11,9 @@
 //! answers, ties going to the source with the earlier first row (Q16), then
 //! the lowest uuid and then catalog order; where none covers the window,
 //! the finest source holding rows there; where no source holds rows (S3's
-//! hole rule), nothing (S5). No value is a
+//! hole rule), nothing (S5); except within one interval after that
+//! source's last row, where a source with a later row answers (see
+//! [`combine`]). No value is a
 //! difference between rows of two sources, so a counter reset is always
 //! within one source's rows. A source holding several producer epochs is
 //! one member per epoch, so each epoch's first row starts a new run of rows
@@ -282,16 +284,28 @@ pub(crate) struct RowTrack {
     finished: bool,
     /// The smallest gap seen.
     smallest: u64,
-    /// The rows accepted from the latest one at or before the time last
-    /// forgotten before, for [`RowTrack::latest`].
+    /// The accepted rows from the latest at or before the last
+    /// `forget_before` time onward, of those up to each grid point only the
+    /// latest, for [`RowTrack::latest`].
     recent: VecDeque<u64>,
+    /// The grid `latest` is asked at: its first point and its step.
+    grid: (u64, u64),
+    /// The most rows `recent` held at once.
+    #[cfg(any(test, feature = "fixtures"))]
+    pub(crate) recent_peak: usize,
 }
 
 impl RowTrack {
     /// A track for rows of a member of `interval_ns`, with the rows read
     /// before (`before`) and after (`after`) its scan, each in increasing
-    /// time.
-    pub(crate) fn new(interval_ns: u64, before: Vec<u64>, after: Vec<u64>) -> Self {
+    /// time, asked for [`latest`](Self::latest) rows at the points of
+    /// `grid` (first point, step; a step of zero is one point).
+    pub(crate) fn new(
+        interval_ns: u64,
+        before: Vec<u64>,
+        after: Vec<u64>,
+        grid: (u64, u64),
+    ) -> Self {
         Self {
             interval_ns,
             before: before.into(),
@@ -304,6 +318,9 @@ impl RowTrack {
             finished: false,
             smallest: u64::MAX,
             recent: VecDeque::new(),
+            grid,
+            #[cfg(any(test, feature = "fixtures"))]
+            recent_peak: 0,
         }
     }
 
@@ -341,12 +358,39 @@ impl RowTrack {
             self.smallest = self.smallest.min(ts - last);
         }
         self.rows.push_back(ts);
+        // `latest` is asked only at grid points, so a row is kept only
+        // until a later one at or before the next grid point arrives: one
+        // row per grid point past the last one forgotten before.
+        if self
+            .recent
+            .back()
+            .is_some_and(|&r| ts <= self.next_point(r))
+        {
+            self.recent.pop_back();
+        }
         self.recent.push_back(ts);
+        #[cfg(any(test, feature = "fixtures"))]
+        {
+            self.recent_peak = self.recent_peak.max(self.recent.len());
+        }
         self.count += 1;
         if self.count == 1 {
             self.runs.push_back((ts, ts));
         }
         self.decide();
+    }
+
+    /// The first grid point at or after `t`; `u64::MAX` past the only
+    /// point of a grid with a step of zero.
+    fn next_point(&self, t: u64) -> u64 {
+        let (start, step) = self.grid;
+        if t <= start {
+            start
+        } else if step == 0 {
+            u64::MAX
+        } else {
+            start.saturating_add((t - start).div_ceil(step).saturating_mul(step))
+        }
     }
 
     fn row(&self, k: usize) -> u64 {
@@ -455,8 +499,8 @@ impl RowTrack {
         }
     }
 
-    /// The latest row at or before `t`, for a `t` that is
-    /// [`ready`](Self::ready) and not before the time last forgotten before.
+    /// The latest row at or before `t`, for a `t` that is a grid point,
+    /// [`ready`](Self::ready), and not before the last `forget_before` time.
     pub(crate) fn latest(&self, t: u64) -> Option<u64> {
         let i = self.recent.partition_point(|&r| r <= t);
         self.recent.get(i.checked_sub(1)?).copied()
@@ -586,12 +630,14 @@ impl MemberSeries {
 /// one chosen at its time.
 ///
 /// Rank decides which member answers, except within one interval after the
-/// chosen member's last row. There, another member with a point at `t` and a
-/// later row at or before `t` answers instead, as one recording of the same
-/// rows gives. The latest row wins, ties by rank. That member must hold `t`
-/// for a read of the value at `t` (`value_read`: a gauge or its sample
-/// times), and cover the window for a range function, so each window is
-/// still read whole from one member. Inside overlapping runs, rank decides.
+/// chosen member's last row. There, another member with a point at `t`
+/// answers if its latest row at or before `t` is later, or, for a range
+/// function, is the same row and its run continues past `t`, as one
+/// recording of the same rows gives. Remaining ties go by rank. That member
+/// must hold `t` for a read of the value at `t` (`value_read`: a gauge or
+/// its sample times), and cover the window for a range function, so each
+/// window is still read whole from one member. Inside overlapping runs,
+/// rank decides.
 pub(crate) fn combine(
     members: Vec<MemberSeries>,
     window: &dyn Fn(u64, u64) -> u64,
@@ -659,9 +705,11 @@ fn combine_series(
         };
         // Past the chosen member's last row, the member with a point at `t`
         // that holds `t` (a value read) or covers its window (a range
-        // function) and has the latest row at or before `t`, then rows past
-        // `t` in the run holding it (a rate interpolates to the next row);
-        // ties to the higher ranked.
+        // function) and has the latest row at or before `t` answers; for a
+        // range function, at the same row, one whose run goes on past `t`
+        // (a rate interpolates to the next row). A value read takes only a
+        // later row, so where members share a row and disagree, rank still
+        // decides. Ties to the higher ranked.
         let newer = |i: usize| -> usize {
             let Some(last) = members[i].1.ended_before(t) else {
                 return i;
@@ -678,7 +726,8 @@ fn combine_series(
                 let Some(row) = c.latest(k) else {
                     continue;
                 };
-                let key = (row, c.run_at(t).is_some_and(|(_, end)| end > t));
+                let continues = c.run_at(t).is_some_and(|(_, end)| end > t);
+                let key = (row, !value_read && continues);
                 if key > best.1 {
                     best = (j, key);
                 }
@@ -2907,10 +2956,10 @@ mod tests {
         );
     }
     /// A read past a member's last row takes another member's newer row at
-    /// `t`, or the same row with rows past `t`, not the held value; inside
-    /// the member's rows rank decides. For a range function the other
-    /// member must cover the window: over 15 s, the second member (from
-    /// 5 s) does not at 15 s, so the first answers.
+    /// `t`, not the held value, and a range function also the same row with
+    /// rows past `t`; inside the member's rows rank decides. For a range
+    /// function the other member must cover the window: over 15 s, the
+    /// second member (from 5 s) does not at 15 s, so the first answers.
     #[test]
     fn a_read_past_a_members_last_row_takes_a_newer_row() {
         let grid: Vec<u64> = (0..=20).map(|i| i * S).collect();
@@ -2935,10 +2984,12 @@ mod tests {
             let out = run(window, value_read);
             // Inside the first member's rows it answers; at 11 to 14 s both
             // last rows are 10 s and the second has rows past `t`, so it
-            // answers (a rate interpolates to its next row); at 15 s only
-            // the second has a newer row.
+            // answers a range function (a rate interpolates to its next
+            // row), while a read of the value keeps the first's by rank; at
+            // 15 s only the second has a newer row.
             assert_eq!(at(&out, 10), Some(10.0));
-            assert_eq!(at(&out, 14), Some(110.0));
+            let shared = if value_read { 10.0 } else { 110.0 };
+            assert_eq!(at(&out, 14), Some(shared), "{window} {value_read}");
             assert_eq!(at(&out, 15), Some(115.0), "{window} {value_read}");
             assert_eq!(at(&out, 20), Some(120.0));
         }
@@ -2986,12 +3037,13 @@ mod tests {
             let after: Vec<u64> = ts[b.max(a).saturating_sub(next(3) as usize)..].to_vec();
             let scanned: Vec<u64> = ts[a.saturating_sub(next(3) as usize)..b.max(a)].to_vec();
             let interval = [S / 4, S, 2 * S][next(3) as usize];
+            let latest = |t: u64| ts.iter().rev().find(|&&r| r <= t).copied();
             let want = Coverage {
                 runs: runs(&ts),
                 interval_ns: interval,
                 latest: Vec::new(),
             };
-            let mut track = RowTrack::new(interval, before, after);
+            let mut track = RowTrack::new(interval, before, after, (0, S / 2));
             let window = [0, S, 5 * S, 30 * S][next(4) as usize];
             let probe: Vec<u64> = (0..200).map(|i| i * S / 2).collect();
             let mut asked = 0;
@@ -3005,6 +3057,7 @@ mod tests {
                         want.covers(t, window),
                         "covers at {t}"
                     );
+                    assert_eq!(track.latest(t), latest(t), "latest at {t} of {ts:?}");
                     // As the stage does once it has answered `t`.
                     track.forget_before(t);
                     asked += 1;
@@ -3019,8 +3072,29 @@ mod tests {
                     want.covers(t, window),
                     "covers at {t}"
                 );
+                assert_eq!(track.latest(t), latest(t), "latest at {t} of {ts:?}");
                 track.forget_before(t);
             }
         }
+    }
+
+    /// A track not yet asked anything keeps, for `latest`, one row per grid
+    /// point its rows reach, not every row: 4800 rows a second against a
+    /// 60 s grid keep 80, and each grid point's latest row is still there.
+    #[test]
+    fn a_row_track_keeps_one_row_per_grid_point() {
+        const S: u64 = 1_000_000_000;
+        let mut track = RowTrack::new(S, Vec::new(), Vec::new(), (60 * S, 60 * S));
+        for k in 0..4800 {
+            track.push(k * S + S / 2);
+        }
+        track.finish();
+        // The latest row up to each grid point, the last one's ending at
+        // the last row.
+        assert_eq!(track.recent_peak, 80);
+        for g in 1..=80 {
+            assert_eq!(track.latest(g * 60 * S), Some((g * 60 - 1) * S + S / 2));
+        }
+        assert_eq!(track.latest(S / 4), None);
     }
 }

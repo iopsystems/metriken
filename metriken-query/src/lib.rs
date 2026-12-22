@@ -553,7 +553,9 @@ pub trait MetricsSource: Send + Sync {
     /// different `epoch` values are successive runs of the producer that do
     /// not overlap in time, and the counter restarts between them: add
     /// their increases. A PromQL query over a process group uses, at each
-    /// point, the finest member whose rows cover the function's window.
+    /// point, the finest member whose rows cover the function's window,
+    /// except within one interval after that member's last row, where a
+    /// member with a later row answers.
     ///
     /// `filter` matches as [`counter_labels_matching`](Self::counter_labels_matching)
     /// does. Unknown names return an empty vector. These return an error:
