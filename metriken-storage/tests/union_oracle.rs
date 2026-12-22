@@ -5,10 +5,12 @@
 //! test: rank by the metric's own table spacing, then the source's first
 //! row (Q16), then uuid (a source with none last), then catalog order; at
 //! each point the first source that has a point and whose rows cover the
-//! window, else the first that has a point
-//! and holds rows there, else none; for a gauge read, where that source's
-//! rows ended before the point (it holds it as the interval past its last
-//! row), the source with a point there whose latest row is later, if any. Deterministic cases where an earlier
+//! window, else the first that has a point and holds rows there, else
+//! none. Where that source's rows ended before the point (it holds it as
+//! the interval past its last row), the source with a point there that
+//! holds the point (a gauge read) or covers its window (a range function)
+//! and has a later latest row at or before it, then rows past it in its
+//! run, answers instead. Deterministic cases where an earlier
 //! version answered differently, and seeded random fixtures with holes,
 //! cadence changes, cadences from 250 ms to 15 s, a faster second table, a
 //! series absent for a while.
@@ -499,19 +501,25 @@ fn reference_within(
             let latest = |rows: &[u64]| rows.iter().copied().filter(|&r| r <= te).max();
             let newer = |i: usize| -> usize {
                 let m = &ms[i];
-                let ended = run(&m.1, m.2).map(|r| r.1).filter(|&last| last < te);
-                match ended {
-                    Some(last) if q.range.is_none() => {
-                        let mut best = (i, last);
-                        for (j, o) in ms.iter().enumerate() {
-                            if let Some(row) = latest(&o.3).filter(|&r| holds(&o) && r > best.1) {
-                                best = (j, row);
-                            }
-                        }
-                        best.0
+                let Some(last) = run(&m.1, m.2).map(|r| r.1).filter(|&last| last < te) else {
+                    return i;
+                };
+                let mut best = (i, (last, false));
+                for (j, o) in ms.iter().enumerate() {
+                    let answers = if q.range.is_some() {
+                        covers(&o)
+                    } else {
+                        holds(&o)
+                    };
+                    let Some(row) = latest(&o.3).filter(|_| answers) else {
+                        continue;
+                    };
+                    let key = (row, run(&o.1, o.2).is_some_and(|r| r.1 > te));
+                    if key > best.1 {
+                        best = (j, key);
                     }
-                    _ => i,
                 }
+                best.0
             };
             if let Some(m) = ms
                 .iter()

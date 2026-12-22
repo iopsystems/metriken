@@ -1772,6 +1772,16 @@ Readings of the rules where the text left a choice:
   holds `t` and has a result (the start of a recording, where no member
   covers a whole window); else nothing (S5). In raw placement the member is
   chosen the same way and only its own points are kept.
+  Where the member chosen holds `t` only as the interval past its run's
+  last row, a member with a result at `t` that holds `t` (for a range
+  function, covers the window) and has a later row at or before `t`
+  answers instead. The latest row wins, then rows past `t` in the run
+  holding it (a rate interpolates to the next row), ties by rank, in raw
+  placement too and on the batched rate path. Inside overlapping runs the
+  rank rule stands. (2026-12-22: a record ending inside a dump of one
+  process answered `g`, `last_over_time` and `rate` there from the
+  record's last row, where one recording of the same rows reads the
+  dump's later row.)
 - "At each epoch's `from_ts` a series has a counter reset" is implemented as
   a member boundary: no increase is taken across `from_ts`, so the counter's
   first value after a restart never enters a rate. The Prometheus reading

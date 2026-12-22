@@ -968,6 +968,16 @@ fn increase_across_a_restart_sums_each_epochs_part() {
 /// A record and a dump of one process (two sources of one producer epoch),
 /// for `increase`.
 fn record_and_dump(dir: &Path, record_rows: Vec<u64>, dump_rows: Vec<u64>) -> ArchiveReader {
+    record_and_dump_of(dir, record_rows, dump_rows, cycles)
+}
+
+/// [`record_and_dump`] with each row from `read`.
+fn record_and_dump_of(
+    dir: &Path,
+    record_rows: Vec<u64>,
+    dump_rows: Vec<u64>,
+    read: fn(u64) -> Read,
+) -> ArchiveReader {
     let record = dir.join("record.dendro");
     let one = |path: &Path, rows: Vec<u64>| {
         write(
@@ -976,7 +986,7 @@ fn record_and_dump(dir: &Path, record_rows: Vec<u64>, dump_rows: Vec<u64>) -> Ar
                 &[("host", "a"), ("source", "rezolus")],
                 &[("e", at(10, 0, 0))],
                 rows,
-                cycles,
+                read,
             )],
         )
     };
@@ -1021,10 +1031,10 @@ fn increase_over_a_record_and_a_dump_counts_the_whole_window() {
 /// rows end the dump answers, so over 10 s of the gauge `g` (the row's
 /// second, a row a second) every point from 10:08 to 10:15 has 11 rows:
 /// 10 changes, a `delta` of 10, no reset, and a line predicting 60 more a
-/// minute on. The exception is 10:10:01, which the record still answers
-/// (a run holds a member's window to one interval past its last row, S3),
-/// over its 10 rows: 9 changes, the same `delta` and line. The finest
-/// source alone (the record) would give no point after 10:10:10. Raw mode
+/// minute on. At 10:10:01, an interval past the record's last row, the dump
+/// covers the window and has a later row, so it answers, as one recording
+/// of the same rows does. The finest source alone (the record) would give
+/// no point after 10:10:10. Raw mode
 /// gives 10 changes at the rows raw `deriv` has points at (each member's
 /// own rows where it is the one chosen), which run to 10:15.
 #[test]
@@ -1038,10 +1048,7 @@ fn range_functions_over_a_record_and_a_dump_read_each_member() {
     let (from, to) = (at(10, 8, 0), at(10, 15, 0));
     let second = |t: u64| ((t - BASE) / S) as f64;
     for (query, want) in [
-        (
-            "changes(g[10s])",
-            (|s| if s == 36_601.0 { 9.0 } else { 10.0 }) as fn(f64) -> f64,
-        ),
+        ("changes(g[10s])", (|_| 10.0) as fn(f64) -> f64),
         ("delta(g[10s])", |_| 10.0),
         ("resets(g[10s])", |_| 0.0),
         ("resets(cpu_cycles[10s])", |_| 0.0),
@@ -3196,13 +3203,24 @@ fn a_single_beside_a_group_keeps_its_own_answers() {
     assert_eq!(b_sum.points, alone.points);
 }
 
+/// `cycles` with the counter's rate rising 2/s every second, so a window
+/// ending at a later row reads a different rate.
+fn curved(ts: u64) -> Read {
+    let s = (ts - BASE) / S;
+    let mut read = cycles(ts);
+    read.counters[0].1 += s * s;
+    read
+}
+
 /// A record from 10:00 to 10:06 and a dump from 10:04 to 10:10 of one
-/// process, each with a row every 5 s, and one recording of the same rows.
+/// process, each with a row every 5 s (`curved`), and one recording of the
+/// same rows.
 fn record_ending_inside_a_dump(dir: &Path) -> (ArchiveReader, ArchiveReader) {
-    let union = record_and_dump(
+    let union = record_and_dump_of(
         dir,
         rows(at(10, 0, 0), at(10, 6, 0), 5 * S),
         rows(at(10, 4, 0), at(10, 10, 0), 5 * S),
+        curved,
     );
     let single = dir.join("single.dendro");
     write(
@@ -3211,7 +3229,7 @@ fn record_ending_inside_a_dump(dir: &Path) -> (ArchiveReader, ArchiveReader) {
             &[("host", "a"), ("source", "rezolus")],
             &[("e", at(10, 0, 0))],
             rows(at(10, 0, 0), at(10, 10, 0), 5 * S),
-            cycles,
+            curved,
         )],
     );
     (union, open(&single))
@@ -3249,6 +3267,90 @@ fn a_gauge_reads_the_newest_row_after_a_member_ends() {
             "instant g at {}",
             (t - BASE) / S
         );
+    }
+}
+
+/// Past the record's last row (10:06:00), a range function reads the
+/// window from the dump, which covers it and has a later row, as one
+/// recording of the same rows does: `last_over_time(g[5s])` at 10:06:05 is
+/// the dump's 10:06:05 row, not the record's 10:06:00 one, and `rate` and
+/// the rest read the dump's window there. On the grid and in raw mode, as
+/// range and instant queries.
+#[test]
+fn range_functions_read_the_newest_rows_after_a_member_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let (union, single) = record_ending_inside_a_dump(dir.path());
+    let window = (at(10, 5, 0), at(10, 8, 0), 1.0);
+    let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.abs().max(1.0);
+    let raw = QueryOptions::with_rate_mode(metriken_query::RateMode::Raw);
+    for query in [
+        "last_over_time(g[5s])",
+        "max_over_time(g[5s])",
+        "changes(g[10s])",
+        "delta(g[10s])",
+        "rate(cpu_cycles[5s])",
+        "rate(cpu_cycles[10s])",
+        "irate(cpu_cycles[10s])",
+        "increase(cpu_cycles[10s])",
+        "sum(rate(cpu_cycles[10s]))",
+        "timestamp(g)",
+    ] {
+        let want = one_series(&single, query, window);
+        let got = one_series(&union, query, window);
+        assert_eq!(got.points.len(), want.points.len(), "{query}");
+        for (a, b) in got.points.iter().zip(&want.points) {
+            assert!(
+                a.0 == b.0 && close(a.1, b.1),
+                "{query} at {}: {} against {}",
+                (ns(a.0) - BASE) / S,
+                a.1,
+                b.1
+            );
+        }
+        let raw_points = |reader: &ArchiveReader| {
+            let got = from_matrix(
+                reader
+                    .query_range_opts(
+                        query,
+                        window.0 as f64 / 1e9,
+                        window.1 as f64 / 1e9,
+                        1.0,
+                        &raw,
+                    )
+                    .unwrap(),
+            );
+            assert_eq!(got.len(), 1, "{query}");
+            got[0].points.clone()
+        };
+        let (got, want) = (raw_points(&union), raw_points(&single));
+        assert_eq!(
+            got.len(),
+            want.len(),
+            "raw {query}: {got:?} against {want:?}"
+        );
+        for (a, b) in got.iter().zip(&want) {
+            assert!(
+                a.0 == b.0 && close(a.1, b.1),
+                "raw {query}: {a:?} against {b:?}"
+            );
+        }
+        for t in rows(at(10, 5, 55), at(10, 6, 15), S) {
+            let value = |reader: &ArchiveReader| {
+                let QueryResult::Vector { result, .. } =
+                    reader.query(query, Some(t as f64 / 1e9)).unwrap()
+                else {
+                    panic!("not a vector");
+                };
+                assert_eq!(result.len(), 1, "{query} at {t}");
+                result[0].value.1
+            };
+            let (a, b) = (value(&union), value(&single));
+            assert!(
+                close(a, b),
+                "instant {query} at {}: {a} against {b}",
+                (t - BASE) / S
+            );
+        }
     }
 }
 

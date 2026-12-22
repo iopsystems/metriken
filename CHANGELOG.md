@@ -84,9 +84,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   another member had a newer row. With rows every 5 s and a record ending
   at 10:06:00, `g` at 10:06:05 gave the record's 10:06:00 value rather than
   the dump's 10:06:05 row, and in raw mode the dump's 10:06:05 point was
-  missing. A gauge read now takes the newest row the group holds, as one
-  recording of the same rows gives. In metriken-query 0.42.0 through
-  0.53.2.
+  missing; range functions there, such as `last_over_time(g[5s])` and
+  `rate`, read the record's window. A read within one interval after a
+  member's last row now takes another member's later row there, as one
+  recording of the same rows gives. This covers gauge reads and every
+  range function, on the grid and in raw mode. In metriken-query 0.42.0
+  through 0.53.2 for gauge reads, `rate`, `irate`, `deriv`, `idelta` and
+  `avg_over_time`, and 0.51.0 through 0.53.2 for the other `*_over_time`
+  functions.
 
 ### metriken-query 0.53.2
 
