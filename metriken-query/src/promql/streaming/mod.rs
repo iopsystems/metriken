@@ -89,10 +89,11 @@ pub(crate) type Band = (f64, f64);
 /// that their own bands do not contain — see
 /// `docs/journal/2026-08-21-cross-table-uncertainty.md` in rezolus.
 ///
-/// Equality of the edges is the same-read test, and it is exact rather than a
-/// heuristic: an acquisition group is one read with one window, so two points
-/// carrying identical edges came from the same read and need no widening at
-/// all.
+/// Equality of the edges is the same-read test: an acquisition group is one
+/// read with one window, so two points carrying identical edges came from the
+/// same read and need no widening. A read restamped by `offset` or `@` onto
+/// another's times can carry the same edges as a different read; the band is
+/// then not widened, and widening over equal edges would not change it.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) struct RateEdges {
     /// Interpolated acquisition window at the range's left edge.

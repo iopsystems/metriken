@@ -16,10 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   several recordings applied `offset`. Each point now reads its window
   `offset` earlier, or later for a negative offset. With `@`, every point is
   the value at the `@` time less any offset. `@ start()` and `@ end()` are the
-  query's start and end, as asked, inside a subquery too. `absent` and
-  `absent_over_time` apply both modifiers. A subquery's own `offset` or `@`,
-  and a histogram function's selector, are still refused. In every released
-  metriken-query through 0.53.2.
+  query's start and end, not snapped to the step, inside a subquery too.
+  `absent` and `absent_over_time` apply both modifiers. A subquery's own
+  `offset` or `@`, and a histogram function's selector, are still refused.
+  In every released metriken-query through 0.53.2.
 
 - **Fixed:** `timestamp(g)` over a group of recordings gave each point's
   evaluation time. It now gives the time of the sample read, as over one

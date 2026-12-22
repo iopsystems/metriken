@@ -54,7 +54,7 @@
 //! * Parenthesised expressions are unwrapped.
 //! * `offset` and `@` on a selector, in a range function's argument or bare:
 //!   the leaf is read in a context moved to the times it reads and its
-//!   points stamped back ([`build_shifted`]).
+//!   points stamped at the query's times ([`build_shifted`]).
 
 use super::histogram::HistogramOps;
 use super::per_source::{self, MemberSeries, SourceGroups, Tap, Window};
@@ -2038,7 +2038,7 @@ impl DateField {
 /// Over a bare selector in grid mode that is the sample's time, which can
 /// precede the step; otherwise it is the point's own time, which is the
 /// step's (the time of a sample, in raw mode). A selector read per process
-/// group ([`SourceGroups`]) gives the point's time too. Over
+/// group ([`SourceGroups`]) gives its samples' times as well. Over
 /// `histogram_quantile` it is the time of the histogram row the quantile
 /// came from (1008.0 for an instant query at 1008.5 over rows on whole
 /// seconds).
@@ -3639,8 +3639,8 @@ where
 }
 
 /// [`build_vector_selector`], with each point's value the time in seconds
-/// of the sample behind it when `sample_times` (for `timestamp`). A selector
-/// read per process group ignores `sample_times` and gives its values.
+/// of the sample behind it when `sample_times` (for `timestamp`). Over a
+/// process group, `sample_times` reads each member as [`Leaf::SampleTimes`].
 fn build_vector_selector_with<'a, 'expr>(
     ctx: &Ctx<'a>,
     sel: &'expr parser::VectorSelector,
@@ -3781,7 +3781,7 @@ fn restamp(p: Point, t: u64) -> Point {
 }
 
 /// `leaf`, whose selector `sel` has an `offset` or an `@` ([`Shift`]), read
-/// in a context moved to the times it reads, its points stamped back at the
+/// in a context moved to the times it reads, its points stamped at the
 /// query's times ([`restamp`]). With `offset` alone, the range moves back
 /// by the offset and each point forward by it, as it streams. With `@`, the
 /// leaf is read as an instant query at the `@` time less the offset, and
