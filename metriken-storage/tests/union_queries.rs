@@ -3195,3 +3195,85 @@ fn a_single_beside_a_group_keeps_its_own_answers() {
         .unwrap();
     assert_eq!(b_sum.points, alone.points);
 }
+
+/// A record from 10:00 to 10:06 and a dump from 10:04 to 10:10 of one
+/// process, each with a row every 5 s, and one recording of the same rows.
+fn record_ending_inside_a_dump(dir: &Path) -> (ArchiveReader, ArchiveReader) {
+    let union = record_and_dump(
+        dir,
+        rows(at(10, 0, 0), at(10, 6, 0), 5 * S),
+        rows(at(10, 4, 0), at(10, 10, 0), 5 * S),
+    );
+    let single = dir.join("single.dendro");
+    write(
+        &single,
+        &[spec(
+            &[("host", "a"), ("source", "rezolus")],
+            &[("e", at(10, 0, 0))],
+            rows(at(10, 0, 0), at(10, 10, 0), 5 * S),
+            cycles,
+        )],
+    );
+    (union, open(&single))
+}
+
+/// Where a member's rows end inside another member's, a gauge read takes
+/// the newest row the group holds, as one recording of the same rows
+/// gives: past the record's last row (10:06:00) the dump's 10:06:05 row
+/// answers, not the record's held 10:06:00 value.
+#[test]
+fn a_gauge_reads_the_newest_row_after_a_member_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let (union, single) = record_ending_inside_a_dump(dir.path());
+    let window = (at(10, 5, 0), at(10, 8, 0), 1.0);
+    let want = one_series(&single, "g", window);
+    assert!(want
+        .points
+        .iter()
+        .any(|p| ns(p.0) == at(10, 6, 5) && p.1 == 36_365.0));
+    let got = one_series(&union, "g", window);
+    assert_eq!(got.points, want.points);
+    for t in rows(at(10, 5, 50), at(10, 6, 20), S) {
+        let value = |reader: &ArchiveReader| {
+            let QueryResult::Vector { result, .. } =
+                reader.query("g", Some(t as f64 / 1e9)).unwrap()
+            else {
+                panic!("not a vector");
+            };
+            assert_eq!(result.len(), 1, "at {t}");
+            result[0].value.1
+        };
+        assert_eq!(
+            value(&union),
+            value(&single),
+            "instant g at {}",
+            (t - BASE) / S
+        );
+    }
+}
+
+/// In raw mode a gauge's points fall at its rows: the dump's row at
+/// 10:06:05, an interval past the record's last, is a point, as it is in
+/// one recording of the same rows.
+#[test]
+fn a_raw_gauge_keeps_the_row_after_a_member_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let (union, single) = record_ending_inside_a_dump(dir.path());
+    let raw = QueryOptions::with_rate_mode(metriken_query::RateMode::Raw);
+    let points = |reader: &ArchiveReader| {
+        let got = from_matrix(
+            reader
+                .query_range_opts(
+                    "g",
+                    at(10, 5, 0) as f64 / 1e9,
+                    at(10, 8, 0) as f64 / 1e9,
+                    1.0,
+                    &raw,
+                )
+                .unwrap(),
+        );
+        assert_eq!(got.len(), 1);
+        got[0].points.clone()
+    };
+    assert_eq!(points(&union), points(&single));
+}

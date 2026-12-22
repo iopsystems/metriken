@@ -3965,6 +3965,7 @@ where
             evaluated,
             &window_ns,
             matches!(ctx.rate_mode, RateMode::Raw),
+            matches!(leaf, Leaf::Selector(_)),
         ));
     }
     let metric_name = match leaf {

@@ -216,6 +216,8 @@ pub(crate) enum Window {
 struct Coverage {
     runs: Vec<(u64, u64)>,
     interval_ns: u64,
+    /// The rows themselves, in time order, for [`Coverage::latest`].
+    rows: Vec<u64>,
 }
 
 impl Coverage {
@@ -236,6 +238,20 @@ impl Coverage {
     fn covers(&self, t: u64, window: u64) -> bool {
         self.run_at(t)
             .is_some_and(|(first, _)| t.checked_sub(window).is_some_and(|w| w >= first))
+    }
+
+    /// The last row of the run holding `t` when that row is before `t`:
+    /// `t` is in the interval a run is held past its last row.
+    fn ended_before(&self, t: u64) -> Option<u64> {
+        self.run_at(t)
+            .map(|(_, last)| last)
+            .filter(|&last| last < t)
+    }
+
+    /// The latest row at or before `t`.
+    fn latest(&self, t: u64) -> Option<u64> {
+        let i = self.rows.partition_point(|&r| r <= t);
+        self.rows.get(i.checked_sub(1)?).copied()
     }
 }
 
@@ -517,7 +533,14 @@ impl MemberSeries {
                 }
                 ts.dedup();
                 let runs = runs(&ts);
-                (labels, Coverage { runs, interval_ns })
+                (
+                    labels,
+                    Coverage {
+                        runs,
+                        interval_ns,
+                        rows: ts,
+                    },
+                )
             })
             .collect();
         Self {
@@ -532,11 +555,16 @@ impl MemberSeries {
 /// order, finest first. `window(t, interval_ns)` is the length of the window
 /// a point at `t` reads; `raw` selects raw placement, where each member's
 /// points fall at its own rows and a point is kept where its member is the
-/// one chosen at its time.
+/// one chosen at its time. `newest` is for a read of the value at `t` (a
+/// gauge selector): where the member chosen holds `t` only as the interval
+/// past its last row, a member with a later row at or before `t` answers
+/// instead, so a read takes the newest row the group holds, as one
+/// recording of the same rows gives.
 pub(crate) fn combine(
     members: Vec<MemberSeries>,
     window: &dyn Fn(u64, u64) -> u64,
     raw: bool,
+    newest: bool,
 ) -> Vec<(Labels, Vec<Point>)> {
     // Each series' points and coverage per member, in rank order, series in
     // the order they first appear.
@@ -552,6 +580,7 @@ pub(crate) fn combine(
             let coverage = coverage.remove(&labels).unwrap_or(Coverage {
                 runs: Vec::new(),
                 interval_ns,
+                rows: Vec::new(),
             });
             let entry = by_series.entry(labels.clone()).or_insert_with(|| {
                 order.push(labels.clone());
@@ -564,7 +593,7 @@ pub(crate) fn combine(
         .into_iter()
         .map(|labels| {
             let members = by_series.remove(&labels).expect("listed");
-            (labels, combine_series(members, window, raw))
+            (labels, combine_series(members, window, raw, newest))
         })
         .collect()
 }
@@ -573,6 +602,7 @@ fn combine_series(
     mut members: Vec<(Vec<Point>, Coverage)>,
     window: &dyn Fn(u64, u64) -> u64,
     raw: bool,
+    newest: bool,
 ) -> Vec<Point> {
     // Which member answers each point, by a merge over the members' points
     // in time order; then the answer is built, or, when one member answers
@@ -595,16 +625,35 @@ fn combine_series(
             let c = &members[i].1;
             c.covers(t, window(t, c.interval_ns))
         };
+        // Past the chosen member's last row, the member with the latest
+        // row after it, if any; ties to the higher ranked.
+        let newer = |i: usize| -> usize {
+            let Some(last) = members[i].1.ended_before(t).filter(|_| newest) else {
+                return i;
+            };
+            let mut best = (i, last);
+            for j in 0..n {
+                if at[j].is_none() || !holds(j) {
+                    continue;
+                }
+                if let Some(row) = members[j].1.latest(t).filter(|&r| r > best.1) {
+                    best = (j, row);
+                }
+            }
+            best.0
+        };
         let pick = if raw {
             // The member answering at `t`; its point, if it has one there.
             (0..n)
                 .find(|&i| covers(i))
                 .or_else(|| (0..n).find(|&i| holds(i)))
+                .map(newer)
                 .filter(|&i| at[i].is_some())
         } else {
             (0..n)
                 .find(|&i| at[i].is_some() && covers(i))
                 .or_else(|| (0..n).find(|&i| at[i].is_some() && holds(i)))
+                .map(newer)
         };
         if let Some(i) = pick {
             chosen.push((i, at[i].expect("has a point")));
@@ -2790,7 +2839,7 @@ mod tests {
             fine_rows,
             S / 10,
         );
-        let out = combine(vec![fine, coarse], &|_, _| 5 * S, false);
+        let out = combine(vec![fine, coarse], &|_, _| 5 * S, false, false);
         let values: Vec<(u64, f64)> = out[0].1.iter().map(|p| (p.t / S, p.v)).collect();
         for (t, v) in values {
             let want = if (25..=40).contains(&t) { 2.0 } else { 1.0 };
@@ -2806,7 +2855,7 @@ mod tests {
         let grid: Vec<u64> = (0..25).map(|i| i * S).collect();
         let a = member(grid.iter().map(|&t| pt(t, 1.0)).collect(), rows.clone(), S);
         let b = member(grid.iter().map(|&t| pt(t, 1.0)).collect(), rows, S);
-        let out = combine(vec![a, b], &|_, _| 0, false);
+        let out = combine(vec![a, b], &|_, _| 0, false, false);
         let times: Vec<u64> = out[0].1.iter().map(|p| p.t / S).collect();
         assert_eq!(
             times,
@@ -2814,6 +2863,40 @@ mod tests {
             "11 to 14 s are in the hole (one interval past the last row is held)"
         );
     }
+    /// A gauge read past a member's last row takes the newer row of
+    /// another member at `t`, not the held value; inside the member's rows,
+    /// and for reads other than a gauge's (`newest` false), rank decides.
+    #[test]
+    fn a_gauge_read_past_a_members_last_row_takes_a_newer_row() {
+        let grid: Vec<u64> = (0..=20).map(|i| i * S).collect();
+        let first_rows: Vec<u64> = (0..=10).step_by(5).map(|i| i * S).collect();
+        let second_rows: Vec<u64> = (5..=20).step_by(5).map(|i| i * S).collect();
+        // Each member's point at `t` holds its latest row's time.
+        let held = |rows: &[u64], t: u64| rows.iter().rev().find(|&&r| r <= t).copied();
+        let points = |rows: &[u64], v: f64| -> Vec<Point> {
+            grid.iter()
+                .filter_map(|&t| held(rows, t).filter(|&r| t - r <= 5 * S).map(|r| (t, r)))
+                .map(|(t, r)| pt(t, v + (r / S) as f64))
+                .collect()
+        };
+        let run = |newest: bool| -> Vec<(u64, f64)> {
+            let first = member(points(&first_rows, 0.0), first_rows.clone(), 5 * S);
+            let second = member(points(&second_rows, 100.0), second_rows.clone(), 5 * S);
+            let out = combine(vec![first, second], &|_, _| 5 * S, false, newest);
+            out[0].1.iter().map(|p| (p.t / S, p.v)).collect()
+        };
+        let at = |out: &[(u64, f64)], t: u64| out.iter().find(|p| p.0 == t).map(|p| p.1);
+        let out = run(true);
+        // Inside the first member's rows it answers; at 11 to 14 s both
+        // last rows are 10 s; at 15 s only the second has a newer row.
+        assert_eq!(at(&out, 10), Some(10.0));
+        assert_eq!(at(&out, 14), Some(10.0));
+        assert_eq!(at(&out, 15), Some(115.0));
+        assert_eq!(at(&out, 20), Some(120.0));
+        // Without `newest`, the first member's held value answers at 15 s.
+        assert_eq!(at(&run(false), 15), Some(10.0));
+    }
+
     /// The streaming track answers as the runs of all the rows do, at every
     /// time it calls ready, for rows with holes, cadence changes and
     /// duplicates, offered with rows before and after.
@@ -2856,6 +2939,7 @@ mod tests {
             let want = Coverage {
                 runs: runs(&ts),
                 interval_ns: interval,
+                rows: ts.clone(),
             };
             let mut track = RowTrack::new(interval, before, after);
             let window = [0, S, 5 * S, 30 * S][next(4) as usize];
