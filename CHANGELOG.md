@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### metriken-query (unreleased)
 
+- **Fixed:** `offset` and `@` on a selector were ignored, so `rate(c[1m]
+  offset 30s)`, `rate(c[1m] @ 1700000000)` and `g offset 5m` gave the values
+  without the modifier. This affected range, instant and display queries,
+  over one recording or a group. Only a grid `increase` over a group of
+  several recordings applied `offset`. Each point now reads its window
+  `offset` earlier, or later for a negative offset. With `@`, every point is
+  the value at the `@` time less any offset. `@ start()` and `@ end()` are the
+  query's start and end, not snapped to the step, inside a subquery too.
+  `absent` and `absent_over_time` apply both modifiers. A subquery's own
+  `offset` or `@`, and a histogram function's selector, are still refused.
+  In every released metriken-query through 0.53.2.
+
+- **Fixed:** `timestamp(g)` over a group of recordings gave each point's
+  evaluation time. It now gives the time of the sample read, as over one
+  recording, with or without `offset`. In metriken-query 0.53.0 through
+  0.53.2.
+
 - **Added:** PromQL's date functions `day_of_week`, `day_of_month`,
   `days_in_month`, `day_of_year`, `hour`, `minute`, `month` and `year`. Each
   takes an instant vector of Unix times in seconds and returns the UTC

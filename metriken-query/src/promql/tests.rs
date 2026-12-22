@@ -10290,3 +10290,253 @@ fn power_precedence_and_associativity() {
     let got = instant_fn_rows(engine.query("-2 ^ 2 + g", Some(1003.0)).unwrap()).unwrap();
     assert!(got.iter().any(|r| r.1 == 3.0), "{got:?}");
 }
+
+/// A counter `c` whose rate rises (`s²` at `1000 + s` seconds, so its rate
+/// over `[t - 10s, t]` is `2(t - 1000) - 10`), and a gauge `g` holding `s`,
+/// both every second from 1000 to 1100 s.
+fn create_rising_source() -> Memory {
+    let mut source = Memory::new(1000);
+    let timestamps = || (0u64..=100).map(|s| (1000 + s) * 1_000_000_000).collect();
+    source.add_counter(
+        "c",
+        Counter {
+            labels: Labels::default(),
+            timestamps: timestamps(),
+            values: (0u64..=100).map(|s| s * s).collect(),
+            windows: None,
+        },
+    );
+    source.add_gauge(
+        "g",
+        Gauge {
+            labels: Labels::default(),
+            timestamps: timestamps(),
+            values: (0i64..=100).collect(),
+            windows: None,
+        },
+    );
+    source
+}
+
+/// `offset` reads each point's window that far before (or, negative, after)
+/// its time, stamped at its time, on every leaf a selector reaches: the
+/// rate functions, `*_over_time`, a bare gauge and `timestamp` (the
+/// sample's own time, as Prometheus gives it).
+#[test]
+fn offset_shifts_the_window_each_point_reads() {
+    let engine = QueryEngine::new(Arc::new(create_rising_source()));
+    let range = |q: &str, opts: &QueryOptions| -> Vec<(f64, f64)> {
+        let got = get_matrix_values(
+            &engine
+                .query_range_opts(q, 1040.0, 1060.0, 5.0, opts)
+                .unwrap_or_else(|e| panic!("{q}: {e}")),
+        );
+        assert_eq!(got.len(), 1, "{q}: {got:?}");
+        got.into_iter().next().unwrap()
+    };
+    let grid = QueryOptions::default();
+    let per_series = QueryOptions::default().with_per_series_rates(true);
+    let times = [1040.0, 1045.0, 1050.0, 1055.0, 1060.0];
+    // (query, value at t) for each grid point.
+    type Want = fn(f64) -> f64;
+    let cases: [(&str, Want); 9] = [
+        ("rate(c[10s])", |t| 2.0 * (t - 1000.0) - 10.0),
+        ("rate(c[10s] offset 20s)", |t| 2.0 * (t - 1020.0) - 10.0),
+        ("rate(c[10s] offset -4s)", |t| 2.0 * (t - 996.0) - 10.0),
+        ("increase(c[10s] offset 20s)", |t| {
+            10.0 * (2.0 * (t - 1020.0) - 10.0)
+        }),
+        ("sum(rate(c[10s] offset 20s))", |t| {
+            2.0 * (t - 1020.0) - 10.0
+        }),
+        ("g offset 20s", |t| t - 1020.0),
+        ("max_over_time(g[10s] offset 20s)", |t| t - 1020.0),
+        ("timestamp(g offset 20s)", |t| t - 20.0),
+        ("abs(g offset -5s)", |t| t - 995.0),
+    ];
+    for (query, want) in cases {
+        for opts in [&grid, &per_series] {
+            let got = range(query, opts);
+            let expected: Vec<(f64, f64)> = times.iter().map(|&t| (t, want(t))).collect();
+            assert_eq!(got.len(), expected.len(), "{query}: {got:?}");
+            for (g, e) in got.iter().zip(&expected) {
+                assert!(
+                    (g.0 - e.0).abs() < 1e-9 && (g.1 - e.1).abs() < 1e-9,
+                    "{query}: {got:?}, want {expected:?}"
+                );
+            }
+        }
+    }
+    // An instant query too.
+    let QueryResult::Vector { result, .. } = engine
+        .query("rate(c[10s] offset 20s)", Some(1050.0))
+        .unwrap()
+    else {
+        panic!("not a vector");
+    };
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].value, (1050.0, 50.0));
+    // Raw: each point is at its sample's time plus the offset.
+    let raw = range(
+        "rate(c[1s] offset 20s)",
+        &QueryOptions::with_rate_mode(RateMode::Raw),
+    );
+    assert!(!raw.is_empty());
+    for (t, v) in raw {
+        assert!(
+            (v - (2.0 * (t - 1020.0) - 1.0)).abs() < 1e-9,
+            "raw at {t}: {v}"
+        );
+    }
+}
+
+/// `@` evaluates the leaf at one time, its value there at every point;
+/// `start()` and `end()` are the query's, and an `offset` beside it moves
+/// that time back.
+#[test]
+fn at_reads_every_point_at_one_time() {
+    let engine = QueryEngine::new(Arc::new(create_rising_source()));
+    for (query, want) in [
+        ("rate(c[10s] @ 1030)", 50.0),
+        ("rate(c[10s] @ 1030 offset 10s)", 30.0),
+        ("rate(c[10s] @ start())", 70.0),
+        ("rate(c[10s] @ end())", 110.0),
+        ("g @ 1030", 30.0),
+        ("sum(rate(c[10s] @ 1030))", 50.0),
+    ] {
+        let got = get_matrix_values(&engine.query_range(query, 1040.0, 1060.0, 5.0).unwrap());
+        assert_eq!(got.len(), 1, "{query}: {got:?}");
+        let times: Vec<f64> = got[0].iter().map(|p| p.0).collect();
+        assert_eq!(times, [1040.0, 1045.0, 1050.0, 1055.0, 1060.0], "{query}");
+        assert!(got[0].iter().all(|p| p.1 == want), "{query}: {got:?}");
+    }
+    // Nothing at the `@` time, no series.
+    let got = get_matrix_values(&engine.query_range("g @ 500", 1040.0, 1060.0, 5.0).unwrap());
+    assert!(got.is_empty(), "{got:?}");
+}
+
+/// `@ start()` and `@ end()` are the query's own start and end: the start
+/// as asked, not snapped to the step, inside a subquery as outside it (whose
+/// own range starts earlier), and in an instant query the time asked for,
+/// though a histogram function reads from a lookback before it.
+#[test]
+fn at_start_and_end_are_the_querys_own() {
+    let engine = QueryEngine::new(Arc::new(create_rising_source()));
+    for (query, (start, end), want) in [
+        (
+            "max_over_time((g @ start())[20s:5s])",
+            (1040.0, 1060.0),
+            40.0,
+        ),
+        ("min_over_time((g @ end())[20s:5s])", (1040.0, 1060.0), 60.0),
+        ("g @ start()", (1041.0, 1061.0), 41.0),
+        ("g @ end()", (1041.0, 1061.0), 61.0),
+    ] {
+        let got = get_matrix_values(
+            &engine
+                .query_range(query, start, end, 5.0)
+                .unwrap_or_else(|e| panic!("{query}: {e}")),
+        );
+        assert_eq!(got.len(), 1, "{query}: {got:?}");
+        assert_eq!(got[0].len(), 5, "{query}: {got:?}");
+        assert!(got[0].iter().all(|p| p.1 == want), "{query}: {got:?}");
+    }
+    let instant = |engine: &QueryEngine, query: &str| -> f64 {
+        let QueryResult::Vector { result, .. } = engine
+            .query(query, Some(1050.0))
+            .unwrap_or_else(|e| panic!("{query}: {e}"))
+        else {
+            panic!("{query}: not a vector");
+        };
+        assert_eq!(result.len(), 1, "{query}: {result:?}");
+        result[0].value.1
+    };
+    assert_eq!(instant(&engine, "g @ start()"), 50.0);
+    assert_eq!(instant(&engine, "g @ end()"), 50.0);
+    // An instant query over a histogram function is read as a range from a
+    // lookback before the time asked for, its end; no gauge combines with a
+    // histogram function's result, so that read is made here directly.
+    let opts = QueryOptions {
+        instant: true,
+        ..QueryOptions::default()
+    };
+    for query in ["g @ start()", "g @ end()"] {
+        let got = get_matrix_values(
+            &engine
+                .query_range_opts(query, 1047.0, 1050.0, 1.0, &opts)
+                .unwrap_or_else(|e| panic!("{query}: {e}")),
+        );
+        assert_eq!(got.len(), 1, "{query}: {got:?}");
+        assert!(got[0].iter().all(|p| p.1 == 50.0), "{query}: {got:?}");
+    }
+}
+
+/// A point read under `offset` or `@` keeps its acquisition edges relative
+/// to its time, so beside the same rate unshifted, read through the same
+/// windows, it keeps its band and is not taken as interpolated.
+#[test]
+fn a_shifted_rate_keeps_its_band() {
+    let mut source = Memory::new(1000);
+    let ts: Vec<u64> = (0u64..=100).map(|s| (1000 + s) * 1_000_000_000).collect();
+    source.add_counter(
+        "c",
+        Counter {
+            labels: Labels::default(),
+            windows: Some(ts.iter().map(|t| (t - 10_000_000, *t)).collect()),
+            timestamps: ts,
+            values: (0u64..=100).map(|s| s * s).collect(),
+        },
+    );
+    let engine = QueryEngine::new(Arc::new(source));
+    for query in [
+        "rate(c[10s]) - rate(c[10s] offset 20s)",
+        "rate(c[10s]) - rate(c[10s] offset -4s)",
+        "rate(c[10s]) - rate(c[10s] @ 1030)",
+    ] {
+        for opts in [
+            QueryOptions::default(),
+            QueryOptions::default().with_per_series_rates(true),
+        ] {
+            let QueryResult::Matrix { result, .. } = engine
+                .query_range_opts(query, 1040.0, 1060.0, 5.0, &opts)
+                .unwrap_or_else(|e| panic!("{query}: {e}"))
+            else {
+                panic!("{query}: not a matrix");
+            };
+            assert_eq!(result.len(), 1, "{query}: {result:?}");
+            let m = &result[0];
+            assert_eq!(m.values.len(), 5, "{query}: {m:?}");
+            assert!(m.interpolated.is_none(), "{query}: {m:?}");
+            let bands = m.bands.as_ref().unwrap_or_else(|| panic!("{query}: {m:?}"));
+            assert!(bands.iter().all(Option::is_some), "{query}: {m:?}");
+        }
+    }
+}
+
+/// `absent` and `absent_over_time` read their argument at the shifted
+/// times: `g` holds samples from 1000 s, so read 70 s back from 1040–1060 s,
+/// or at 900 s, it is absent at every point, and read 30 s back, or at
+/// 1050 s, at none.
+#[test]
+fn absent_reads_the_shifted_window() {
+    let engine = QueryEngine::new(Arc::new(create_rising_source()));
+    for (query, want) in [
+        ("absent(g offset 70s)", 5),
+        ("absent(g offset 30s)", 0),
+        ("absent(g @ 900)", 5),
+        ("absent(g @ 1050)", 0),
+        ("absent_over_time(g[5s] offset 70s)", 5),
+        ("absent_over_time(g[5s] offset 30s)", 0),
+        ("absent_over_time(g[5s] @ 900)", 5),
+        ("absent_over_time(g[5s] @ 1050)", 0),
+    ] {
+        let got = get_matrix_values(
+            &engine
+                .query_range(query, 1040.0, 1060.0, 5.0)
+                .unwrap_or_else(|e| panic!("{query}: {e}")),
+        );
+        let points: usize = got.iter().map(Vec::len).sum();
+        assert_eq!(points, want, "{query}: {got:?}");
+        assert!(got.iter().flatten().all(|p| p.1 == 1.0), "{query}: {got:?}");
+    }
+}
