@@ -6,7 +6,9 @@
 //! row (Q16), then uuid (a source with none last), then catalog order; at
 //! each point the first source that has a point and whose rows cover the
 //! window, else the first that has a point
-//! and holds rows there, else none. Deterministic cases where an earlier
+//! and holds rows there, else none; for a gauge read, where that source's
+//! rows ended before the point (it holds it as the interval past its last
+//! row), the source with a point there whose latest row is later, if any. Deterministic cases where an earlier
 //! version answered differently, and seeded random fixtures with holes,
 //! cadence changes, cadences from 250 ms to 15 s, a faster second table, a
 //! series absent for a while.
@@ -363,8 +365,8 @@ fn reference(
 }
 
 /// One member as the oracle combines it: its points of one series, the
-/// runs of that series' rows, and its interval.
-type Combined<'a> = (&'a Vec<(u64, f64)>, Vec<(u64, u64)>, u64);
+/// runs of that series' rows, its interval, and the rows.
+type Combined<'a> = (&'a Vec<(u64, f64)>, Vec<(u64, u64)>, u64, Vec<u64>);
 
 /// The oracle's answer for `q` over `srcs` in `w`, on the per-series path
 /// when `ps`; `union` supplies the sources' uuids, catalog indices and
@@ -467,13 +469,14 @@ fn reference_within(
             .filter_map(|m| {
                 m.points.get(&l).map(|p| {
                     let (lo, hi) = read_span(q, w, m.iv);
-                    (p, runs(&bounded(&m.rows[cpu], lo, hi, m.iv, reach)), m.iv)
+                    let rows = bounded(&m.rows[cpu], lo, hi, m.iv, reach);
+                    (p, runs(&rows), m.iv, rows)
                 })
             })
             .collect();
         let times: BTreeSet<u64> = ms
             .iter()
-            .flat_map(|(p, _, _)| p.iter().map(|x| x.0))
+            .flat_map(|(p, _, _, _)| p.iter().map(|x| x.0))
             .collect();
         let mut pts = vec![];
         for t in times {
@@ -487,16 +490,35 @@ fn reference_within(
                 Some(_) => step_ns,
                 None => step_ns.max(iv),
             };
-            let covers = |(p, rs, iv): &&Combined<'_>| {
+            let covers = |(p, rs, iv, _): &&Combined<'_>| {
                 at(p).is_some()
                     && run(rs, *iv)
                         .is_some_and(|r| te.checked_sub(win(*iv)).is_some_and(|s| s >= r.0))
             };
-            let holds = |(p, rs, iv): &&Combined<'_>| at(p).is_some() && run(rs, *iv).is_some();
+            let holds = |(p, rs, iv, _): &&Combined<'_>| at(p).is_some() && run(rs, *iv).is_some();
+            let latest = |rows: &[u64]| rows.iter().copied().filter(|&r| r <= te).max();
+            let newer = |i: usize| -> usize {
+                let m = &ms[i];
+                let ended = run(&m.1, m.2).map(|r| r.1).filter(|&last| last < te);
+                match ended {
+                    Some(last) if q.range.is_none() => {
+                        let mut best = (i, last);
+                        for (j, o) in ms.iter().enumerate() {
+                            if let Some(row) = latest(&o.3).filter(|&r| holds(&o) && r > best.1) {
+                                best = (j, row);
+                            }
+                        }
+                        best.0
+                    }
+                    _ => i,
+                }
+            };
             if let Some(m) = ms
                 .iter()
-                .find(|m| covers(m))
-                .or_else(|| ms.iter().find(|m| holds(m)))
+                .position(|m| covers(&m))
+                .or_else(|| ms.iter().position(|m| holds(&m)))
+                .map(newer)
+                .map(|i| &ms[i])
             {
                 pts.push((t, at(m.0).unwrap()));
             }
