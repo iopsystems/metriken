@@ -15,8 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before that member's first row is still read from the member that ended.
   In metriken-query 0.42.0 through 0.54.0 for gauge reads, `rate`, `irate`,
   `deriv`, `idelta` and `avg_over_time`, 0.51.0 through 0.54.0 for the other
-  `*_over_time` functions, and 0.54.0 for `delta`, `changes`, `resets` and
-  `predict_linear`.
+  `*_over_time` functions, and 0.54.0 for `timestamp`, `delta`, `changes`,
+  `resets` and `predict_linear`.
 
 ### metriken-query 0.54.0
 

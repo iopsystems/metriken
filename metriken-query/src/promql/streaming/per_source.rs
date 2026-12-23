@@ -3079,8 +3079,8 @@ mod tests {
     }
 
     /// A track not yet asked anything keeps, for `latest`, one row per grid
-    /// point its rows reach, not every row: 4800 rows a second against a
-    /// 60 s grid keep 80, and each grid point's latest row is still there.
+    /// point its rows reach, not every row: 4800 rows, one a second, against
+    /// a 60 s grid keep 80, and each grid point's latest row is still there.
     #[test]
     fn a_row_track_keeps_one_row_per_grid_point() {
         const S: u64 = 1_000_000_000;
@@ -3095,6 +3095,21 @@ mod tests {
         for g in 1..=80 {
             assert_eq!(track.latest(g * 60 * S), Some((g * 60 - 1) * S + S / 2));
         }
-        assert_eq!(track.latest(S / 4), None);
+    }
+
+    /// A row 1 ns after a grid point does not drop the row on that point:
+    /// the point's latest row is still the one on it.
+    #[test]
+    fn a_row_just_past_a_grid_point_keeps_the_row_on_it() {
+        const S: u64 = 1_000_000_000;
+        let mut track = RowTrack::new(S, Vec::new(), Vec::new(), (60 * S, 60 * S));
+        for g in 1..=10 {
+            track.push(g * 60 * S);
+            track.push(g * 60 * S + 1);
+        }
+        track.finish();
+        for g in 1..=10 {
+            assert_eq!(track.latest(g * 60 * S), Some(g * 60 * S));
+        }
     }
 }

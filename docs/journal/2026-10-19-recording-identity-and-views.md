@@ -1790,8 +1790,8 @@ Readings of the rules where the text left a choice:
   value at that row conflicts with the ranked member's. With a dump's `g`
   1000 above the record's at every shared row, `last_over_time(g[5s])`
   at 10:06:01 to 10:06:04 reads the dump's 10:06:00 row (37360) where the
-  rank rule reads the record's (36360). Rank decides the conflict at the
-  row itself; the window past it follows the member that continues.
+  rank rule reads the record's (36360). At 10:06:00 the record answers by
+  rank; from 10:06:01 the dump answers because its run continues.
 - "At each epoch's `from_ts` a series has a counter reset" is implemented as
   a member boundary: no increase is taken across `from_ts`, so the counter's
   first value after a restart never enters a rate. The Prometheus reading

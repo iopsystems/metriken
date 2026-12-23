@@ -482,8 +482,8 @@ impl UnionStage<'_> {
             // `t` that covers its window and has the latest row at or before
             // `t`, then rows past `t` in the run holding it, answers, as
             // `per_source::combine` decides for a range function (this stage
-            // reads only `rate` and `irate`, never a value); ties to the
-            // higher ranked.
+            // reads only `rate`, `irate` and, over groups of one member,
+            // `increase`; never a value); ties to the higher ranked.
             let newer = |k: usize| -> usize {
                 let Some((_, last)) = track(k).run_at(t).filter(|&(_, last)| last < t) else {
                     return k;
