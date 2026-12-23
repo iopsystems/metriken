@@ -18,7 +18,9 @@ use dendro::archive::ArchiveMut;
 use dendro::rewrite::CopySpec;
 use dendro::seal::SealPolicy;
 use metriken_exposition::{Counter, Snapshot, SnapshotV2};
-use metriken_query::fixtures::{take_union_held_peak, take_union_rows_held_peak};
+use metriken_query::fixtures::{
+    take_union_held_peak, take_union_recent_peak, take_union_rows_held_peak,
+};
 use metriken_query::{DisplayOptions, DisplayResult, MetricsSource, QueryOptions, QueryResult};
 use metriken_storage::{ArchiveReader, ArchiveWriter, BufferPool, DendroCatalog, WriterConfig};
 
@@ -430,5 +432,59 @@ fn comparing_sources_holds_rows_a_chunk_apart() {
                 rows_bound()
             );
         }
+    }
+}
+
+/// The rows a stage's track keeps for the latest row at or before a grid
+/// point (`RowTrack::latest`): one per grid point it may still be asked
+/// at, so at a 60 s step over 1 s rows a track waiting on another member
+/// keeps about a sixtieth of the rows it is pushed, bounded by the points
+/// the stage holds. A recording beside a dump of a part of it, read with
+/// `rate(c[1m])` at a 60 s step.
+#[test]
+fn a_track_keeps_one_row_per_held_grid_point() {
+    let dir = tempfile::tempdir().unwrap();
+    let whole = dir.path().join("whole.dendro");
+    write(&whole, &[ROWS]);
+    let one = open(&whole);
+    for (name, range) in [
+        ("first 40 min", (BASE, BASE + 2400 * S)),
+        ("last 40 min", (BASE + (ROWS - 2400) * S, BASE + ROWS * S)),
+        ("middle 20 min", (BASE + 1000 * S, BASE + 2200 * S)),
+    ] {
+        let both = dir.path().join(format!("both-{}.dendro", range.0));
+        combine(&both, &[(&whole, None), (&whole, Some(range))]);
+        let two = open(&both);
+        let query = "rate(c[1m])";
+        let read = |reader: &ArchiveReader| {
+            let result = reader.query_range(query, WHOLE.0, WHOLE.1, 60.0).unwrap();
+            let QueryResult::Matrix { result, .. } = result else {
+                panic!("{query}: not a matrix");
+            };
+            sorted(
+                result
+                    .into_iter()
+                    .map(|m| (m.metric.into_iter().collect(), m.values))
+                    .collect(),
+            )
+        };
+        let want = read(&one);
+        take_union_held_peak();
+        take_union_recent_peak();
+        let got = read(&two);
+        let held = take_union_held_peak();
+        let recent = take_union_recent_peak();
+        assert_close(query, &got, &want);
+        eprintln!("{name}: points held {held}, rows kept by the tracks {recent}");
+        assert!(held > 0, "{name}: no union stage held a point");
+        // A track keeps a row per grid point its member's points are held
+        // at, and a few on either side: measured 136, 561 and 374 rows
+        // against 59, 493 and 306 points. Every row kept to the end, as
+        // before the bound, was 4930, 31110 and 20740.
+        let tracks = 2 * (N as usize + 1);
+        assert!(
+            recent <= held + 4 * tracks,
+            "{name}: the tracks kept {recent} rows against {held} points"
+        );
     }
 }

@@ -477,9 +477,36 @@ impl UnionStage<'_> {
                 let m = unit.members[k];
                 self.tracks[m].as_ref().expect("combined").holds(t)
             };
+            let track = |k: usize| self.tracks[unit.members[k]].as_ref().expect("combined");
+            // Past the chosen member's last row, the member with a point at
+            // `t` that covers its window and has the latest row at or before
+            // `t`, then rows past `t` in the run holding it, answers, as
+            // `per_source::combine` decides for a range function (this stage
+            // reads only `rate`, `irate` and, over groups of one member,
+            // `increase`; never a value); ties to the higher ranked.
+            let newer = |k: usize| -> usize {
+                let Some((_, last)) = track(k).run_at(t).filter(|&(_, last)| last < t) else {
+                    return k;
+                };
+                let mut best = (k, (last, false));
+                for j in 0..n {
+                    if at(j).is_none() || !covers(j) {
+                        continue;
+                    }
+                    let Some(row) = track(j).latest(t) else {
+                        continue;
+                    };
+                    let key = (row, track(j).run_at(t).is_some_and(|(_, end)| end > t));
+                    if key > best.1 {
+                        best = (j, key);
+                    }
+                }
+                best.0
+            };
             let pick = (0..n)
                 .find(|&k| at(k).is_some() && covers(k))
                 .or_else(|| (0..n).find(|&k| at(k).is_some() && holds(k)))
+                .map(newer)
                 .and_then(|k| at(k).copied());
             let _dropped = self.units[u].drop_first(index);
             #[cfg(any(test, feature = "fixtures"))]
@@ -550,6 +577,15 @@ thread_local! {
 
 #[cfg(any(test, feature = "fixtures"))]
 thread_local! {
+    /// The most rows each track of each union stage dropped on this thread
+    /// kept at once for the latest row at or before a grid point, summed
+    /// over the tracks and stages.
+    pub(crate) static UNION_RECENT_PEAK: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "fixtures"))]
+thread_local! {
     /// Batched reads on this thread that gave up because a series ended as
     /// silent was pushed a sample or a row afterwards.
     pub(crate) static BATCH_ABANDONED: std::cell::Cell<usize> =
@@ -560,6 +596,8 @@ thread_local! {
 impl Drop for UnionStage<'_> {
     fn drop(&mut self) {
         UNION_HELD_PEAK.with(|p| p.set(p.get() + self.held.1));
+        let recent: usize = self.tracks.iter().flatten().map(|t| t.recent_peak).sum();
+        UNION_RECENT_PEAK.with(|p| p.set(p.get() + recent));
         if let Some(c) = &self.compare {
             UNION_ROWS_HELD_PEAK.with(|p| p.set(p.get() + c.held.1));
         }
@@ -1642,6 +1680,7 @@ pub(crate) fn grid_rates(
                             m.interval_ns,
                             m.before.clone(),
                             m.after.clone(),
+                            (grid.start_ns, grid.step_ns),
                         )
                     }));
                     ranked.push((ul, m.rank, slocal[s] as usize));

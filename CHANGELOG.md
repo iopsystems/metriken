@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### metriken-query (unreleased)
+
+- **Fixed:** over a process group, a read within one interval after a
+  member's last row now takes another member's later row there. For a range
+  function, that member must hold the whole window, so a window that starts
+  before that member's first row is still read from the member that ended.
+  In metriken-query 0.42.0 through 0.54.0 for gauge reads, `rate`, `irate`,
+  `deriv`, `idelta` and `avg_over_time`, 0.51.0 through 0.54.0 for the other
+  `*_over_time` functions, and 0.54.0 for `timestamp`, `delta`, `changes`,
+  `resets` and `predict_linear`.
+
 ### metriken-query 0.54.0
 
 - **Fixed:** `offset` and `@` on a selector were ignored, so `rate(c[1m]
