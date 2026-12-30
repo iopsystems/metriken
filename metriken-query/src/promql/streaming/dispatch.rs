@@ -2551,6 +2551,7 @@ fn classify(source: &dyn DataSource, expr: &Expr, outer: &str) -> Result<InnerKi
             }
             let op = bin.op.to_string();
             let what = match &bin.modifier {
+                _ if SetOp::from_token(&bin.op).is_some() => op.clone(),
                 Some(m) if m.return_bool => format!("{op} bool"),
                 Some(m) if m.matching.is_some() => format!("{op} with on or ignoring"),
                 Some(m) if !matches!(m.card, parser::VectorMatchCardinality::OneToOne) => {
@@ -2558,7 +2559,11 @@ fn classify(source: &dyn DataSource, expr: &Expr, outer: &str) -> Result<InnerKi
                 }
                 _ => op.clone(),
             };
-            let plain = what == op;
+            let plain = what == op
+                && bin
+                    .modifier
+                    .as_ref()
+                    .is_none_or(|m| !m.return_bool && m.matching.is_none());
             let accepted = plain
                 && match op.as_str() {
                     "+" => (l, r) == (Adjusted, Adjusted),
