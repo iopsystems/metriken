@@ -5424,3 +5424,93 @@ fn a_sum_of_counters_in_a_subquery_reads_each_ones_increase_so_far() {
         }
     }
 }
+
+/// Copies of one process (one producer epoch) inside a subquery count
+/// once. A record at 500 ms with no rows from 10:02 to 10:03:30, and a copy
+/// at 1 s from 10:00:30 to 10:00:50 and from 10:02:01: across the second
+/// from the record's 10:02 to the copy's 10:02:01, where each one's rows
+/// are further apart than the range, the copy takes over from the record's
+/// value, so `increase(sum(cpu_cycles)[2m:5s])` over windows that span the
+/// record's hole is what a record without the hole gives. And a recorder
+/// at 100 ms beside one at 1 s, over a counter that adds 1000 at 0.9 s past
+/// each second: the finer answers, so `irate` of a subquery at 100 ms
+/// reads the step (500 between two inner points, 5000 a second), not the
+/// coarse recorder's line between its rows (1000 a second).
+#[test]
+fn copies_of_one_process_in_a_subquery_count_once_and_the_finer_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let record = |hole: bool| {
+        let rows = rows(at(10, 0, 0), at(10, 5, 0), 500 * MS)
+            .into_iter()
+            .filter(|t| !hole || !(at(10, 2, 0) + MS..at(10, 3, 30)).contains(t))
+            .collect();
+        spec(&[("host", "a")], &[("e", at(10, 0, 0))], rows, cycles)
+    };
+    let copy_rows: Vec<u64> = rows(at(10, 0, 30), at(10, 0, 50), S)
+        .into_iter()
+        .chain(rows(at(10, 2, 1), at(10, 5, 0), S))
+        .collect();
+    let path = dir.path().join("handover.dendro");
+    write(
+        &path,
+        &[
+            record(true),
+            spec(&[("host", "a")], &[("e", at(10, 0, 0))], copy_rows, cycles),
+        ],
+    );
+    let whole = dir.path().join("whole.dendro");
+    write(&whole, &[record(false)]);
+    let query = "increase(sum(cpu_cycles)[2m:5s])";
+    let window = (at(10, 3, 30), at(10, 3, 55), 5.0);
+    let got = one_series(&open(&path), query, window);
+    let want = one_series(&open(&whole), query, window);
+    assert_eq!(got.points.len(), 6);
+    assert_eq!(want.points.len(), 6);
+    for (&(t, v), &(_, w)) in got.points.iter().zip(&want.points) {
+        assert!(
+            (v - w).abs() < 1e-6,
+            "handover: at {}: {v} against {w}",
+            t - BASE as f64 / 1e9
+        );
+    }
+
+    let path = dir.path().join("two.dendro");
+    let read = |window: u64| {
+        move |ts: u64| Read {
+            counters: vec![("cpu_cycles", 1000 * ((ts - BASE + 100 * MS) / S))],
+            gauges: Vec::new(),
+            histograms: Vec::new(),
+            window,
+        }
+    };
+    write(
+        &path,
+        &[
+            spec(
+                &[("host", "a")],
+                &[("e", at(10, 0, 0))],
+                rows(at(10, 0, 0), at(10, 4, 0), S),
+                read(10 * MS),
+            ),
+            spec(
+                &[("host", "a")],
+                &[("e", at(10, 0, 0))],
+                rows(at(10, 1, 0) + 550 * MS, at(10, 2, 0), 100 * MS),
+                read(MS),
+            ),
+        ],
+    );
+    let s = one_series(
+        &open(&path),
+        "irate(sum(cpu_cycles)[2s:100ms])",
+        (at(10, 1, 10), at(10, 1, 50), 1.0),
+    );
+    assert_eq!(s.points.len(), 41);
+    for &(t, v) in &s.points {
+        assert!(
+            (v - 5000.0).abs() < 1e-6,
+            "finer: at {}: {v}",
+            t - BASE as f64 / 1e9
+        );
+    }
+}
