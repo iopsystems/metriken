@@ -114,8 +114,12 @@ test('(d) a linear-axis percentile chart builds the same option as before the ch
     // fixtures/linear_percentile_options.json was written by running the
     // pre-change scatter.js on the same inputs (support/percentile_option.mjs).
     const fixture = JSON.parse(readFileSync(new URL('./fixtures/linear_percentile_options.json', import.meta.url)));
-    const band = serialise(capturedOption(configureScatterChart, support.linearBand()).option);
-    const scatter = serialise(capturedOption(configureScatterChart, support.linearScatter()).option);
+    // useUTC, the host's time zone, was added to every option after the
+    // fixture was written; without a host it is false, ECharts' default.
+    const { useUTC: bandUTC, ...band } = serialise(capturedOption(configureScatterChart, support.linearBand()).option);
+    const { useUTC: scatterUTC, ...scatter } = serialise(capturedOption(configureScatterChart, support.linearScatter()).option);
+    assert.equal(bandUTC, false);
+    assert.equal(scatterUTC, false);
     assert.deepEqual(band, fixture.band);
     assert.deepEqual(scatter, fixture.scatter);
     assert.equal(band.yAxis.min, null);

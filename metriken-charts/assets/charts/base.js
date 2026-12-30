@@ -6,7 +6,7 @@ import { formatDateTime } from './util/utils.js';
 import { COLORS, CHART_PALETTE } from './util/colormap.js';
 import { FONTS } from './util/fonts.js';
 import { escapeHtml } from './util/html.js';
-import { chartHost } from './host.js';
+import { chartHost, timeZone } from './host.js';
 
 export function isDarkTheme() {
     return typeof document !== 'undefined'
@@ -534,6 +534,10 @@ export function withTimeRange(option, spec, interval) {
 export function applyChartOption(chart, option) {
     chart.domNode.classList.remove('no-data');
     option = withTimeRange(option, chart.spec, chart.interval);
+    // The time axis labels its ticks in the host's zone (host.js
+    // getTimeZone). Every chart style sets its option here, and the
+    // partial setOption calls elsewhere merge over it, keeping it.
+    option = { ...option, useUTC: timeZone() === 'utc' };
     // Zoom drill-down refine: while a drill-down refetch is in flight
     // (chartsState._zoomRefine), swap in the refetched window's data via a MERGE
     // update so the echart isn't torn down and rebuilt — the chart sharpens in
