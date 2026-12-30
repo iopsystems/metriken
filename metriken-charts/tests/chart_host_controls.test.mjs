@@ -234,6 +234,7 @@ test('a chart whose spec gains or drops its total query is configured again over
     chart.chartsState = { zoomLevel: null };
     chart.echart = { dispatchAction() {} };
     chart._themeVersion = chartHost().getThemeVersion();
+    chart._timeZone = 'local';
     const opts = { title: 'cpu', format: {} };
     const data = () => [[1, 2, 3], [4, 5, 6]];
     chart.spec = { opts, data: data(), promql_query_total: 'sum(cpu)' };

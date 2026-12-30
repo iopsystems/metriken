@@ -21,7 +21,7 @@ import globalColorMapper, { COLORS } from './util/colormap.js';
 import { resolveStyle, resolvedStyle } from './metric_types.js';
 import { buildMarkLine, buildRangeSpans, formatDuration, isRangeEvent } from './event_markers.js';
 import { buildFreezeFooterContent, defaultYAxisBounds, minSpanBounds, timeRangeMs } from './base.js';
-import { chartHost } from './host.js';
+import { chartHost, timeZone } from './host.js';
 
 
 export class ChartsState {
@@ -372,6 +372,7 @@ export class Chart {
         this.observer = null;
         this.echart = null;
         this._themeVersion = chartHost().getThemeVersion();
+        this._timeZone = timeZone();
     }
 
     mount(dom) {
@@ -418,6 +419,9 @@ export class Chart {
         // in the common case. Theme/format changes still force it.
         const themeVersion = chartHost().getThemeVersion();
         const themeChanged = this._themeVersion !== themeVersion;
+        // The host's time zone sets the axis labels (base.js
+        // applyChartOption), so a change redraws like a theme change.
+        const timeZoneChanged = this._timeZone !== timeZone();
         const formatChanged = oldSpec.opts?.format !== this.spec.opts?.format;
         const dataChanged = oldSpec.data !== this.spec.data
             && !shallowSameShape(oldSpec.data, this.spec.data);
@@ -461,7 +465,7 @@ export class Chart {
         const oldRange = timeRangeMs(oldSpec);
         const newRange = timeRangeMs(this.spec);
         const timeRangeChanged = oldRange?.[0] !== newRange?.[0] || oldRange?.[1] !== newRange?.[1];
-        if (this.echart && (dataChanged || timeDataChanged || multiSeriesChanged || formatChanged || themeChanged || seriesNamesChanged || familyBandChanged || totalChanged || timeRangeChanged)) {
+        if (this.echart && (dataChanged || timeDataChanged || multiSeriesChanged || formatChanged || themeChanged || timeZoneChanged || seriesNamesChanged || familyBandChanged || totalChanged || timeRangeChanged)) {
             this._themeVersion = themeVersion;
             this.configureChartByType();
             this._applyEventMarkers({ reconfigured: true });
@@ -1248,6 +1252,10 @@ export class Chart {
         // or infer from metric type/subtype before data arrives.
         const style = resolvedStyle(this.spec)
             || resolveStyle(this.spec.opts.type, this.spec.opts.subtype);
+
+        // The zone this configure draws in (base.js applyChartOption reads
+        // it); update() reconfigures when the host's differs.
+        this._timeZone = timeZone();
 
         // Only the scatter configurators set a log floor; a chart that
         // switches to another style must not keep the last one.
