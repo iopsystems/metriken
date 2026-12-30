@@ -67,9 +67,42 @@
 //!   `histogram_quantile`'s points, one per row, are taken onto that grid;
 //!   the other histogram functions are refused inside a subquery. The
 //!   points carry no band and no metric name (Prometheus keeps the name for
-//!   `last_over_time`), and are on the grid in raw mode too. A subquery with `offset` or `@`, of a scalar, or of more than
-//!   100,000 inner points per series, and any other function of a
-//!   subquery, are refused.
+//!   `last_over_time`), and are on the grid in raw mode too. A subquery with
+//!   `offset` or `@`, of a scalar, or of more than 100,000 inner points per
+//!   series is refused, as is a function of a subquery other than these and
+//!   the four below.
+//! * `rate`, `irate`, `increase` and `deriv` of a subquery take its inner
+//!   points as a counter's samples. `rate` and `increase` read them as over
+//!   a selector: interpolated to the window `[t − r, t]`, a decrease a
+//!   reset, no extrapolation; the inner grid starts at the multiple of `s`
+//!   at or before `t − r − s`. `irate` is the rate between the last two
+//!   inner points in `(t − r, t]`, and `deriv` their least-squares slope,
+//!   with no reset handling. Inner points further apart than `r` (in whole
+//!   steps) end a series' data there: a point is held for less than a step
+//!   past it, then none until the next. Each series' next inner point is
+//!   looked for up to `r` past the query's end, so a point does not depend
+//!   on where the query starts or ends.
+//!
+//!   Inside the subquery of `rate`, `irate` or `increase`, a bare counter
+//!   selector reads each series' own increase so far: 0 before its first
+//!   row, rising by the counter's increase between rows (a decrease a
+//!   reset), flat after its last. A sum of counters therefore never drops
+//!   when a host leaves, restarts or loses a series, as it would read the
+//!   raw values as a reset. Across a producer restart the increase so far
+//!   rises by nothing; copies of one process (one process group) count
+//!   once; a gap in a series' rows no longer than `r` (in whole steps) adds
+//!   the counter's increase across it, interpolated across the gap, and a
+//!   longer gap adds nothing. Where the inner expression has a point is
+//!   where it has one over the counters' raw values. Such a counter may be
+//!   read only through `sum` (with `by` or `without`), `+` between two such
+//!   expressions with no matching modifier, `*` or `/` by a positive
+//!   number, `label_replace`, `label_join` and parentheses; any other use
+//!   of it (`avg`, `max`, `-`, comparisons, `and`, `on`, a `*_over_time` of
+//!   a subquery of it, …) is refused, as is `offset` or `@` on it: take
+//!   `rate` of the counter first, as in `sum(rate(c[1m]))`. An inner
+//!   expression that reads no bare counter (a gauge, `sum(rate(c[1m]))`, a
+//!   nested subquery) is read as it is. `deriv` reads a bare counter's raw
+//!   values. The points carry no band and no metric name.
 //! * An unstrided histogram function (`histogram_quantile(q, h)`,
 //!   `histogram_quantiles([..], h)`, `histogram_count(h)`, `histogram_sum(h)`,
 //!   `histogram_mean(h)`, `histogram_irate(h)`, and `histogram_heatmap(h)`,

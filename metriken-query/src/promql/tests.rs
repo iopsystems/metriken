@@ -11578,11 +11578,18 @@ fn a_subquery_reads_a_counter_only_through_sums() {
 fn a_sum_of_counters_inside_a_subquery_does_not_drop_when_one_stops() {
     let mut source = Memory::new(1000);
     let ts: Vec<u64> = (0u64..=200).map(|s| (1000 + s) * 1_000_000_000).collect();
-    let a_ts: Vec<u64> = ts.iter().copied().filter(|t| *t <= 1_100_000_000_000).collect();
+    let a_ts: Vec<u64> = ts
+        .iter()
+        .copied()
+        .filter(|t| *t <= 1_100_000_000_000)
+        .collect();
     let counter = |i: &str, ts: &[u64], per_s: u64| Counter {
         labels: make_labels(&[("i", i)]),
         timestamps: ts.to_vec(),
-        values: ts.iter().map(|t| 1_000_000 + (t / 1_000_000_000 - 1000) * per_s).collect(),
+        values: ts
+            .iter()
+            .map(|t| 1_000_000 + (t / 1_000_000_000 - 1000) * per_s)
+            .collect(),
         windows: None,
     };
     source.add_counter("c", counter("a", &a_ts, 10));

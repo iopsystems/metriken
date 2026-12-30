@@ -890,9 +890,7 @@ fn a_restart_inside_a_subquery_adds_no_increase() {
             // between the epochs' rows, as the selector's `increase` does
             // (59000 over a minute); the selector's `rate` takes one
             // epoch's.
-            let spans = query.starts_with("rate")
-                && ns(t) > restart
-                && ns(t) <= restart + 60 * S;
+            let spans = query.starts_with("rate") && ns(t) > restart && ns(t) <= restart + 60 * S;
             let lo = if spans { want * (59.0 / 60.0) } else { want };
             assert!(
                 got >= lo - 1e-6 * want.abs() && got <= want + 1e-6 * want.abs(),
@@ -1241,12 +1239,10 @@ fn a_restart_splits_the_series_its_source_feeds_whatever_their_labels() {
 }
 
 /// One source restarting (host a, 10:05) and two running on (b and c),
-/// written as one archive, as a alone and as b and c alone.
+/// written as one archive.
 struct Joined {
     _dir: tempfile::TempDir,
     all: ArchiveReader,
-    only_a: ArchiveReader,
-    only_bc: ArchiveReader,
 }
 
 fn joined() -> Joined {
@@ -1257,22 +1253,11 @@ fn joined() -> Joined {
     let c = || varying_spec("c", 2.1, &[], None);
     Joined {
         all: archive(dir.path(), "abc", &[a(), b(), c()]),
-        only_a: archive(dir.path(), "a", &[a()]),
-        only_bc: archive(dir.path(), "bc", &[b(), c()]),
         _dir: dir,
     }
 }
 
 const JOINED_WINDOW: (u64, u64, f64) = (at(10, 2, 0), at(10, 9, 0), 1.0);
-
-/// The `host` series of `series`.
-fn host_series(series: Vec<Series>, host: &str, query: &str) -> Vec<(f64, f64)> {
-    series
-        .into_iter()
-        .find(|s| s.labels.get("host").map(String::as_str) == Some(host))
-        .unwrap_or_else(|| panic!("{query}: no host={host}"))
-        .points
-}
 
 /// A series a binary operation joins from two sources' sums is split at
 /// the restart of either (host a, 10:05): `sum(a) + sum(b)` is
@@ -1626,10 +1611,7 @@ fn a_first_row_within_the_hold_leaves_the_point_before_it_in_the_old_epoch() {
     );
     let window = (at(10, 2, 0), r, 1.0);
     for f in ["rate", "increase"] {
-        for inner in [
-            "cpu_cycles{host=\"a\"}",
-            "sum(cpu_cycles)",
-        ] {
+        for inner in ["cpu_cycles{host=\"a\"}", "sum(cpu_cycles)"] {
             let query = format!("{f}({inner}[1m:5s])");
             for path in [Path_::Batched, Path_::PerSeries] {
                 let on_steps = |reader: &ArchiveReader| -> Vec<(f64, f64)> {
@@ -1876,8 +1858,8 @@ fn two_restarts_far_apart_each_split_what_they_feed() {
 /// `cpu_cycles{host="a"}[1m:5s]` give the points they give over a alone;
 /// with each source beside a copy of its rows from 10:03 to 10:07 (listed
 /// after the whole, or before it), those of `cpu_cycles{host="b"}`,
-/// `sum(cpu_cycles)` and `max(cpu_cycles)` give the points they give over
-/// the sources without the copies.
+/// and `sum(cpu_cycles)` give the points they give over the sources
+/// without the copies.
 #[test]
 fn a_gap_inside_an_epoch_and_a_copys_end_are_no_stop() {
     let dir = tempfile::tempdir().unwrap();
@@ -1914,10 +1896,7 @@ fn a_gap_inside_an_epoch_and_a_copys_end_are_no_stop() {
     let plain = open(&plain);
     for copied in [open(&after), open(&before)] {
         for f in ["rate", "increase", "irate"] {
-            for inner in [
-                "cpu_cycles{host=\"b\"}",
-                "sum(cpu_cycles)",
-            ] {
+            for inner in ["cpu_cycles{host=\"b\"}", "sum(cpu_cycles)"] {
                 let query = format!("{f}({inner}[1m:5s])");
                 for path in [Path_::Batched, Path_::PerSeries] {
                     let want = by_labels(&plain, &query, window, path);
@@ -1937,12 +1916,10 @@ fn a_gap_inside_an_epoch_and_a_copys_end_are_no_stop() {
 /// the rows are further apart than a step and the range: with rows every
 /// 150 s (the hold 150 s), host a's from 10:00:00 and host b's from
 /// 10:00:30, so that the hosts' last rows differ, `rate`, `increase` and
-/// `irate` of `cpu_cycles[1m:5s]`, `sum(cpu_cycles)[1m:5s]` and
-/// `max(cpu_cycles)[1m:5s]` give the 7-minute range's points as instants
-/// every 5 s and as 30 s ranges, though a short query reads rows only up
-/// to a minute and a step past its end. (Read as a stop, a host's last row
-/// in a short query would split `max` where the other host's newer row
-/// overtakes it, 30 s on.)
+/// `irate` of `cpu_cycles[1m:5s]` and `sum(cpu_cycles)[1m:5s]` give the
+/// 7-minute range's points as instants every 5 s and as 30 s ranges,
+/// though a short query reads rows only up to twice the range past its
+/// end.
 #[test]
 fn rows_further_apart_than_the_range_are_no_stop() {
     let dir = tempfile::tempdir().unwrap();
@@ -2107,10 +2084,9 @@ fn a_restart_leaves_another_hosts_series_alone_with_rows_off_the_grid() {
 /// A restart of host a at 10:05:00 after which `cpu="0"` is back at
 /// 10:05:03 and `cpu="1"` only at 10:07:10. Each series' first row in the
 /// new epoch is read within the epoch whatever the query's end, so
-/// `cpu="1"`'s series of `rate(max_over_time(cpu_cycles[30s:5s])[1m:5s])`
-/// and of `irate(max_over_time(rate(cpu_cycles[1m])[30s:5s])[1m:5s])` is
-/// split at its own first row in instants and short ranges too, and they
-/// give the 10:02 to 10:09 range's points.
+/// `cpu="1"`'s series of
+/// `irate(max_over_time(rate(cpu_cycles[1m])[30s:5s])[1m:5s])` gives the
+/// 10:02 to 10:09 range's points in instants and short ranges too.
 #[test]
 fn a_late_series_first_row_does_not_depend_on_the_query_end() {
     let dir = tempfile::tempdir().unwrap();
@@ -2123,25 +2099,18 @@ fn a_late_series_first_row_does_not_depend_on_the_query_end() {
             cpu_host_spec("b", 1.0, (0, S), None),
         ],
     );
-    for query in [
+    assert_shorter_queries_agree(
+        &reader,
         "irate(max_over_time(rate(cpu_cycles[1m])[30s:5s])[1m:5s])",
-    ] {
-        assert_shorter_queries_agree(
-            &reader,
-            query,
-            ((r - 5 * S, r + 60 * S), 1),
-            ((r - 60 * S, r + 60 * S), 30),
-        );
-    }
+        ((r - 5 * S, r + 60 * S), 1),
+        ((r - 60 * S, r + 60 * S), 30),
+    );
 }
 
 /// A restart after which one series' first row (`cpu="1"`, 8 s on) is
-/// after the other's: a query whose first inner point is at the restart
-/// still splits `cpu="1"` at its own first row. Under
-/// `max_over_time(cpu_cycles[30s:5s])` the inner point 5 s after the
-/// restart still holds the old epoch's values and stays in the old part, so
-/// ranges starting from 55 s to 75 s after the restart give the 7-minute
-/// range's points.
+/// after the other's: `rate`, `increase` and `irate` of
+/// `cpu_cycles[1m:5s]` over ranges starting from 55 s to 75 s after the
+/// restart give the 7-minute range's points.
 #[test]
 fn a_late_series_is_split_in_a_query_starting_at_the_restart() {
     let dir = tempfile::tempdir().unwrap();
@@ -5334,7 +5303,10 @@ fn two_cpu_spec(
             window: MS,
         }
     };
-    let rows = rows(from, at(10, 10, 0), S).into_iter().filter(|t| row(*t)).collect();
+    let rows = rows(from, at(10, 10, 0), S)
+        .into_iter()
+        .filter(|t| row(*t))
+        .collect();
     let labels: &'static [(&'static str, &'static str)] =
         Box::leak(vec![("host", host)].into_boxed_slice());
     spec(labels, &epochs, rows, read)
@@ -5363,14 +5335,26 @@ fn a_sum_of_counters_in_a_subquery_reads_each_ones_increase_so_far() {
     );
     type Case = (&'static str, Spec, bool);
     let cases: Vec<Case> = vec![
-        ("restart", two_cpu_spec("a", 0.0, &[r], |_| true, |_| true), false),
+        (
+            "restart",
+            two_cpu_spec("a", 0.0, &[r], |_| true, |_| true),
+            false,
+        ),
         (
             "restart down 12 s",
             two_cpu_spec("a", 0.0, &[r], move |t| t < r || t >= r + 12 * S, |_| true),
             false,
         ),
-        ("leave", two_cpu_spec("a", 0.0, &[], move |t| t < r, |_| true), false),
-        ("join", two_cpu_spec("a", 0.0, &[], move |t| t >= r, |_| true), false),
+        (
+            "leave",
+            two_cpu_spec("a", 0.0, &[], move |t| t < r, |_| true),
+            false,
+        ),
+        (
+            "join",
+            two_cpu_spec("a", 0.0, &[], move |t| t >= r, |_| true),
+            false,
+        ),
         (
             "cpu 1 lost at the restart",
             two_cpu_spec("a", 0.0, &[r], |_| true, move |t| t < r),
@@ -5403,7 +5387,10 @@ fn a_sum_of_counters_in_a_subquery_reads_each_ones_increase_so_far() {
         let reader = archive(dir.path(), &format!("case{k}"), &[a, b()]);
         for (query, selector) in [
             ("rate(sum(cpu_cycles)[1m:5s])", "sum(rate(cpu_cycles[1m]))"),
-            ("increase(sum(cpu_cycles)[1m:5s])", "sum(increase(cpu_cycles[1m]))"),
+            (
+                "increase(sum(cpu_cycles)[1m:5s])",
+                "sum(increase(cpu_cycles[1m]))",
+            ),
             ("irate(sum(cpu_cycles)[1m:5s])", "sum(rate(cpu_cycles[5s]))"),
         ] {
             let got = one_series(&reader, query, window);

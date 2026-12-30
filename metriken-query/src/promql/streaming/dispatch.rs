@@ -2750,8 +2750,9 @@ where
         counter_values: CounterValues::Unheld,
         beyond,
     };
-    let evaluate =
-        |from: u64, to: u64| -> Result<Vec<InnerSeries>, QueryError> { raw.evaluate(ctx, (from, to)) };
+    let evaluate = |from: u64, to: u64| -> Result<Vec<InnerSeries>, QueryError> {
+        raw.evaluate(ctx, (from, to))
+    };
     let mut series = evaluate(inner_start, inner_end)?;
     let mut next = if series.is_empty() {
         Vec::new()
@@ -2878,11 +2879,10 @@ where
 /// before it is raised to it, so the rounding of a float sum is not read
 /// as a reset; a point is interpolated where either evaluation's is.
 fn adjust(series: &mut [InnerSeries], next: &mut [Option<InnerPoint>], values: Vec<InnerSeries>) {
-    let mut by: std::collections::HashMap<crate::labels::Labels, (Vec<u64>, Vec<f64>, Vec<bool>)> =
-        std::collections::HashMap::new();
-    for (labels, ts, vs, fs) in values {
-        by.insert(labels, (ts, vs, fs));
-    }
+    let by: std::collections::HashMap<_, _> = values
+        .into_iter()
+        .map(|(labels, ts, vs, fs)| (labels, (ts, vs, fs)))
+        .collect();
     let at = |labels: &crate::labels::Labels, t: u64| -> Option<(f64, bool)> {
         let (ts, vs, fs) = by.get(labels)?;
         let i = ts.binary_search(&t).ok()?;
@@ -2902,9 +2902,7 @@ fn adjust(series: &mut [InnerSeries], next: &mut [Option<InnerPoint>], values: V
         *ts = ts2;
         *vs = vs2;
         *fs = fs2;
-        *next = next.and_then(|(t, _, f)| {
-            at(labels, t).map(|(v, g)| (t, v.max(floor), f || g))
-        });
+        *next = next.and_then(|(t, _, f)| at(labels, t).map(|(v, g)| (t, v.max(floor), f || g)));
     }
 }
 
@@ -2926,7 +2924,11 @@ struct InnerOver<'e> {
 impl InnerOver<'_> {
     /// The inner expression's points from `from` to `to`, read from the
     /// lookback before `from`.
-    fn evaluate(&self, ctx: &Ctx<'_>, (from, to): (u64, u64)) -> Result<Vec<InnerSeries>, QueryError> {
+    fn evaluate(
+        &self,
+        ctx: &Ctx<'_>,
+        (from, to): (u64, u64),
+    ) -> Result<Vec<InnerSeries>, QueryError> {
         if from > to {
             return Ok(Vec::new());
         }

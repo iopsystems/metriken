@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### metriken-query (unreleased)
+
+- **Added:** `rate`, `irate`, `increase` and `deriv` of a subquery, as in
+  `rate(sum(c)[5m:15s])` and `deriv(avg(g)[10m:1m])`, which were refused
+  ("function rate does not take a subquery"). Inside the subquery of
+  `rate`, `irate` or `increase`, a bare counter reads each series' own
+  increase so far, so a sum of counters does not read a host leaving or
+  restarting as a counter reset. Such a counter may be read only through
+  `sum`, `+`, `*` or `/` by a positive number, `label_replace` and
+  `label_join`; other uses (`avg`, `max`, `-`, comparisons, `and`, `on`,
+  …) are refused, with an error that suggests `sum(rate(c[1m]))` instead.
+
 ### metriken-query 0.54.1
 
 - **Fixed:** over a process group, a read within one interval after a
