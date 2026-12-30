@@ -3125,9 +3125,11 @@ pub(crate) struct AdjustedRows {
 /// One member's rows of one series, as [`adjusted`] reads them.
 struct AdjustedTrack {
     epoch: Option<String>,
+    /// The index of the member the track is of.
+    member: usize,
     ts: Vec<u64>,
     /// The raw value at each row.
-    raw: Vec<f64>,
+    raw: Vec<crate::types::CounterValue>,
     /// The increase from the first row to each: each step the
     /// `counter_increase` between two rows no more than the gap apart, and
     /// nothing across a longer gap.
@@ -3139,7 +3141,11 @@ struct AdjustedTrack {
 }
 
 impl AdjustedTrack {
-    fn new(epoch: Option<String>, samples: Vec<crate::types::CounterSample>, gap_ns: u64) -> Self {
+    fn new(
+        (epoch, member): (Option<String>, usize),
+        samples: Vec<crate::types::CounterSample>,
+        gap_ns: u64,
+    ) -> Self {
         let mut ts: Vec<u64> = Vec::with_capacity(samples.len());
         let mut raw = Vec::with_capacity(samples.len());
         let mut cum = Vec::with_capacity(samples.len());
@@ -3159,7 +3165,7 @@ impl AdjustedTrack {
                 }
             }
             ts.push(s.ts);
-            raw.push(s.value.as_f64());
+            raw.push(s.value);
             cum.push(sum);
             gap_run.push(run);
             prev = Some(s);
@@ -3174,6 +3180,7 @@ impl AdjustedTrack {
         }
         Self {
             epoch,
+            member,
             ts,
             raw,
             cum,
@@ -3220,10 +3227,14 @@ impl AdjustedTrack {
 /// interpolated linearly between them. So copies of one process count
 /// once. Where no member's rows span `(a, b]`, the series rises by nothing:
 /// across a restart (members of two producer epochs), and across a gap
-/// longer than `gap_ns`. The exception is a hand-over between two members of
-/// one producer epoch (copies of one process) with no row of either between
-/// them and no more than `gap_ns` apart: the forward difference of their
-/// raw values, as a group `increase` adds it (`group_increase`).
+/// longer than `gap_ns`. The exception is a hand-over, no more than
+/// `gap_ns` long, from the rows of one series that stop at `a` to rows of
+/// it that start at `b`: between two members of one producer epoch
+/// (copies of one process), the forward difference of their raw values, as
+/// a group `increase` adds it (`group_increase`); between two series of one
+/// label set of one member with no epoch (the slices of a recording a
+/// reader is given as files), the `counter_increase` between them, a
+/// decrease a reset.
 ///
 /// At a grid time between two row times the value is interpolated between
 /// them, so a grid time's value reads rows up to `gap_ns` after it.
@@ -3234,9 +3245,9 @@ pub(crate) fn adjusted(
 ) -> Vec<(Labels, Vec<f64>)> {
     let mut order: Vec<Labels> = Vec::new();
     let mut tracks: HashMap<Labels, Vec<AdjustedTrack>> = HashMap::new();
-    for m in members {
+    for (k, m) in members.into_iter().enumerate() {
         for (labels, samples) in m.series {
-            let track = AdjustedTrack::new(m.epoch.clone(), samples, gap_ns);
+            let track = AdjustedTrack::new((m.epoch.clone(), k), samples, gap_ns);
             if track.ts.is_empty() {
                 continue;
             }
@@ -3310,24 +3321,34 @@ fn adjusted_series(tracks: &[AdjustedTrack], grid: &[u64], gap_ns: u64) -> Vec<f
         .collect()
 }
 
-/// The rise across `(a, b]` where no member's rows span it: the forward
-/// difference from the raw value at `a` of a member whose rows stop there
-/// to the raw value at `b` of a member of the same producer epoch whose
-/// rows start there; nothing between two epochs or sources without one.
+/// The rise across `(a, b]` where no member's rows span it, from a track
+/// whose rows stop at `a` to another whose rows start at `b`: the forward
+/// difference of their raw values between members of one producer epoch,
+/// the `counter_increase` between two tracks of one member with no epoch,
+/// and nothing otherwise (two epochs, or two sources without one).
 fn handover(tracks: &[AdjustedTrack], rows: &[Option<usize>], (a, b): (u64, u64)) -> f64 {
-    let ends = tracks.iter().zip(rows).filter_map(|(t, p)| {
-        let p = (*p)?;
-        (t.ts[p] == a && t.epoch.is_some()).then_some((t, p))
-    });
+    let ends = tracks
+        .iter()
+        .zip(rows)
+        .filter_map(|(t, p)| p.filter(|p| t.ts[*p] == a).map(|p| (t, p)));
     for (from, p) in ends {
-        let starts = tracks.iter().zip(rows).find_map(|(t, q)| {
+        let rise = tracks.iter().zip(rows).find_map(|(to, q)| {
             let q = q.map_or(0, |q| q + 1);
-            (t.epoch == from.epoch && t.ts.get(q) == Some(&b)).then_some((t, q))
-        });
-        if let Some((to, q)) = starts {
-            if !std::ptr::eq(to, from) || q != p + 1 {
-                return (to.raw[q] - from.raw[p]).max(0.0);
+            if std::ptr::eq(to, from) || to.ts.get(q) != Some(&b) {
+                return None;
             }
+            match (&from.epoch, &to.epoch) {
+                (Some(x), Some(y)) if x == y => {
+                    Some((to.raw[q].as_f64() - from.raw[p].as_f64()).max(0.0))
+                }
+                (None, None) if to.member == from.member => Some(
+                    super::rate::counter_increase(from.raw[p], to.raw[q]),
+                ),
+                _ => None,
+            }
+        });
+        if let Some(rise) = rise {
+            return rise;
         }
     }
     0.0

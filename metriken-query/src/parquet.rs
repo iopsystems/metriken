@@ -1229,4 +1229,115 @@ mod tests {
             "a partial (begin-only) table-level pair must not produce a band: {out}"
         );
     }
+
+    /// A counter `c` over `[from, to]` (seconds) with a row each `every`
+    /// seconds at `base` plus 1000 a second, and 0 plus 1000 a second from
+    /// `reset` on.
+    fn counter_table(from: u64, to: u64, every: u64, base: u64, reset: Option<u64>) -> Vec<u8> {
+        let secs: Vec<u64> = (from..=to).step_by(every as usize).collect();
+        let ts: Vec<u64> = secs.iter().map(|s| s * 1_000_000_000).collect();
+        let vals: Vec<u64> = secs
+            .iter()
+            .map(|&s| match reset {
+                Some(r) if s >= r => (s - r) * 1000,
+                _ => base + s * 1000 + (s % 7) * 100,
+            })
+            .collect();
+        build_table(vec![
+            (
+                Field::new("timestamp", DataType::UInt64, false),
+                Arc::new(UInt64Array::from(ts)) as ArrayRef,
+            ),
+            (
+                counter_field("c"),
+                Arc::new(UInt64Array::from(vals)) as ArrayRef,
+            ),
+        ])
+    }
+
+    /// Each series of `query` over 120 s to 500 s at 1 s, by labels.
+    fn subquery_points(reader: &ParquetReader, query: &str) -> Vec<(String, Vec<(f64, f64)>)> {
+        let QueryResult::Matrix { result, .. } = reader
+            .query_range(query, 120.0, 500.0, 1.0)
+            .unwrap_or_else(|e| panic!("{query}: {e}"))
+        else {
+            panic!("{query}: not a matrix");
+        };
+        let mut out: Vec<(String, Vec<(f64, f64)>)> = result
+            .into_iter()
+            .map(|s| (format!("{:?}", s.metric), s.values))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// Host a's recording given as two files (rows to 302 s and from 303 s,
+    /// each second or each ten), beside host b's whole file: inside the
+    /// subquery of `rate`, `irate` and `increase` a counter reads its own
+    /// increase so far across both files, a file's last row to the next's
+    /// first adding the counter's increase, so a sum gives what it gives
+    /// over host a's whole file.
+    #[test]
+    fn a_counter_in_a_subquery_reads_on_across_the_files_of_one_recording() {
+        let h = |n: &'static str| Labels::from(&[("host", n)][..]);
+        let (a, b) = (1u64 << 40, 1u64 << 41);
+        for (every, end1, start2) in [(1u64, 302u64, 303u64), (10, 300, 310)] {
+            let first = every.min(10);
+            let sliced = ParquetBuilder::new()
+                .bytes_labeled(counter_table(first, end1, every, a, None), h("a"))
+                .bytes_labeled(counter_table(first, 600, every, b, None), h("b"))
+                .bytes_labeled(counter_table(start2, 600, every, a, None), h("a"))
+                .build()
+                .unwrap();
+            let whole = ParquetBuilder::new()
+                .bytes_labeled(counter_table(first, 600, every, a, None), h("a"))
+                .bytes_labeled(counter_table(first, 600, every, b, None), h("b"))
+                .build()
+                .unwrap();
+            for query in [
+                "rate(sum(c)[1m:5s])",
+                "increase(sum(c)[1m:5s])",
+                "irate(sum(c)[1m:5s])",
+                "rate(sum by (host) (c)[1m:5s])",
+            ] {
+                let (got, want) = (
+                    subquery_points(&sliced, query),
+                    subquery_points(&whole, query),
+                );
+                assert_eq!(got.len(), want.len(), "{query} every {every}");
+                for (g, w) in got.iter().zip(&want) {
+                    assert_eq!(g.0, w.0, "{query} every {every}");
+                    assert_eq!(g.1.len(), w.1.len(), "{query} every {every}");
+                    for (p, q) in g.1.iter().zip(&w.1) {
+                        assert!(
+                            p.0 == q.0 && (p.1 - q.1).abs() <= 1e-9 * q.1.abs(),
+                            "{query} every {every}: {p:?} against {q:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A reader with no producer epochs reads a decrease of a counter as a
+    /// reset inside a subquery too: host a's counter drops from above 1e12
+    /// to 0 at 300 s, and `rate(sum(c)[1m:5s])` stays at the two hosts'
+    /// 2000 a second, give or take a's row-to-row wobble, where the raw sum
+    /// would read the drop as a reset of 1e12.
+    #[test]
+    fn a_reset_in_one_file_inside_a_subquery_adds_what_a_reset_adds() {
+        let h = |n: &'static str| Labels::from(&[("host", n)][..]);
+        let reader = ParquetBuilder::new()
+            .bytes_labeled(counter_table(1, 600, 1, 1 << 40, Some(300)), h("a"))
+            .bytes_labeled(counter_table(1, 600, 1, 1 << 41, None), h("b"))
+            .build()
+            .unwrap();
+        for query in ["rate(sum(c)[1m:5s])", "irate(sum(c)[1m:5s])"] {
+            for (_, points) in subquery_points(&reader, query) {
+                for (t, v) in points {
+                    assert!(v > 1500.0 && v < 2500.0, "{query} at {t}: {v}");
+                }
+            }
+        }
+    }
 }

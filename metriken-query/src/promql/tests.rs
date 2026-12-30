@@ -11493,3 +11493,111 @@ fn absent_reads_the_shifted_window() {
         assert!(got.iter().flatten().all(|p| p.1 == 1.0), "{query}: {got:?}");
     }
 }
+
+/// Inside the subquery of `rate`, `irate` or `increase`, a bare counter is
+/// read only through the operations that add series; any other use of it
+/// is refused with an error naming the operation and an alternative.
+/// `deriv` of a subquery reads a counter's raw values under any of them.
+#[test]
+fn a_subquery_reads_a_counter_only_through_sums() {
+    let engine = QueryEngine::new(Arc::new(subquery_rate_source()));
+    let at = |q: &str| engine.query_range(q, 1180.0, 1180.0, 1.0);
+    for f in ["rate", "irate", "increase"] {
+        for inner in [
+            "c",
+            "sum(c)",
+            "sum by (i) (c)",
+            "sum without (i) (c)",
+            "c + c",
+            "sum(c) + sum(r)",
+            "c * 2",
+            "2 * c",
+            "c / 2",
+            "(sum(c))",
+            "label_replace(c, \"j\", \"$1\", \"i\", \"(.*)\")",
+            "label_join(c, \"j\", \"-\", \"i\")",
+            "g",
+            "sum(g)",
+            "rate(c[1m])",
+            "sum(rate(c[1m]))",
+            "rate(c[1m:5s])",
+            "max_over_time(rate(c[10s])[1m:5s])",
+        ] {
+            let q = format!("{f}(({inner})[1m:5s])");
+            at(&q).unwrap_or_else(|e| panic!("{q}: {e}"));
+        }
+        for (inner, what) in [
+            ("avg(c)", "avg"),
+            ("count(c)", "count"),
+            ("min(c)", "min"),
+            ("max(c)", "max"),
+            ("topk(1, c)", "topk"),
+            ("quantile(0.5, c)", "quantile"),
+            ("c > 1", ">"),
+            ("c and c", "and"),
+            ("c or c", "or"),
+            ("c unless c", "unless"),
+            ("c - c", "-"),
+            ("-c", "negation"),
+            ("c * -2", "*"),
+            ("c * 0", "*"),
+            ("c / c", "/"),
+            ("2 / c", "/"),
+            ("c + 1", "+"),
+            ("c + g", "+"),
+            ("c + on(i) c", "+ with on or ignoring"),
+            ("c + ignoring(i) c", "+ with on or ignoring"),
+            ("c * on(i) group_left c", "* with on or ignoring"),
+            ("max_over_time(c[1m:5s])", "max_over_time"),
+            ("abs(c)", "abs"),
+            ("timestamp(c)", "timestamp"),
+        ] {
+            let q = format!("{f}(({inner})[1m:5s])");
+            let err = at(&q).map(|_| ()).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("; {what} of a counter is not supported there"))
+                    && err.contains(&format!("sum({f}(c[1m]))")),
+                "{q}: {err}"
+            );
+        }
+    }
+    // `deriv` reads the raw values under any inner expression.
+    for inner in ["c", "max(c)", "c - c", "avg(c) > 0"] {
+        let q = format!("deriv(({inner})[1m:5s])");
+        at(&q).unwrap_or_else(|e| panic!("{q}: {e}"));
+    }
+}
+
+/// A sum of counters inside the subquery of `rate` does not drop when one
+/// of them stops: the counter reads its own increase so far, which stays
+/// flat after its last sample. `c{i="a"}` stops at 1100 s; `rate(sum(c)
+/// [1m:5s])` falls from 10 + 40 to 40 over the minute after, as its window
+/// holds less of a's increase, and never rises above that; the raw sum
+/// would drop by a's 1000-odd and read it as a reset.
+#[test]
+fn a_sum_of_counters_inside_a_subquery_does_not_drop_when_one_stops() {
+    let mut source = Memory::new(1000);
+    let ts: Vec<u64> = (0u64..=200).map(|s| (1000 + s) * 1_000_000_000).collect();
+    let a_ts: Vec<u64> = ts.iter().copied().filter(|t| *t <= 1_100_000_000_000).collect();
+    let counter = |i: &str, ts: &[u64], per_s: u64| Counter {
+        labels: make_labels(&[("i", i)]),
+        timestamps: ts.to_vec(),
+        values: ts.iter().map(|t| 1_000_000 + (t / 1_000_000_000 - 1000) * per_s).collect(),
+        windows: None,
+    };
+    source.add_counter("c", counter("a", &a_ts, 10));
+    source.add_counter("c", counter("b", &ts, 40));
+    let engine = QueryEngine::new(Arc::new(source));
+    let points = range_values(&engine, "rate(sum(c)[1m:5s])", 1080.0, 1190.0, 5.0);
+    let [points] = &points[..] else {
+        panic!("{points:?}");
+    };
+    for &(t, v) in points {
+        let want = if t <= 1100.0 {
+            50.0
+        } else {
+            40.0 + 10.0 * (1160.0 - t).max(0.0) / 60.0
+        };
+        assert!((v - want).abs() < 1e-6, "at {t}: {v}, want {want}");
+    }
+}

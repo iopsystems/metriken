@@ -5294,3 +5294,146 @@ fn restarts_two_seconds_apart_give_the_ranges_points() {
         }
     }
 }
+
+/// A source of `cpu_cycles{host, cpu}` for cpus 0 and 1, each counting at
+/// [`varying`]'s rate (`phase`, and `phase + 0.7` for cpu 1) with rows each
+/// second from 10:00 to 10:10 where `row` says, whose producer restarts at
+/// each of `restarts`, starting both counters again below where they were.
+/// Cpu 1 has a value only where `cpu1` says.
+fn two_cpu_spec(
+    host: &'static str,
+    phase: f64,
+    restarts: &[u64],
+    row: impl Fn(u64) -> bool,
+    cpu1: impl Fn(u64) -> bool + Send + Sync + 'static,
+) -> Spec {
+    const NAMES: [&str; 3] = ["e1", "e2", "e3"];
+    let from = at(10, 0, 0);
+    let mut epochs = vec![(NAMES[0], from)];
+    for (k, r) in restarts.iter().enumerate() {
+        epochs.push((NAMES[k + 1], *r));
+    }
+    let starts: Vec<u64> = restarts.to_vec();
+    let read = move |ts: u64| {
+        let k = starts.partition_point(|r| *r <= ts);
+        let (base, start) = match k {
+            0 => (10_000_000_000_000u64, from),
+            k => (10_000_000_000_000 / (2 * k as u64), starts[k - 1]),
+        };
+        let mut counters = vec![("cpu_cycles/cpu=0", base + varying(ts - start, phase))];
+        if cpu1(ts) {
+            counters.push((
+                "cpu_cycles/cpu=1",
+                base / 3 + varying(ts - start, phase + 0.7),
+            ));
+        }
+        Read {
+            counters,
+            gauges: vec![("g", 1)],
+            histograms: Vec::new(),
+            window: MS,
+        }
+    };
+    let rows = rows(from, at(10, 10, 0), S).into_iter().filter(|t| row(*t)).collect();
+    let labels: &'static [(&'static str, &'static str)] =
+        Box::leak(vec![("host", host)].into_boxed_slice());
+    spec(labels, &epochs, rows, read)
+}
+
+/// `rate`, `increase` and `irate` of `sum(cpu_cycles)[1m:5s]` over two
+/// hosts, one of which restarts (with and without downtime), joins,
+/// leaves, loses a series at a restart, has a series stop inside an epoch,
+/// or has a gap of 20 s inside an epoch in one series or in all its rows:
+/// inside the subquery each counter reads its own increase so far, so no
+/// point is above the selector's `sum(rate(cpu_cycles[1m]))` (or `[5s]`,
+/// or `increase`) at its highest over the query, as a drop read as a reset
+/// would be (by up to 1e7 times); with a gap no longer than the range, the
+/// sum is within 1% of the same hosts' with no gap, its counters' increase
+/// across the gap added; and every point is the same in shorter ranges and
+/// as an instant.
+#[test]
+fn a_sum_of_counters_in_a_subquery_reads_each_ones_increase_so_far() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = at(10, 5, 0);
+    let b = || two_cpu_spec("b", 1.3, &[], |_| true, |_| true);
+    let unbroken = archive(
+        dir.path(),
+        "unbroken",
+        &[two_cpu_spec("a", 0.0, &[], |_| true, |_| true), b()],
+    );
+    type Case = (&'static str, Spec, bool);
+    let cases: Vec<Case> = vec![
+        ("restart", two_cpu_spec("a", 0.0, &[r], |_| true, |_| true), false),
+        (
+            "restart down 12 s",
+            two_cpu_spec("a", 0.0, &[r], move |t| t < r || t >= r + 12 * S, |_| true),
+            false,
+        ),
+        ("leave", two_cpu_spec("a", 0.0, &[], move |t| t < r, |_| true), false),
+        ("join", two_cpu_spec("a", 0.0, &[], move |t| t >= r, |_| true), false),
+        (
+            "cpu 1 lost at the restart",
+            two_cpu_spec("a", 0.0, &[r], |_| true, move |t| t < r),
+            false,
+        ),
+        (
+            "cpu 1 stops inside an epoch",
+            two_cpu_spec("a", 0.0, &[], |_| true, move |t| t < r),
+            false,
+        ),
+        (
+            "cpu 1 gap of 20 s",
+            two_cpu_spec("a", 0.0, &[], |_| true, move |t| t < r || t >= r + 20 * S),
+            true,
+        ),
+        (
+            "rows gap of 20 s",
+            two_cpu_spec("a", 0.0, &[], move |t| t < r || t >= r + 20 * S, |_| true),
+            true,
+        ),
+    ];
+    let window = (at(10, 2, 0), at(10, 9, 0), 5.0);
+    let peak = |reader: &ArchiveReader, q: &str| -> f64 {
+        range(reader, q, window, Path_::Batched)
+            .iter()
+            .flat_map(|s| s.points.iter().map(|p| p.1))
+            .fold(0.0, f64::max)
+    };
+    for (k, (name, a, gap)) in cases.into_iter().enumerate() {
+        let reader = archive(dir.path(), &format!("case{k}"), &[a, b()]);
+        for (query, selector) in [
+            ("rate(sum(cpu_cycles)[1m:5s])", "sum(rate(cpu_cycles[1m]))"),
+            ("increase(sum(cpu_cycles)[1m:5s])", "sum(increase(cpu_cycles[1m]))"),
+            ("irate(sum(cpu_cycles)[1m:5s])", "sum(rate(cpu_cycles[5s]))"),
+        ] {
+            let got = one_series(&reader, query, window);
+            let bound = peak(&reader, selector);
+            for &(t, v) in &got.points {
+                assert!(
+                    v <= bound * 1.01,
+                    "[{name}] {query} at +{}s: {v}, the selector's peak {bound}",
+                    (ns(t) - at(10, 0, 0)) / S
+                );
+            }
+            if gap && !query.starts_with("irate") {
+                let want = one_series(&unbroken, query, window);
+                assert_eq!(got.points.len(), want.points.len(), "[{name}] {query}");
+                for (g, w) in got.points.iter().zip(&want.points) {
+                    assert!(
+                        (g.1 - w.1).abs() <= 0.01 * w.1,
+                        "[{name}] {query} at +{}s: {} against {} with no gap",
+                        (ns(g.0) - at(10, 0, 0)) / S,
+                        g.1,
+                        w.1
+                    );
+                }
+            }
+            assert_shorter_queries_agree(
+                &reader,
+                query,
+                ((at(10, 4, 30), at(10, 6, 30)), 5),
+                ((at(10, 3, 0), at(10, 7, 0)), 30),
+            );
+        }
+    }
+}
