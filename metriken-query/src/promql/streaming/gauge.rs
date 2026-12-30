@@ -111,7 +111,8 @@ impl_at_points!(
     GaugeOverTime,
     GaugeIdelta,
     GaugeDeriv,
-    GaugeRangeFn
+    GaugeRangeFn,
+    ValuesIrate
 );
 
 /// Value `i` of a gauge series, as an `f64`: an integer gauge's converted,
@@ -468,6 +469,9 @@ impl Iterator for GaugeIdelta {
 pub struct GaugeDeriv {
     timestamps: Vec<u64>,
     values: Vec<f64>,
+    /// Per value, whether it is interpolated ([`Point::interpolated`]);
+    /// empty for none.
+    interpolated: Vec<bool>,
     end_ns: u64,
     range_ns: u64,
     place: Placement,
@@ -486,10 +490,18 @@ impl GaugeDeriv {
         Self {
             timestamps,
             values,
+            interpolated: Vec::new(),
             end_ns,
             range_ns,
             place: Placement::new(raw, start_ns, step_ns),
         }
+    }
+
+    /// Mark a point interpolated where a value in its window is: `flags`
+    /// has one per value.
+    pub(crate) fn with_interpolated(mut self, flags: Vec<bool>) -> Self {
+        self.interpolated = flags;
+        self
     }
 }
 
@@ -532,11 +544,78 @@ impl Iterator for GaugeDeriv {
                 sum_x2 += x * x;
             }
             let denom = n * sum_x2 - sum_x * sum_x;
-            if denom.abs() < 1e-10 {
-                return Some(Point::at(t, 0.0));
+            let slope = if denom.abs() < 1e-10 {
+                0.0
+            } else {
+                (n * sum_xy - sum_x * sum_y) / denom
+            };
+            let mut p = Point::at(t, slope);
+            p.interpolated = self
+                .interpolated
+                .get(lo..hi)
+                .is_some_and(|f| f.iter().any(|x| *x));
+            return Some(p);
+        }
+    }
+}
+
+/// `irate` of a series of values taken as a counter's samples (the points
+/// of a subquery): at each evaluation time `t`, the rate between the last
+/// two values stamped in `[t − range_ns, t]`. A decrease between them is a
+/// reset, the later value the increase, as Prometheus's `irate` takes it.
+/// No point where the window holds fewer than two values; a point is
+/// interpolated where either value is.
+pub struct ValuesIrate {
+    timestamps: Vec<u64>,
+    values: Vec<f64>,
+    interpolated: Vec<bool>,
+    end_ns: u64,
+    range_ns: u64,
+    place: Placement,
+}
+
+impl ValuesIrate {
+    pub(crate) fn new(
+        timestamps: Vec<u64>,
+        values: Vec<f64>,
+        interpolated: Vec<bool>,
+        start_ns: u64,
+        end_ns: u64,
+        step_ns: u64,
+        range_ns: u64,
+    ) -> Self {
+        Self {
+            timestamps,
+            values,
+            interpolated,
+            end_ns,
+            range_ns,
+            place: Placement::new(false, start_ns, step_ns),
+        }
+    }
+}
+
+impl Iterator for ValuesIrate {
+    type Item = Point;
+
+    fn next(&mut self) -> Option<Point> {
+        loop {
+            let t = self.place.next(&self.timestamps, self.end_ns)?;
+            let window_start = t.saturating_sub(self.range_ns);
+            let lo = self.timestamps.partition_point(|&ts| ts < window_start);
+            let hi = self.timestamps.partition_point(|&ts| ts <= t);
+            if hi.saturating_sub(lo) < 2 {
+                continue;
             }
-            let slope = (n * sum_xy - sum_x * sum_y) / denom;
-            return Some(Point::at(t, slope));
+            let (prev, cur) = (self.values[hi - 2], self.values[hi - 1]);
+            let increase = if cur < prev { cur } else { cur - prev };
+            let secs = (self.timestamps[hi - 1] - self.timestamps[hi - 2]) as f64 / 1e9;
+            let mut p = Point::at(t, increase / secs);
+            p.interpolated = self
+                .interpolated
+                .get(hi - 2..hi)
+                .is_some_and(|f| f.iter().any(|x| *x));
+            return Some(p);
         }
     }
 }

@@ -64,7 +64,7 @@ pub(crate) use binary::{
 };
 pub(crate) use gauge::{
     AtPoints, GaugeDeriv, GaugeIdelta, GaugeOverTime, GaugeRangeFn, GaugeStepGrid, OverTime,
-    RangeFn,
+    RangeFn, ValuesIrate,
 };
 pub(crate) use rate::{
     counter_increase, increase_point, range_start, CounterGridRate, CounterPairwiseRate,
