@@ -13,7 +13,7 @@
 // checkboxes, gap detection has no step override, a chart shows no events
 // and offers no "+ Add Event", and a chart takes up a theme change only when
 // it next reconfigures for another reason (new data or format) or the page
-// rebuilds it.
+// rebuilds it. Without a host, times are in the browser's local zone.
 
 const DEFAULTS = Object.freeze({
     // Data (line.js, scatter.js, util/utils.js).
@@ -38,6 +38,11 @@ const DEFAULTS = Object.freeze({
     // () -> number. A chart reconfigures when this differs from the value it
     // last drew with, so the page bumps it on a theme change.
     getThemeVersion: () => 0,
+    // () -> 'local' | 'utc'. The zone of the absolute times a chart prints:
+    // its time-axis labels and the date and time in its tooltips. Any other
+    // value is read as 'local'. A chart reconfigures when this differs from
+    // the zone it last drew with, so the page changes it and calls update().
+    getTimeZone: () => 'local',
     // () -> void. Called after a chart changes shared zoom state, so the page
     // can re-render what depends on it.
     redraw: () => {},
@@ -77,3 +82,7 @@ export function resetChartHost() {
 }
 
 export const chartHost = () => host;
+
+// The zone the host asks for: 'utc' when getTimeZone returns 'utc', else
+// 'local'.
+export const timeZone = () => (host.getTimeZone() === 'utc' ? 'utc' : 'local');

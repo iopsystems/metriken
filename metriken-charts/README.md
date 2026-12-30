@@ -57,6 +57,7 @@ machine that built the crate:
   | `fetchQuantileSpectrumForPlot` | the percentile chart's spectrum checkboxes | no checkboxes |
   | `getStepOverride` | gap detection at a coarser step | no step override |
   | `getThemeVersion` | redrawing on a theme change | redrawn on the next data or format change |
+  | `getTimeZone` | `'local'` or `'utc'`: the zone of time-axis labels and tooltip timestamps; any other value is `'local'` | local time |
   | `redraw` | re-rendering the page after a chart changes shared zoom | nothing |
   | `eventsForChart`, `subscribeEvents` | event markers and tags | no events |
   | `eventEditingAllowed`, `openEventForm` | "+ Add Event" on a frozen tooltip | not offered |
@@ -88,7 +89,7 @@ chart.destroy();    // before removing the element
 - `time_range`, by its start and end;
 - `promql_query_total`;
 - `opts.format` or `series_names`, by identity;
-- the host's theme version.
+- the host's theme version or time zone (`getTimeZone`).
 
 It does not redraw for a spec changed in place, or for a change only to the
 entries between the first and the last.

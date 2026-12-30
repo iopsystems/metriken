@@ -1,5 +1,6 @@
 import { visibleLabels } from './util/labels.js';
 import { insertGapNulls, isInfinite } from './util/utils.js';
+import { timeZone } from './host.js';
 
 // Render a decoded display-mode boxplot series (see display.js
 // `decodeDisplayBinary`) as echarts series: a robust median line, plus two
@@ -394,8 +395,12 @@ export function boxplotChartOption(decoded, opts = {}) {
         }),
     );
     const multi = decodedSeries.length > 1;
+    // The chart modules do not draw this option (they build their series
+    // with buildBoxplotSeries and go through base.js applyChartOption); a
+    // page that sets it on its own echart gets the host's zone here.
     return {
         animation: false,
+        useUTC: timeZone() === 'utc',
         tooltip: { trigger: 'axis' },
         legend: multi
             ? { type: 'scroll', top: 0, data: decodedSeries.map((s, i) => seriesLabel(s.metric, i)) }

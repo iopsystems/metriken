@@ -1,4 +1,4 @@
-import { chartHost } from '../host.js';
+import { chartHost, timeZone } from '../host.js';
 
 /**
  * Insert a null data point at each gap in the time series so ECharts
@@ -84,13 +84,26 @@ export function clampToRange(v, range) {
 }
 
 /**
- * Format a timestamp for display
+ * Format a timestamp for display as `YYYY-MM-DD HH:MM:SS`, with the
+ * milliseconds in a smaller span when they are not zero. The date and the
+ * time of day are both in `zone`, which defaults to the host's
+ * (host.js `getTimeZone`).
  * @param {number} timestamp - Unix timestamp in milliseconds
+ * @param {'local'|'utc'} [zone]
  * @returns {string} Formatted date/time string
  */
-export function formatDateTime(timestamp) {
+export function formatDateTime(timestamp, zone = timeZone()) {
     const date = new Date(timestamp);
-    const mainString = `${date.toISOString().slice(0, 10)} ${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}:${String(date.getSeconds()).padStart(2, '0')}`;
-    const msString = date.getMilliseconds() === 0 ? '' : `<span style="font-size: .8em;">.${String(date.getMilliseconds()).padStart(3, '0')}</span>`;
+    const utc = zone === 'utc';
+    const pad = (n, w = 2) => String(n).padStart(w, '0');
+    const year = utc ? date.getUTCFullYear() : date.getFullYear();
+    const month = utc ? date.getUTCMonth() : date.getMonth();
+    const day = utc ? date.getUTCDate() : date.getDate();
+    const hours = utc ? date.getUTCHours() : date.getHours();
+    const minutes = utc ? date.getUTCMinutes() : date.getMinutes();
+    const seconds = utc ? date.getUTCSeconds() : date.getSeconds();
+    const ms = date.getMilliseconds();
+    const mainString = `${pad(year, 4)}-${pad(month + 1)}-${pad(day)} ${pad(hours)}:${pad(minutes)}:${pad(seconds)}`;
+    const msString = ms === 0 ? '' : `<span style="font-size: .8em;">.${pad(ms, 3)}</span>`;
     return `${mainString}${msString}`;
 }
