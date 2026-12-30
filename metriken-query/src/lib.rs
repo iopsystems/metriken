@@ -93,7 +93,9 @@
 //!   once; a gap in a series' rows no longer than `r` (in whole steps) adds
 //!   the counter's increase across it, interpolated across the gap, and a
 //!   longer gap adds nothing. Where the inner expression has a point is
-//!   where it has one over the counters' raw values. Such a counter may be
+//!   where it has one over the counters' raw values (of a process group,
+//!   those of the finest copy with rows around each time, so a series runs
+//!   on where one copy stops and another goes on). Such a counter may be
 //!   read only through `sum` (with `by` or `without`), `+` between two such
 //!   expressions with no matching modifier, `*` or `/` by a positive
 //!   number, `label_replace`, `label_join` and parentheses; any other use
