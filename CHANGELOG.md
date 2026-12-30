@@ -586,8 +586,7 @@ Requires dendro 0.8.1, metriken-exposition 0.28.0 and metriken-storage
 - **Added:** the host's `getTimeZone`, returning `'local'` or `'utc'`, sets
   the zone of a chart's time-axis labels and tooltip timestamps; any other
   value is read as `'local'`. A chart already drawn redraws in the new zone
-  on its next `update()`, keeping its zoom. Without it, times are local, as
-  before.
+  on its next `update()`, keeping its zoom. Without it, times are local.
 - **Fixed:** a tooltip printed the UTC date with the local time of day, so
   in the hours when the local and UTC dates differ it showed the wrong date.
   In every released metriken-charts through 0.1.8.

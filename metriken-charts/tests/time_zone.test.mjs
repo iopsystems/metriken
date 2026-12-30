@@ -63,6 +63,20 @@ test('formatDateTime takes an explicit zone over the host', () => {
     assert.equal(formatDateTime(TS - 678, 'utc'), '2024-01-02 03:04:05');
 });
 
+test('formatDateTime takes every field from the one zone', () => {
+    // 2023-12-31 20:40:05 UTC is 2024-01-01 02:10:05 in Kolkata: the year,
+    // month, day, hour and minute all differ.
+    const ts = Date.UTC(2023, 11, 31, 20, 40, 5);
+    const zone = process.env.TZ;
+    process.env.TZ = 'Asia/Kolkata';
+    try {
+        assert.equal(formatDateTime(ts, 'local'), '2024-01-01 02:10:05');
+        assert.equal(formatDateTime(ts, 'utc'), '2023-12-31 20:40:05');
+    } finally {
+        process.env.TZ = zone;
+    }
+});
+
 // A chart whose echart renders to an SVG string. initEchart reaches the
 // global echarts, as on a page.
 function fakeElement() {
