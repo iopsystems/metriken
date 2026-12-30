@@ -4479,6 +4479,16 @@ where
             return build_adjusted_counter(ctx, sel, name, gap_ns);
         }
     }
+    if let (Some(groups), CounterValues::Unheld, Some(name), false) = (
+        ctx.groups,
+        ctx.counter_values,
+        sel.name.as_deref(),
+        sample_times,
+    ) {
+        if is_counter(ctx.source, name) {
+            return build_grouped_counter_values(ctx, groups, sel, name);
+        }
+    }
     if let Some(groups) = ctx.groups {
         let leaf = match sample_times {
             true => Leaf::SampleTimes(sel),
@@ -4638,27 +4648,164 @@ where
     let series: SeriesSet<'a> = counters
         .into_iter()
         .map(|c| {
-            let timestamps = c.timestamps;
-            let grid = GaugeStepGrid::new(
-                timestamps.clone(),
-                crate::types::GaugeValues::Float(c.values.to_f64()),
-                ctx.start_ns,
-                ctx.end_ns,
-                ctx.step_ns,
-                staleness_ns,
-                matches!(ctx.rate_mode, RateMode::Raw),
-            );
-            let producer = ctx.place(grid).filter(move |p| {
-                let i = timestamps.partition_point(|t| *t <= p.t);
-                match (i.checked_sub(1).map(|k| timestamps[k]), timestamps.get(i)) {
-                    (Some(before), _) if before == p.t => true,
-                    (Some(before), Some(after)) => after - before <= staleness_ns,
-                    _ => false,
-                }
-            });
-            LabeledSeries::new(c.labels, producer)
+            counter_values_series(ctx, c.labels, c.timestamps, c.values.to_f64(), staleness_ns)
         })
         .collect();
+    Ok(Built::Series {
+        series,
+        metric_name: Some(metric_name),
+        metric_name_for_error: Some(metric_name.to_string()),
+    })
+}
+
+/// One series of [`build_counter_values`]: a point at each grid time with
+/// a row at it, or with rows either side of it no more than `staleness_ns`
+/// apart, valued as the gauge read of the rows gives it.
+fn counter_values_series<'a>(
+    ctx: &Ctx<'a>,
+    labels: crate::labels::Labels,
+    timestamps: Vec<u64>,
+    values: Vec<f64>,
+    staleness_ns: u64,
+) -> LabeledSeries<'a> {
+    let grid = GaugeStepGrid::new(
+        timestamps.clone(),
+        crate::types::GaugeValues::Float(values),
+        ctx.start_ns,
+        ctx.end_ns,
+        ctx.step_ns,
+        staleness_ns,
+        matches!(ctx.rate_mode, RateMode::Raw),
+    );
+    let producer = ctx.place(grid).filter(move |p| {
+        let i = timestamps.partition_point(|t| *t <= p.t);
+        match (i.checked_sub(1).map(|k| timestamps[k]), timestamps.get(i)) {
+            (Some(before), _) if before == p.t => true,
+            (Some(before), Some(after)) => after - before <= staleness_ns,
+            _ => false,
+        }
+    });
+    LabeledSeries::new(labels, producer)
+}
+
+/// [`build_counter_values`] over a source whose sources form process
+/// groups. A source of no group is read alone. A group's members are taken
+/// in the rank the per-source combine gives them (finest first, then the
+/// tie rule), each read within its own rows' span: a series takes the first
+/// member's rows, and each later member's rows only outside the stretches
+/// of the members before it, where a stretch runs between two of a
+/// member's rows no more than the staleness apart. So a series runs on
+/// where one copy of a process stops and another goes on, and over each
+/// stretch its values are one member's. The staleness is a step, or the
+/// longest interval among the source's members when that is longer.
+fn build_grouped_counter_values<'a, 'expr>(
+    ctx: &Ctx<'a>,
+    groups: &'a SourceGroups,
+    sel: &'expr parser::VectorSelector,
+    metric_name: &'expr str,
+) -> Result<Built<'a>, QueryError>
+where
+    'expr: 'a,
+{
+    refuse_counter_modifiers(sel)?;
+    let selection = Selection::new(Some(metric_name), &sel.matchers);
+    let read_start = match ctx.rate_mode {
+        RateMode::Grid => ctx.start_ns,
+        RateMode::Raw => ctx.start_ns.saturating_sub(raw_read_back(ctx, 0)),
+    };
+    let mut series: SeriesSet<'a> = Vec::new();
+    for part in &groups.parts {
+        let members = match part {
+            per_source::Part::Single(source) => {
+                if is_counter(source.as_ref(), metric_name) {
+                    let built = build_counter_values(
+                        &ctx.over(source.as_ref()),
+                        sel,
+                        metric_name,
+                        &selection,
+                        read_start,
+                    )?;
+                    if let Built::Series { series: s, .. } = built {
+                        series.extend(s);
+                    }
+                }
+                continue;
+            }
+            per_source::Part::Group(members) => members,
+        };
+        let interval = |m: &per_source::Member| m.source.counter_interval(metric_name).max(0.0);
+        let mut ranked: Vec<&per_source::Member> = members
+            .iter()
+            .filter(|m| is_counter(m.source.as_ref(), metric_name))
+            .collect();
+        ranked.sort_by(|a, b| {
+            interval(a)
+                .total_cmp(&interval(b))
+                .then_with(|| a.cmp_ties(b))
+                .then(a.lo.cmp(&b.lo))
+        });
+        let longest = ranked.iter().map(|m| interval(m)).fold(0.0, f64::max);
+        let staleness_ns = ctx.step_ns.max((longest * 1e9) as u64);
+        let (from, to) = (
+            read_start.saturating_sub(staleness_ns),
+            ctx.end_ns.saturating_add(staleness_ns),
+        );
+        let mut order: Vec<crate::labels::Labels> = Vec::new();
+        // Each label set's rows taken so far, and the stretches of the
+        // members they came from.
+        type Taken = (Vec<(u64, f64)>, Vec<(u64, u64)>);
+        let mut by: std::collections::HashMap<crate::labels::Labels, Taken> =
+            std::collections::HashMap::new();
+        for m in ranked {
+            let (lo, hi) = (from.max(m.lo), to.min(m.hi));
+            if lo > hi {
+                continue;
+            }
+            let Some(read) = m.raw.counters(metric_name, &selection.filter, lo, hi) else {
+                continue;
+            };
+            for c in read.series {
+                if !selection.selects(&c.labels) {
+                    continue;
+                }
+                let rows: Vec<(u64, f64)> = c
+                    .timestamps
+                    .into_iter()
+                    .zip(c.values.to_f64())
+                    .filter(|(t, _)| (lo..=hi).contains(t))
+                    .collect();
+                let stretches: Vec<(u64, u64)> = rows
+                    .iter()
+                    .map(|r| (r.0, r.0))
+                    .chain(
+                        rows.windows(2)
+                            .filter(|w| w[1].0 - w[0].0 <= staleness_ns)
+                            .map(|w| (w[0].0, w[1].0)),
+                    )
+                    .collect();
+                let (taken, covered) = by.entry(c.labels.clone()).or_insert_with(|| {
+                    order.push(c.labels);
+                    (Vec::new(), Vec::new())
+                });
+                let outside = |t: u64| !covered.iter().any(|&(a, b)| (a..=b).contains(&t));
+                let new: Vec<(u64, f64)> = rows.into_iter().filter(|r| outside(r.0)).collect();
+                taken.extend(new);
+                covered.extend(stretches);
+            }
+        }
+        for labels in order {
+            let (mut rows, _) = by.remove(&labels).expect("listed");
+            rows.sort_by_key(|r| r.0);
+            let (timestamps, values) = rows.into_iter().unzip();
+            series.push(counter_values_series(
+                ctx,
+                labels,
+                timestamps,
+                values,
+                staleness_ns,
+            ));
+        }
+    }
     Ok(Built::Series {
         series,
         metric_name: Some(metric_name),
