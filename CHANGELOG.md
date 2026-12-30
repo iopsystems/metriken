@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
-### metriken-query (unreleased)
+### metriken-query 0.54.1
 
 - **Fixed:** over a process group, a read within one interval after a
   member's last row now takes another member's later row there. For a range
