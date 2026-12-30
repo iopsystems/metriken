@@ -43,7 +43,7 @@ use std::sync::{Arc, Mutex};
 use super::Point;
 use crate::histogram_stream::{HistogramRow, HistogramStream, HistogramStreamMeta, Overflow};
 use crate::labels::Labels;
-use crate::types::{CounterStream, Counters, Gauges};
+use crate::types::{CounterStream, CounterValue, Counters, Gauges};
 use crate::DataSource;
 
 /// One member of a process group: one source, or one producer epoch of one
@@ -2029,142 +2029,171 @@ impl DataSource for GroupSource {
     }
 }
 
-/// One member's rows of a counter, for [`adjusted`]: each series' samples
-/// in time order within the member's span, and the member's producer
-/// epoch (`None` for a source with none).
-pub(crate) struct AdjustedRows {
+/// One member's rows of a counter, for [`counter_series`]: its producer
+/// epoch (`None` for a source with none), whether its streams of one label
+/// set are one series' rows (a member of a process group, whose tables are
+/// read together) or each a series of its own (a source read alone, whose
+/// streams of one label set may be the slices of a recording), and its
+/// streams' samples in time order.
+pub(crate) struct CounterRows {
     pub epoch: Option<String>,
+    pub merge: bool,
     pub series: Vec<(Labels, Vec<crate::types::CounterSample>)>,
 }
 
-/// One member's rows of one series, as [`adjusted`] reads them.
-struct AdjustedTrack {
+/// One member's rows of one series, as [`counter_series`] reads them.
+struct Track {
     epoch: Option<String>,
     /// The index of the member the track is of.
     member: usize,
     ts: Vec<u64>,
-    /// The raw value at each row.
     raw: Vec<crate::types::CounterValue>,
-    /// The increase from the first row to each: each step the
-    /// `counter_increase` between two rows no more than the gap apart, and
-    /// nothing across a longer gap.
-    cum: Vec<f64>,
-    /// Per row, the index of its run without a hole (S3, [`runs`]).
-    hole_run: Vec<usize>,
-    /// Per row, the index of its run without a gap longer than the gap.
-    gap_run: Vec<usize>,
+    /// The track's runs without a hole (S3, [`runs`]): where its rows answer
+    /// by themselves.
+    runs: Vec<(u64, u64)>,
 }
 
-impl AdjustedTrack {
-    fn new(
-        (epoch, member): (Option<String>, usize),
-        samples: Vec<crate::types::CounterSample>,
-        gap_ns: u64,
-    ) -> Self {
+impl Track {
+    fn new((epoch, member): (Option<String>, usize), samples: Vec<(u64, CounterValue)>) -> Self {
         let mut ts: Vec<u64> = Vec::with_capacity(samples.len());
         let mut raw = Vec::with_capacity(samples.len());
-        let mut cum = Vec::with_capacity(samples.len());
-        let mut gap_run = Vec::with_capacity(samples.len());
-        let mut prev: Option<crate::types::CounterSample> = None;
-        let mut sum = 0.0;
-        let mut run = 0;
-        for s in samples {
-            if prev.is_some_and(|p| s.ts <= p.ts) {
+        for (t, v) in samples {
+            if ts.last().is_some_and(|p| t <= *p) {
                 continue;
             }
-            if let Some(p) = prev {
-                if s.ts - p.ts <= gap_ns {
-                    sum += super::rate::counter_increase(p.value, s.value);
-                } else {
-                    run += 1;
-                }
-            }
-            ts.push(s.ts);
-            raw.push(s.value);
-            cum.push(sum);
-            gap_run.push(run);
-            prev = Some(s);
+            ts.push(t);
+            raw.push(v);
         }
-        let mut hole_run = Vec::with_capacity(ts.len());
-        let mut k = 0;
-        for (i, (_, last)) in runs(&ts).into_iter().enumerate() {
-            while k < ts.len() && ts[k] <= last {
-                hole_run.push(i);
-                k += 1;
-            }
-        }
+        let runs = runs(&ts);
         Self {
             epoch,
             member,
             ts,
             raw,
-            cum,
-            hole_run,
-            gap_run,
+            runs,
         }
     }
 
-    /// The index of the last row at or before `t`, from `from` on (the
-    /// caller's cursor, which only moves forward).
-    fn at_or_before(&self, from: &mut usize, t: u64) -> Option<usize> {
-        while *from < self.ts.len() && self.ts[*from] <= t {
-            *from += 1;
-        }
-        from.checked_sub(1)
+    /// Whether the gap from row `i` to the next is no hole: both rows are
+    /// in one of the track's runs.
+    fn no_hole(&self, i: usize) -> bool {
+        let k = self.runs.partition_point(|r| r.1 < self.ts[i]);
+        self.runs
+            .get(k)
+            .is_some_and(|r| r.0 <= self.ts[i] && self.ts[i + 1] <= r.1)
     }
 
-    /// The increase across `(a, b]`, interpolated between this track's rows
-    /// `p` and `p + 1` either side of it.
-    fn across(&self, p: usize, (a, b): (u64, u64)) -> f64 {
-        let (t0, t1) = (self.ts[p], self.ts[p + 1]);
-        let d = self.cum[p + 1] - self.cum[p];
-        let span = (t1 - t0) as f64;
-        d * (b - a) as f64 / span
+    /// The median of the up to eight gaps between the track's rows in
+    /// `rows` (indices of the gaps' first rows), as [`runs`] takes it.
+    fn median_gap(&self, rows: std::ops::Range<usize>) -> Option<u64> {
+        let mut gaps: Vec<u64> = rows.map(|i| self.ts[i + 1] - self.ts[i]).collect();
+        if gaps.is_empty() {
+            return None;
+        }
+        gaps.sort_unstable();
+        Some(gaps[gaps.len() / 2])
     }
 }
 
-/// A counter's series read as their own increase so far, at each of `grid`
-/// (in order), over the members of one process group in rank order (finest
-/// first, then the tie rule; a source that forms no group is one member):
-/// the series' value is 0 up to its first row, rises by the counter's
-/// increase between rows, and is flat after its last row. A function that
-/// reads only differences of it (`rate`, `irate`, `increase` of a
-/// subquery) gets the same answer wherever the value's zero lies, and a sum
-/// of such series never drops when one of them stops, restarts or loses a
-/// row.
+/// One series of a counter as [`counter_series`] takes it from a process
+/// group's members: its rows, and between each two the increase so far.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CounterSeries {
+    ts: Vec<u64>,
+    /// Each row's value as stored.
+    raw: Vec<f64>,
+    /// Per row, whether the series' data runs on to the next row: the two
+    /// are no gap apart ([`counter_series`]).
+    joined: Vec<bool>,
+    /// Per row, whether the next row is a hole apart (S3) but no gap: the
+    /// values between them are interpolated.
+    hole: Vec<bool>,
+    /// The series' own increase so far at each row.
+    cum: Vec<f64>,
+}
+
+impl CounterSeries {
+    /// The index of the last row at or before `t`.
+    fn at_or_before(&self, t: u64) -> Option<usize> {
+        self.ts.partition_point(|r| *r <= t).checked_sub(1)
+    }
+
+    /// The value as stored at `t`, and whether it is interpolated: a row's
+    /// at it, else, where the data runs on from the last row before it to
+    /// the next, the last row's value, or across a hole the value
+    /// interpolated between the two (interpolated); `None` before the first
+    /// row, after the last, and in a gap.
+    pub(crate) fn raw_at(&self, t: u64) -> Option<(f64, bool)> {
+        let k = self.at_or_before(t)?;
+        if self.ts[k] == t {
+            return Some((self.raw[k], false));
+        }
+        if !self.joined[k] {
+            return None;
+        }
+        if !self.hole[k] {
+            return Some((self.raw[k], false));
+        }
+        let frac = (t - self.ts[k]) as f64 / (self.ts[k + 1] - self.ts[k]) as f64;
+        Some((self.raw[k] + (self.raw[k + 1] - self.raw[k]) * frac, true))
+    }
+
+    /// The series' own increase so far at `t`: 0 up to its first row,
+    /// interpolated between two rows the data runs on between, flat across a
+    /// gap and after the last row.
+    pub(crate) fn increase_at(&self, t: u64) -> f64 {
+        let Some(k) = self.at_or_before(t) else {
+            return 0.0;
+        };
+        match self.ts.get(k + 1) {
+            Some(&next) if self.joined[k] && self.cum[k + 1] > self.cum[k] => {
+                let frac = (t - self.ts[k]) as f64 / (next - self.ts[k]) as f64;
+                self.cum[k] + (self.cum[k + 1] - self.cum[k]) * frac
+            }
+            _ => self.cum[k],
+        }
+    }
+}
+
+/// A counter's series over the members of one process group in rank order
+/// (finest first, then the tie rule; a source that forms no group is one
+/// member), each with its own increase so far ([`CounterSeries`]).
 ///
-/// The members' rows of a series are taken in time order. Between two
-/// consecutive row times `a` and `b` of any member, the series rises by the
-/// increase across `(a, b]` of the first member, in rank order, with a row
-/// at or before `a` and the next at or after `b` in one run without a hole
-/// (S3, [`runs`]), else of the first with such rows no more than `gap_ns`
-/// apart: each member's increase is its `counter_increase` between its rows,
-/// interpolated linearly between them. So copies of one process count
-/// once. Where no member's rows span `(a, b]`, the series rises by nothing:
-/// across a restart (members of two producer epochs), and across a gap
-/// longer than `gap_ns`. The exception is a hand-over, no more than
-/// `gap_ns` long, from the rows of one series that stop at `a` to rows of
-/// it that start at `b`: between two members of one producer epoch
-/// (copies of one process), the forward difference of their raw values, as
-/// a group `increase` adds it (`group_increase`); between two series of one
-/// label set of one member with no epoch (the slices of a recording a
-/// reader is given as files), the `counter_increase` between them, a
-/// decrease a reset.
+/// The members' rows of a series are taken in rank order: each member's
+/// rows outside the runs without a hole (S3, [`runs`]) of the members
+/// before it. So copies of one process count once, and a series runs on
+/// where one copy stops and another goes on.
 ///
-/// At a grid time between two row times the value is interpolated between
-/// them, so a grid time's value reads rows up to `gap_ns` after it.
-pub(crate) fn adjusted(
-    members: Vec<AdjustedRows>,
-    grid: &[u64],
+/// Between two consecutive rows taken, at `a` and `b`, the series' data
+/// runs on (the two are no gap apart) when `b − a` is no longer than
+/// `gap_ns`, or the two are no hole apart: rows of one member in one of its
+/// runs, or, between two members, `b − a` no more than twice the larger of
+/// the median of the up to eight gaps of the first member's rows up to `a`
+/// and that of the second's from `b`, as [`runs`] decides a hole. A normal
+/// step between rows, late rows included, is therefore no gap whatever
+/// `gap_ns` is. Where the data runs on, the series rises by the counter's
+/// increase between the rows (`counter_increase`, a decrease a reset)
+/// within one member; from one member to another, by the forward
+/// difference of their values, at least 0, between members of one producer
+/// epoch (copies of one process, as `group_increase` adds it), by the
+/// `counter_increase` between two series of one member with no epoch (the
+/// slices of a recording a reader is given as files), and by nothing
+/// otherwise: across a producer restart, and between two sources with no
+/// epoch. Across a gap it rises by nothing.
+///
+/// A row's decision reads the eight rows either side of it, so a caller
+/// reads that far past the times it asks about.
+pub(crate) fn counter_series(
+    members: Vec<CounterRows>,
     gap_ns: u64,
-) -> Vec<(Labels, Vec<f64>)> {
+) -> Vec<(Labels, CounterSeries)> {
     let mut order: Vec<Labels> = Vec::new();
-    let mut tracks: HashMap<Labels, Vec<AdjustedTrack>> = HashMap::new();
+    let mut tracks: HashMap<Labels, Vec<Track>> = HashMap::new();
     for (k, m) in members.into_iter().enumerate() {
-        for (labels, samples) in m.series {
-            let track = AdjustedTrack::new((m.epoch.clone(), k), samples, gap_ns);
+        let mut add = |labels: Labels, samples: Vec<(u64, CounterValue)>| {
+            let track = Track::new((m.epoch.clone(), k), samples);
             if track.ts.is_empty() {
-                continue;
+                return;
             }
             match tracks.get_mut(&labels) {
                 Some(v) => v.push(track),
@@ -2173,100 +2202,150 @@ pub(crate) fn adjusted(
                     tracks.insert(labels, vec![track]);
                 }
             }
+        };
+        let samples = |s: Vec<crate::types::CounterSample>| s.into_iter().map(|x| (x.ts, x.value));
+        if m.merge {
+            // A member's streams of one label set are one series' rows.
+            let mut by: Vec<(Labels, Vec<(u64, CounterValue)>)> = Vec::new();
+            for (labels, s) in m.series {
+                match by.iter_mut().find(|(l, _)| *l == labels) {
+                    Some((_, rows)) => rows.extend(samples(s)),
+                    None => by.push((labels, samples(s).collect())),
+                }
+            }
+            for (labels, mut rows) in by {
+                rows.sort_by_key(|r| r.0);
+                add(labels, rows);
+            }
+        } else {
+            for (labels, s) in m.series {
+                add(labels, samples(s).collect());
+            }
         }
     }
     order
         .into_iter()
         .map(|labels| {
             let tracks = tracks.remove(&labels).expect("listed");
-            let values = adjusted_series(&tracks, grid, gap_ns);
-            (labels, values)
+            (labels, take_rows(&tracks, gap_ns))
         })
         .collect()
 }
 
-/// [`adjusted`] for one series' tracks.
-fn adjusted_series(tracks: &[AdjustedTrack], grid: &[u64], gap_ns: u64) -> Vec<f64> {
-    let mut events: Vec<u64> = tracks.iter().flat_map(|t| t.ts.iter().copied()).collect();
-    events.sort_unstable();
-    events.dedup();
-    // The increase across each interval `(events[j - 1], events[j]]`, at
-    // `j`, and the sum of them to each event.
-    let mut delta = vec![0.0; events.len()];
-    let mut cum = vec![0.0; events.len()];
-    let mut cursors = vec![0usize; tracks.len()];
-    for j in 1..events.len() {
-        let (a, b) = (events[j - 1], events[j]);
-        let rows: Vec<Option<usize>> = tracks
-            .iter()
-            .zip(cursors.iter_mut())
-            .map(|(t, c)| t.at_or_before(c, a))
-            .collect();
-        // The row before `(a, b]` and the one after, of one track.
-        let spans = |k: usize, run: fn(&AdjustedTrack) -> &[usize]| -> Option<usize> {
-            let t = &tracks[k];
-            let p = rows[k]?;
-            (p + 1 < t.ts.len() && run(t)[p] == run(t)[p + 1]).then_some(p)
-        };
-        let found = (0..tracks.len())
-            .find_map(|k| spans(k, |t| &t.hole_run).map(|p| (k, p)))
-            .or_else(|| (0..tracks.len()).find_map(|k| spans(k, |t| &t.gap_run).map(|p| (k, p))));
-        let d = match found {
-            Some((k, p)) => tracks[k].across(p, (a, b)),
-            None if b - a <= gap_ns => handover(tracks, &rows, (a, b)),
-            None => 0.0,
-        };
-        delta[j] = d;
-        cum[j] = cum[j - 1] + d;
-    }
-    grid.iter()
-        .map(|&g| {
-            let i = events.partition_point(|e| *e <= g);
-            let Some(j) = i.checked_sub(1) else {
-                return 0.0;
-            };
-            match events.get(j + 1) {
-                Some(&next) if delta[j + 1] > 0.0 => {
-                    let frac = (g - events[j]) as f64 / (next - events[j]) as f64;
-                    cum[j] + delta[j + 1] * frac
-                }
-                _ => cum[j],
-            }
-        })
-        .collect()
+/// Whether `t` is in one of `spans` (sorted, disjoint, both ends included).
+fn in_spans(spans: &[(u64, u64)], t: u64) -> bool {
+    let k = spans.partition_point(|s| s.1 < t);
+    spans.get(k).is_some_and(|s| s.0 <= t)
 }
 
-/// The rise across `(a, b]` where no member's rows span it, from a track
-/// whose rows stop at `a` to another whose rows start at `b`: the forward
-/// difference of their raw values between members of one producer epoch,
-/// the `counter_increase` between two tracks of one member with no epoch,
-/// and nothing otherwise (two epochs, or two sources without one).
-fn handover(tracks: &[AdjustedTrack], rows: &[Option<usize>], (a, b): (u64, u64)) -> f64 {
-    let ends = tracks
-        .iter()
-        .zip(rows)
-        .filter_map(|(t, p)| p.filter(|p| t.ts[*p] == a).map(|p| (t, p)));
-    for (from, p) in ends {
-        let rise = tracks.iter().zip(rows).find_map(|(to, q)| {
-            let q = q.map_or(0, |q| q + 1);
-            if std::ptr::eq(to, from) || to.ts.get(q) != Some(&b) {
-                return None;
+/// The union of two lists of sorted, disjoint spans, sorted and disjoint.
+fn union_spans(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() || j < b.len() {
+        let next = match (a.get(i), b.get(j)) {
+            (Some(x), Some(y)) if x.0 <= y.0 => {
+                i += 1;
+                *x
             }
-            match (&from.epoch, &to.epoch) {
-                (Some(x), Some(y)) if x == y => {
-                    Some((to.raw[q].as_f64() - from.raw[p].as_f64()).max(0.0))
-                }
-                (None, None) if to.member == from.member => {
-                    Some(super::rate::counter_increase(from.raw[p], to.raw[q]))
-                }
-                _ => None,
+            (Some(x), None) => {
+                i += 1;
+                *x
             }
-        });
-        if let Some(rise) = rise {
-            return rise;
+            (_, Some(y)) => {
+                j += 1;
+                *y
+            }
+            (None, None) => unreachable!(),
+        };
+        match out.last_mut() {
+            Some(last) if next.0 <= last.1 => last.1 = last.1.max(next.1),
+            _ => out.push(next),
         }
     }
-    0.0
+    out
+}
+
+/// [`counter_series`] for one series' tracks, in rank order.
+fn take_rows(tracks: &[Track], gap_ns: u64) -> CounterSeries {
+    // The rows taken, as (time, track, row), and the runs of the tracks
+    // taken so far.
+    let mut taken: Vec<(u64, usize, usize)> = Vec::new();
+    let mut covered: Vec<(u64, u64)> = Vec::new();
+    for (k, track) in tracks.iter().enumerate() {
+        let before = taken.len();
+        taken.extend(
+            track
+                .ts
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| !in_spans(&covered, **t))
+                .map(|(i, t)| (*t, k, i)),
+        );
+        if before > 0 && taken.len() > before {
+            // Only rows outside the earlier runs were taken, so no two
+            // rows share a time.
+            taken.sort_unstable_by_key(|r| r.0);
+        }
+        covered = union_spans(&covered, &track.runs);
+    }
+    let mut out = CounterSeries {
+        ts: Vec::with_capacity(taken.len()),
+        raw: Vec::with_capacity(taken.len()),
+        joined: Vec::with_capacity(taken.len()),
+        hole: Vec::with_capacity(taken.len()),
+        cum: Vec::with_capacity(taken.len()),
+    };
+    let mut sum = 0.0;
+    for (n, &(t, k, i)) in taken.iter().enumerate() {
+        if let Some(&(a, j, p)) = n.checked_sub(1).map(|m| &taken[m]) {
+            let (from, to) = (&tracks[j], &tracks[k]);
+            let (no_hole, rise) = if j == k && i == p + 1 {
+                (
+                    from.no_hole(p),
+                    super::rate::counter_increase(from.raw[p], to.raw[i]),
+                )
+            } else {
+                let typical = match (
+                    from.median_gap(p.saturating_sub(8)..p),
+                    to.median_gap(i..(i + 8).min(to.ts.len() - 1)),
+                ) {
+                    (Some(x), Some(y)) => Some(x.max(y)),
+                    (x, y) => x.or(y),
+                };
+                let no_hole = typical.is_some_and(|g| t - a <= g.saturating_mul(2));
+                let rise = match (&from.epoch, &to.epoch) {
+                    (Some(x), Some(y)) if x == y => forward(from.raw[p], to.raw[i]),
+                    (None, None) if from.member == to.member => {
+                        super::rate::counter_increase(from.raw[p], to.raw[i])
+                    }
+                    _ => 0.0,
+                };
+                (no_hole, rise)
+            };
+            let joined = no_hole || t - a <= gap_ns;
+            out.joined.push(joined);
+            out.hole.push(!no_hole);
+            if joined {
+                sum += rise;
+            }
+        }
+        out.ts.push(t);
+        out.raw.push(tracks[k].raw[i].as_f64());
+        out.cum.push(sum);
+    }
+    out.joined.push(false);
+    out.hole.push(false);
+    out
+}
+
+/// The forward difference from `p` to `c`, at least 0: exact between two
+/// integers.
+fn forward(p: CounterValue, c: CounterValue) -> f64 {
+    match (p, c) {
+        (CounterValue::Int(p), CounterValue::Int(c)) => c.saturating_sub(p) as f64,
+        (p, c) => (c.as_f64() - p.as_f64()).max(0.0),
+    }
 }
 
 #[cfg(test)]

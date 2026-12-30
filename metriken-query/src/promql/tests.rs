@@ -6762,45 +6762,54 @@ fn a_rate_of_a_subquery_holds_its_last_value_for_a_step() {
     }
 }
 
-/// Across a gap in a counter's rows (1100 s to 1130 s), a subquery's inner
-/// points are only at the samples either side of it, as under
-/// [`a_rate_of_a_subquery_has_no_points_the_counter_did_not_read`], so its
-/// rate and the selector's both interpolate between those samples, except
-/// where a window starts within a step after the gap's start.
+/// Across a hole in a counter's rows (1100 s to 1130 s) no longer than the
+/// range, a subquery's inner points run on, their values interpolated
+/// across it, so `rate` and `increase` of the subquery read the increase
+/// across the hole where a window starts in it (1165 s to 1185 s), where
+/// the selector starts its window at the first row after the hole. Every
+/// other point is the selector's. `deriv` reads the raw values, also
+/// interpolated across the hole.
 #[test]
-fn a_rate_of_a_subquery_across_a_gap_in_a_counter() {
+fn a_rate_of_a_subquery_interpolates_across_a_hole_no_longer_than_the_range() {
     let engine = QueryEngine::new(Arc::new(subquery_gap_source()));
+    // The counter's value at `s` seconds: 10/s to 1100 s, 2000 at 1130 s
+    // and 30/s after, and across the hole interpolated.
+    let value = |s: f64| {
+        if s <= 1100.0 {
+            (s - 1000.0) * 10.0
+        } else if s < 1130.0 {
+            1000.0 + (s - 1100.0) / 30.0 * 1000.0
+        } else {
+            2000.0 + (s - 1130.0) * 30.0
+        }
+    };
     for (sub, sel) in [
         ("rate(c[1m:5s])", "rate(c[1m])"),
         ("increase(c[1m:5s])", "increase(c[1m])"),
     ] {
-        let mut got = range_values(&engine, sub, 1060.0, 1200.0, 5.0).remove(0);
-        let mut want = range_values(&engine, sel, 1060.0, 1200.0, 5.0).remove(0);
+        let got = range_values(&engine, sub, 1060.0, 1200.0, 5.0).remove(0);
+        let want = range_values(&engine, sel, 1060.0, 1200.0, 5.0).remove(0);
         assert_eq!(got.len(), 29, "{sub}");
-        // The window at 1165 s starts at 1105 s, in the gap: the inner point
-        // at 1100 s is within the subquery's reach of a step, so the
-        // subquery interpolates its left edge across the gap, where the
-        // selector, whose reach is the counter's interval, starts it at
-        // 1130 s.
-        let (g, w) = (got.remove(21), want.remove(21));
-        assert_eq!(got, want, "{sub}");
-        let (left, right) = (1000.0 + 1000.0 / 6.0, 2000.0 + 35.0 * 30.0);
-        let (g_want, w_want) = if sub.starts_with("rate") {
-            ((right - left) / 60.0, (right - 2000.0) / 35.0)
-        } else {
-            // The selector's increase is over the part of the window read.
-            (right - left, right - 2000.0)
-        };
-        assert_eq!(g.0, 1165.0);
-        assert!((g.1 - g_want).abs() < 1e-9, "{sub}: {g:?}");
-        assert!((w.1 - w_want).abs() < 1e-9, "{sel}: {w:?}");
+        for (g, w) in got.iter().zip(&want) {
+            assert_eq!(g.0, w.0);
+            if (1165.0..=1185.0).contains(&g.0) {
+                let d = value(g.0) - value(g.0 - 60.0);
+                let d = if sub.starts_with("rate") { d / 60.0 } else { d };
+                assert!((g.1 - d).abs() < 1e-9, "{sub}: {g:?}, want {d}");
+            } else {
+                assert_eq!(g, w, "{sub}");
+            }
+        }
     }
-    // At 1130 s the window `(1070 s, 1130 s]` holds the points at 1075 s,
-    // …, 1100 s (750 to 1000) and 1130 s (2000), a least-squares slope of
-    // 3175/139; a value held to 1105 s (1000) would make it 21.43.
+    // At 1130 s the window `(1070 s, 1130 s]` holds the inner points at
+    // 1075 s, …, 1130 s.
     let d = range_values(&engine, "deriv(c[1m:5s])", 1130.0, 1130.0, 1.0);
-    let slope = 3175.0 / 139.0;
-    assert!((d[0][0].1 - slope).abs() < 1e-9, "{d:?}");
+    let xs: Vec<f64> = (0..12).map(|k| 1075.0 + 5.0 * k as f64).collect();
+    let mx = xs.iter().sum::<f64>() / 12.0;
+    let my = xs.iter().map(|x| value(*x)).sum::<f64>() / 12.0;
+    let slope = xs.iter().map(|x| (x - mx) * (value(*x) - my)).sum::<f64>()
+        / xs.iter().map(|x| (x - mx) * (x - mx)).sum::<f64>();
+    assert!((d[0][0].1 - slope).abs() < 1e-9, "{d:?}, want {slope}");
 }
 
 /// A function of a subquery over an interpolated inner point is
@@ -7174,9 +7183,9 @@ fn a_nested_subquery_past_a_series_end_is_evaluated() {
 /// The read past the query's end for a subquery's next inner points does
 /// not grow with the recording after it: over a counter read for four days,
 /// `rate(c[1m:10s])` at 1200 s, with one series ending at 1150 s, reads no
-/// further than twice the range past its inner grid's end: the lookahead's
-/// span, and the span after it that the increase so far at its last point
-/// interpolates over.
+/// further than the lookahead's span past its inner grid's end, a step
+/// past that, and the range and 24 of the counter's intervals after it,
+/// which decide whether the rows there are a gap apart.
 #[test]
 fn a_subquery_reads_no_further_than_its_range_past_the_query() {
     let source = Arc::new(CounterReadStarts {
@@ -7196,14 +7205,14 @@ fn a_subquery_reads_no_further_than_its_range_past_the_query() {
             .unwrap_or_else(|e| panic!("{q}: {e}"));
         let furthest = source.ends.lock().unwrap().iter().copied().max().unwrap();
         // The grid ends at 1210 s (the query's end with its slack, rounded
-        // up to the step), the lookahead's at 1270 s, and the counter's
-        // increase so far is read a range past that, to 1330 s. Nested, the
-        // outer lookahead's inner grid ends at 1270 s and its inner subquery
-        // reads to 1400 s.
+        // up to the step), the lookahead's at 1270 s, evaluated a step past
+        // that, to 1280 s, and the counter is read 60 s and 24 intervals of
+        // 10 s past that, to 1580 s. Nested, the outer lookahead's inner
+        // grid ends at 1270 s and its inner subquery's evaluation at 1350 s.
         let bound = if q.starts_with("rate(rate") {
-            1400
+            1650
         } else {
-            1330
+            1580
         };
         assert!(furthest <= bound * 1_000_000_000, "{q}: read to {furthest}");
     }
@@ -11509,7 +11518,9 @@ fn a_subquery_reads_a_counter_only_through_sums() {
             "sum by (i) (c)",
             "sum without (i) (c)",
             "c + c",
+            "(c + c) * 2",
             "sum(c) + sum(r)",
+            "(sum(c) + sum(r)) / 2",
             "c * 2",
             "2 * c",
             "c / 2",
@@ -11548,7 +11559,9 @@ fn a_subquery_reads_a_counter_only_through_sums() {
             ("c + on(i) c", "+ with on or ignoring"),
             ("c + ignoring(i) c", "+ with on or ignoring"),
             ("c * on(i) group_left c", "* with on or ignoring"),
-            ("max_over_time(c[1m:5s])", "max_over_time"),
+            ("max_over_time(c[1m:5s])", "max_over_time of a subquery"),
+            ("deriv(c[1m:20s])", "deriv of a subquery"),
+            ("deriv(sum(c)[1m:20s])", "deriv of a subquery"),
             ("abs(c)", "abs"),
             ("timestamp(c)", "timestamp"),
         ] {
@@ -11565,6 +11578,46 @@ fn a_subquery_reads_a_counter_only_through_sums() {
     for inner in ["c", "max(c)", "c - c", "avg(c) > 0"] {
         let q = format!("deriv(({inner})[1m:5s])");
         at(&q).unwrap_or_else(|e| panic!("{q}: {e}"));
+    }
+}
+
+/// Inside the subquery of `rate`, `irate` or `increase`, `+` between two
+/// counter expressions is refused below an operation that merges series
+/// (`sum`, `label_replace`, `label_join`): a series of the sum has a point
+/// only where both operands have one, which the merge does not see, so a
+/// host missing one operand would still add the other. The error names
+/// two alternatives, and both run.
+#[test]
+fn a_subquery_refuses_a_sum_of_two_counters_below_a_merge() {
+    let engine = QueryEngine::new(Arc::new(subquery_rate_source()));
+    let at = |q: &str| engine.query_range(q, 1180.0, 1180.0, 1.0);
+    for f in ["rate", "irate", "increase"] {
+        for inner in [
+            "sum(c + r)",
+            "sum by (i) (c + r)",
+            "sum(2 * (c + r))",
+            "sum(sum(c) + sum(r))",
+            "label_replace(c + r, \"j\", \"$1\", \"i\", \"(.*)\")",
+            "label_join(c + r, \"j\", \"-\", \"i\")",
+            "sum(label_replace(c, \"j\", \"x\", \"\", \"\") + r)",
+        ] {
+            let q = format!("{f}(({inner})[1m:5s])");
+            let err = at(&q).map(|_| ()).unwrap_err().to_string();
+            assert!(
+                err.contains("+ between two counter expressions below sum")
+                    && err.contains(&format!("{f}((sum(a) + sum(b))[5m:15s])"))
+                    && err.contains(&format!("sum({f}(a[1m]) + {f}(b[1m]))")),
+                "{q}: {err}"
+            );
+        }
+        for alternative in [
+            format!("{f}((sum(c) + sum(r))[1m:5s])"),
+            format!("sum({f}(c[1m]) + {f}(r[1m]))"),
+            format!("{f}((c + r)[1m:5s])"),
+            format!("{f}((2 * (c + r))[1m:5s])"),
+        ] {
+            at(&alternative).unwrap_or_else(|e| panic!("{alternative}: {e}"));
+        }
     }
 }
 

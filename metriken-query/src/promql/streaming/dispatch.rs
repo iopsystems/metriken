@@ -576,16 +576,15 @@ struct Ctx<'a> {
 enum CounterValues {
     /// Refused: a counter is read through `rate` and its kin.
     Refused,
-    /// Its values as read ([`build_counter_values`]), at the points between
-    /// its first and last samples with no gap wider than the hold around
-    /// them: inside the subquery of `deriv`, and the raw evaluation of the
-    /// subquery of `rate`, `irate` or `increase`, which says where the inner
-    /// expression has points.
-    Unheld,
-    /// Its own increase so far ([`build_adjusted_counter`]), with gaps
-    /// longer than the value (nanoseconds) adding nothing: the evaluation
-    /// of the subquery of `rate`, `irate` or `increase` that gives the inner
-    /// points' values.
+    /// Its values as read ([`build_unheld_counter`]), at the points between
+    /// two rows no gap apart, a gap being longer than the value
+    /// (nanoseconds) and no normal step between rows: inside the subquery
+    /// of `deriv`, and the raw evaluation of the subquery of `rate`, `irate`
+    /// or `increase`, which says where the inner expression has points.
+    Unheld(u64),
+    /// Its own increase so far ([`build_adjusted_counter`]), with gaps, as
+    /// for `Unheld`, adding nothing: the evaluation of the subquery of
+    /// `rate`, `irate` or `increase` that gives the inner points' values.
     Adjusted(u64),
 }
 
@@ -2516,14 +2515,28 @@ fn positive_number(expr: &Expr) -> bool {
 /// `expr`: [`InnerKind::Adjusted`] when it reads a bare counter of
 /// `source`, which it may do only through a bare selector, `sum` (with `by`
 /// or `without`), `+` between two such expressions with no matching
-/// modifier, `*` or `/` by a positive number literal, `label_replace`,
-/// `label_join` and parentheses; any other way is refused, as is a counter
-/// selector with `offset` or `@`. A function of a range or of a subquery
-/// is evaluated on its own and reads no bare counter here, except a
-/// `*_over_time` of a subquery that reads one, which is refused.
+/// modifier and nothing above it that merges series (`sum`,
+/// `label_replace`, `label_join`), `*` or `/` by a positive number
+/// literal, `label_replace`, `label_join` and parentheses; any other way is
+/// refused, as is a counter selector with `offset` or `@`. A function of a
+/// range, or `rate`, `irate` or `increase` of a subquery, is evaluated on
+/// its own and reads no bare counter here; any other function of a
+/// subquery that reads one is refused.
 fn classify(source: &dyn DataSource, expr: &Expr, outer: &str) -> Result<InnerKind, QueryError> {
+    classify_below(source, expr, outer, false)
+}
+
+/// [`classify`], with `merged` saying whether an operation above `expr`
+/// merges series (`sum`, `label_replace`, `label_join`).
+fn classify_below(
+    source: &dyn DataSource,
+    expr: &Expr,
+    outer: &str,
+    merged: bool,
+) -> Result<InnerKind, QueryError> {
     use InnerKind::{Adjusted, Raw};
-    let kind = |e: &Expr| classify(source, e, outer);
+    let kind = |e: &Expr| classify_below(source, e, outer, merged);
+    let merging = |e: &Expr| classify_below(source, e, outer, true);
     Ok(match expr {
         Expr::Paren(p) => kind(&p.expr)?,
         Expr::VectorSelector(sel) => match sel.name.as_deref() {
@@ -2538,7 +2551,7 @@ fn classify(source: &dyn DataSource, expr: &Expr, outer: &str) -> Result<InnerKi
                 Some(p) => kind(p)?,
                 None => Raw,
             };
-            match (kind(&agg.expr)?, param) {
+            match (merging(&agg.expr)?, param) {
                 (Raw, Raw) => Raw,
                 (Adjusted, Raw) if agg.op.to_string() == "sum" => Adjusted,
                 _ => return Err(refused_inner(outer, &agg.op.to_string())),
@@ -2564,6 +2577,9 @@ fn classify(source: &dyn DataSource, expr: &Expr, outer: &str) -> Result<InnerKi
                     .modifier
                     .as_ref()
                     .is_none_or(|m| !m.return_bool && m.matching.is_none());
+            if plain && op == "+" && (l, r) == (Adjusted, Adjusted) && merged {
+                return Err(refused_sum_of_pair(outer));
+            }
             let accepted = plain
                 && match op.as_str() {
                     "+" => (l, r) == (Adjusted, Adjusted),
@@ -2586,13 +2602,21 @@ fn classify(source: &dyn DataSource, expr: &Expr, outer: &str) -> Result<InnerKi
         Expr::Call(call) => {
             if matches!(call.func.name, "label_replace" | "label_join") {
                 return match call.args.args.first() {
-                    Some(arg) => kind(arg),
+                    Some(arg) => merging(arg),
                     None => Ok(Raw),
                 };
             }
             if let Some(Expr::Subquery(sq)) = range_arg(call) {
-                if is_over_time(call.func.name) && kind(&sq.expr)? == Adjusted {
-                    return Err(refused_inner(outer, call.func.name));
+                // `rate`, `irate` and `increase` of a subquery read its
+                // counters as their own increase so far themselves.
+                if matches!(call.func.name, "rate" | "irate" | "increase") {
+                    return Ok(Raw);
+                }
+                if classify(source, &sq.expr, outer)? == Adjusted {
+                    return Err(refused_inner(
+                        outer,
+                        &format!("{} of a subquery", call.func.name),
+                    ));
                 }
                 return Ok(Raw);
             }
@@ -2609,6 +2633,18 @@ fn classify(source: &dyn DataSource, expr: &Expr, outer: &str) -> Result<InnerKi
         },
         _ => Raw,
     })
+}
+
+/// The error for `+` between two expressions that read a bare counter
+/// below an operation that merges series, inside the subquery of `outer`:
+/// a series of the sum has a point only where both have one, which the
+/// merge would not see.
+fn refused_sum_of_pair(outer: &str) -> QueryError {
+    QueryError::Unsupported(format!(
+        "{outer} of a subquery does not read + between two counter expressions below sum, \
+         label_replace or label_join: add the sums, as in {outer}((sum(a) + sum(b))[5m:15s]), \
+         or apply {outer} to each counter first, as in sum({outer}(a[1m]) + {outer}(b[1m]))"
+    ))
 }
 
 /// `rate`, `irate`, `increase` or `deriv` of a subquery `expr[range:step]`:
@@ -2747,7 +2783,7 @@ where
         expr: &sq.expr,
         lookback,
         step_ns,
-        counter_values: CounterValues::Unheld,
+        counter_values: CounterValues::Unheld(gap_ns),
         beyond,
     };
     let evaluate = |from: u64, to: u64| -> Result<Vec<InnerSeries>, QueryError> {
@@ -2875,7 +2911,8 @@ where
 /// The inner points of `series` (and each one's first past the grid,
 /// `next`) with their values taken from `values`, the inner expression's
 /// points with each counter read as its increase so far, matched by labels
-/// and time: a point with no match is dropped. A value below the one
+/// and time: a point with no match, or with an infinite value, is
+/// dropped. A value below the one
 /// before it is raised to it, so the rounding of a float sum is not read
 /// as a reset; a point is interpolated where either evaluation's is.
 fn adjust(series: &mut [InnerSeries], next: &mut [Option<InnerPoint>], values: Vec<InnerSeries>) {
@@ -2886,7 +2923,8 @@ fn adjust(series: &mut [InnerSeries], next: &mut [Option<InnerPoint>], values: V
     let at = |labels: &crate::labels::Labels, t: u64| -> Option<(f64, bool)> {
         let (ts, vs, fs) = by.get(labels)?;
         let i = ts.binary_search(&t).ok()?;
-        Some((vs[i], fs[i]))
+        // An infinite value (a factor that overflows) gives no point.
+        vs[i].is_finite().then_some((vs[i], fs[i]))
     };
     for ((labels, ts, vs, fs), next) in series.iter_mut().zip(next.iter_mut()) {
         let (mut ts2, mut vs2, mut fs2) = (Vec::new(), Vec::new(), Vec::new());
@@ -4472,21 +4510,15 @@ fn build_vector_selector_with<'a, 'expr>(
 where
     'expr: 'a,
 {
-    if let (CounterValues::Adjusted(gap_ns), Some(name), false) =
-        (ctx.counter_values, sel.name.as_deref(), sample_times)
-    {
-        if is_counter(ctx.source, name) {
-            return build_adjusted_counter(ctx, sel, name, gap_ns);
-        }
-    }
-    if let (Some(groups), CounterValues::Unheld, Some(name), false) = (
-        ctx.groups,
-        ctx.counter_values,
-        sel.name.as_deref(),
-        sample_times,
-    ) {
-        if is_counter(ctx.source, name) {
-            return build_grouped_counter_values(ctx, groups, sel, name);
+    if let (Some(name), false) = (sel.name.as_deref(), sample_times) {
+        match ctx.counter_values {
+            CounterValues::Adjusted(gap_ns) if is_counter(ctx.source, name) => {
+                return build_adjusted_counter(ctx, sel, name, gap_ns);
+            }
+            CounterValues::Unheld(gap_ns) if is_counter(ctx.source, name) => {
+                return build_unheld_counter(ctx, sel, name, gap_ns);
+            }
+            _ => {}
         }
     }
     if let Some(groups) = ctx.groups {
@@ -4519,9 +4551,6 @@ where
         ctx.end_ns,
         ctx.step_ns,
     ) else {
-        if ctx.counter_values == CounterValues::Unheld && is_counter(ctx.source, metric_name) {
-            return build_counter_values(ctx, sel, metric_name, &selection, read_start);
-        }
         // A bare selector reads gauges. A counter is read through rate() or
         // irate(), and saying so beats reporting a metric the source holds as
         // missing. Asked only on this path, so a found gauge costs nothing.
@@ -4613,206 +4642,6 @@ fn is_counter(source: &dyn DataSource, name: &str) -> bool {
     source.counter_names().iter().any(|n| n == name)
 }
 
-/// A bare selector of counter `name` inside a subquery read as it is
-/// ([`CounterValues::Unheld`]): each series' values with no reset handling,
-/// placed as a gauge's are ([`GaugeStepGrid`]), held a step, or the
-/// counter's interval when that is longer, past each sample, and kept only
-/// where a sample is at the point or the samples either side of it are no
-/// further apart than that hold: none past the last sample, and none in a
-/// gap. An integer value above 2^53 is rounded.
-fn build_counter_values<'a, 'expr>(
-    ctx: &Ctx<'a>,
-    sel: &parser::VectorSelector,
-    metric_name: &'expr str,
-    selection: &Selection,
-    read_start: u64,
-) -> Result<Built<'a>, QueryError>
-where
-    'expr: 'a,
-{
-    refuse_counter_modifiers(sel)?;
-    let interval_s = ctx.source.counter_interval(metric_name).max(0.0);
-    let staleness_ns = ctx.step_ns.max((interval_s * 1e9) as u64);
-    let mut counters = ctx
-        .source
-        .counters(
-            metric_name,
-            &selection.filter,
-            read_start.saturating_sub(staleness_ns),
-            // A point needs the sample after it, which may be past the end.
-            ctx.end_ns.saturating_add(staleness_ns),
-        )
-        .map(|c| c.series)
-        .unwrap_or_default();
-    selection.retain(&mut counters, |c| &c.labels);
-    let series: SeriesSet<'a> = counters
-        .into_iter()
-        .map(|c| {
-            counter_values_series(ctx, c.labels, c.timestamps, c.values.to_f64(), staleness_ns)
-        })
-        .collect();
-    Ok(Built::Series {
-        series,
-        metric_name: Some(metric_name),
-        metric_name_for_error: Some(metric_name.to_string()),
-    })
-}
-
-/// One series of [`build_counter_values`]: a point at each grid time with
-/// a row at it, or with rows either side of it no more than `staleness_ns`
-/// apart, valued as the gauge read of the rows gives it.
-fn counter_values_series<'a>(
-    ctx: &Ctx<'a>,
-    labels: crate::labels::Labels,
-    timestamps: Vec<u64>,
-    values: Vec<f64>,
-    staleness_ns: u64,
-) -> LabeledSeries<'a> {
-    let grid = GaugeStepGrid::new(
-        timestamps.clone(),
-        crate::types::GaugeValues::Float(values),
-        ctx.start_ns,
-        ctx.end_ns,
-        ctx.step_ns,
-        staleness_ns,
-        matches!(ctx.rate_mode, RateMode::Raw),
-    );
-    let producer = ctx.place(grid).filter(move |p| {
-        let i = timestamps.partition_point(|t| *t <= p.t);
-        match (i.checked_sub(1).map(|k| timestamps[k]), timestamps.get(i)) {
-            (Some(before), _) if before == p.t => true,
-            (Some(before), Some(after)) => after - before <= staleness_ns,
-            _ => false,
-        }
-    });
-    LabeledSeries::new(labels, producer)
-}
-
-/// [`build_counter_values`] over a source whose sources form process
-/// groups. A source of no group is read alone. A group's members are taken
-/// in the rank the per-source combine gives them (finest first, then the
-/// tie rule), each read within its own rows' span: a series takes the first
-/// member's rows, and each later member's rows only outside the stretches
-/// of the members before it, where a stretch runs between two of a
-/// member's rows no more than the staleness apart. So a series runs on
-/// where one copy of a process stops and another goes on, and over each
-/// stretch its values are one member's. The staleness is a step, or the
-/// longest interval among the source's members when that is longer.
-fn build_grouped_counter_values<'a, 'expr>(
-    ctx: &Ctx<'a>,
-    groups: &'a SourceGroups,
-    sel: &'expr parser::VectorSelector,
-    metric_name: &'expr str,
-) -> Result<Built<'a>, QueryError>
-where
-    'expr: 'a,
-{
-    refuse_counter_modifiers(sel)?;
-    let selection = Selection::new(Some(metric_name), &sel.matchers);
-    let read_start = match ctx.rate_mode {
-        RateMode::Grid => ctx.start_ns,
-        RateMode::Raw => ctx.start_ns.saturating_sub(raw_read_back(ctx, 0)),
-    };
-    let mut series: SeriesSet<'a> = Vec::new();
-    for part in &groups.parts {
-        let members = match part {
-            per_source::Part::Single(source) => {
-                if is_counter(source.as_ref(), metric_name) {
-                    let built = build_counter_values(
-                        &ctx.over(source.as_ref()),
-                        sel,
-                        metric_name,
-                        &selection,
-                        read_start,
-                    )?;
-                    if let Built::Series { series: s, .. } = built {
-                        series.extend(s);
-                    }
-                }
-                continue;
-            }
-            per_source::Part::Group(members) => members,
-        };
-        let interval = |m: &per_source::Member| m.source.counter_interval(metric_name).max(0.0);
-        let mut ranked: Vec<&per_source::Member> = members
-            .iter()
-            .filter(|m| is_counter(m.source.as_ref(), metric_name))
-            .collect();
-        ranked.sort_by(|a, b| {
-            interval(a)
-                .total_cmp(&interval(b))
-                .then_with(|| a.cmp_ties(b))
-                .then(a.lo.cmp(&b.lo))
-        });
-        let longest = ranked.iter().map(|m| interval(m)).fold(0.0, f64::max);
-        let staleness_ns = ctx.step_ns.max((longest * 1e9) as u64);
-        let (from, to) = (
-            read_start.saturating_sub(staleness_ns),
-            ctx.end_ns.saturating_add(staleness_ns),
-        );
-        let mut order: Vec<crate::labels::Labels> = Vec::new();
-        // Each label set's rows taken so far, and the stretches of the
-        // members they came from.
-        type Taken = (Vec<(u64, f64)>, Vec<(u64, u64)>);
-        let mut by: std::collections::HashMap<crate::labels::Labels, Taken> =
-            std::collections::HashMap::new();
-        for m in ranked {
-            let (lo, hi) = (from.max(m.lo), to.min(m.hi));
-            if lo > hi {
-                continue;
-            }
-            let Some(read) = m.raw.counters(metric_name, &selection.filter, lo, hi) else {
-                continue;
-            };
-            for c in read.series {
-                if !selection.selects(&c.labels) {
-                    continue;
-                }
-                let rows: Vec<(u64, f64)> = c
-                    .timestamps
-                    .into_iter()
-                    .zip(c.values.to_f64())
-                    .filter(|(t, _)| (lo..=hi).contains(t))
-                    .collect();
-                let stretches: Vec<(u64, u64)> = rows
-                    .iter()
-                    .map(|r| (r.0, r.0))
-                    .chain(
-                        rows.windows(2)
-                            .filter(|w| w[1].0 - w[0].0 <= staleness_ns)
-                            .map(|w| (w[0].0, w[1].0)),
-                    )
-                    .collect();
-                let (taken, covered) = by.entry(c.labels.clone()).or_insert_with(|| {
-                    order.push(c.labels);
-                    (Vec::new(), Vec::new())
-                });
-                let outside = |t: u64| !covered.iter().any(|&(a, b)| (a..=b).contains(&t));
-                let new: Vec<(u64, f64)> = rows.into_iter().filter(|r| outside(r.0)).collect();
-                taken.extend(new);
-                covered.extend(stretches);
-            }
-        }
-        for labels in order {
-            let (mut rows, _) = by.remove(&labels).expect("listed");
-            rows.sort_by_key(|r| r.0);
-            let (timestamps, values) = rows.into_iter().unzip();
-            series.push(counter_values_series(
-                ctx,
-                labels,
-                timestamps,
-                values,
-                staleness_ns,
-            ));
-        }
-    }
-    Ok(Built::Series {
-        series,
-        metric_name: Some(metric_name),
-        metric_name_for_error: Some(metric_name.to_string()),
-    })
-}
-
 /// A counter selector with `offset` or `@` inside a subquery is refused:
 /// its reads there do not apply them.
 fn refuse_counter_modifiers(sel: &parser::VectorSelector) -> Result<(), QueryError> {
@@ -4825,16 +4654,182 @@ fn refuse_counter_modifiers(sel: &parser::VectorSelector) -> Result<(), QueryErr
     Ok(())
 }
 
+/// How many of a member's intervals [`counter_sets`] reads past the times
+/// it is asked about, beyond the gap: the eight rows either side of a row
+/// that decide whether it is a hole, the row before and the one after,
+/// with room for late rows and a few missing ones.
+const DECIDING_INTERVALS: u64 = 24;
+
+/// A bare selector of counter `name` inside a subquery, read for
+/// [`per_source::counter_series`]: one set of members per part of the
+/// source (a process group's members in the rank the per-source combine
+/// gives them, finest first, then the tie rule; a source that forms no
+/// group alone), each member's rows read from `gap_ns` and
+/// [`DECIDING_INTERVALS`] of its own intervals before the context's start
+/// to as far past its end, so a row's decision there is what it is in a
+/// longer read. With `record`, the rows a group's member holds from the
+/// context's start to the query's end are kept for conflicts (S4); rows
+/// past the query's end, and those read only to decide a row, are not.
+fn counter_sets(
+    ctx: &Ctx<'_>,
+    sel: &parser::VectorSelector,
+    metric_name: &str,
+    gap_ns: u64,
+    record: bool,
+) -> Result<Vec<Vec<per_source::CounterRows>>, QueryError> {
+    refuse_counter_modifiers(sel)?;
+    let selection = Selection::new(Some(metric_name), &sel.matchers);
+    let window = |source: &dyn DataSource, (lo, hi): (u64, u64)| {
+        let interval_ns = (source.counter_interval(metric_name).max(0.0) * 1e9) as u64;
+        let margin = gap_ns.max(ctx.step_ns).saturating_add(
+            interval_ns
+                .max(1_000_000)
+                .saturating_mul(DECIDING_INTERVALS),
+        );
+        let from = ctx.start_ns.saturating_sub(margin).max(lo);
+        let to = ctx.end_ns.saturating_add(margin).min(hi);
+        (from, to)
+    };
+    let read = |source: &dyn DataSource, (lo, hi): (u64, u64)| {
+        let streams = match (lo <= hi)
+            .then(|| source.counter_streams(metric_name, &selection.filter, lo, hi))
+            .flatten()
+        {
+            Some(streams) => streams,
+            None => return Vec::new(),
+        };
+        streams
+            .into_iter()
+            .filter(|s| selection.selects(&s.labels))
+            .map(|s| {
+                let samples = s.samples.filter(|x| (lo..=hi).contains(&x.ts)).collect();
+                (s.labels, samples)
+            })
+            .collect::<Vec<_>>()
+    };
+    let alone = |source: &dyn DataSource| per_source::CounterRows {
+        epoch: None,
+        merge: false,
+        series: read(source, window(source, (0, u64::MAX))),
+    };
+    let mut sets: Vec<Vec<per_source::CounterRows>> = Vec::new();
+    let Some(groups) = ctx.groups else {
+        sets.push(vec![alone(ctx.source)]);
+        return Ok(sets);
+    };
+    for part in &groups.parts {
+        let members = match part {
+            per_source::Part::Single(source) => {
+                if is_counter(source.as_ref(), metric_name) {
+                    sets.push(vec![alone(source.as_ref())]);
+                }
+                continue;
+            }
+            per_source::Part::Group(members) => members,
+        };
+        let interval = |m: &per_source::Member| m.source.counter_interval(metric_name);
+        let mut ranked: Vec<&per_source::Member> = members
+            .iter()
+            .filter(|m| is_counter(m.source.as_ref(), metric_name))
+            .collect();
+        ranked.sort_by(|a, b| {
+            interval(a)
+                .total_cmp(&interval(b))
+                .then_with(|| a.cmp_ties(b))
+                .then(a.lo.cmp(&b.lo))
+        });
+        let (keep_from, keep_to) = (ctx.start_ns, ctx.query_bounds_ns.1);
+        let set = ranked
+            .into_iter()
+            .map(|m| {
+                let (lo, hi) = window(m.raw.as_ref(), (m.lo, m.hi));
+                let series = if record && lo <= hi && keep_from <= keep_to {
+                    // Up to three reads: before the rows kept, the rows
+                    // kept (through `Recorded`), and after them.
+                    let mut series =
+                        read(m.raw.as_ref(), (lo, hi.min(keep_from.saturating_sub(1))));
+                    series.extend(read(
+                        m.source.as_ref(),
+                        (lo.max(keep_from), hi.min(keep_to)),
+                    ));
+                    series.extend(read(
+                        m.raw.as_ref(),
+                        (lo.max(keep_to.saturating_add(1)), hi),
+                    ));
+                    series
+                } else {
+                    read(m.raw.as_ref(), (lo, hi))
+                };
+                per_source::CounterRows {
+                    epoch: m.epoch.clone(),
+                    merge: true,
+                    series,
+                }
+            })
+            .collect();
+        sets.push(set);
+    }
+    Ok(sets)
+}
+
+/// The grid of `ctx`'s points: from its start to its end, a step apart.
+fn grid_points(ctx: &Ctx<'_>) -> Vec<u64> {
+    match ctx.step_ns {
+        0 => vec![ctx.start_ns],
+        step => (ctx.start_ns..=ctx.end_ns)
+            .step_by(usize::try_from(step).unwrap_or(usize::MAX))
+            .collect(),
+    }
+}
+
+/// A bare selector of counter `name` inside a subquery read as it is
+/// ([`CounterValues::Unheld`]): each series' values with no reset handling
+/// at each grid point with a row at it or between two rows no gap apart
+/// ([`per_source::counter_series`], `gap_ns` the longest gap that is not
+/// one whatever the rows' interval), the last row's value at or before the
+/// point; none before the first row, past the last, or in a gap. The
+/// members of a process group are taken in rank order, each outside the
+/// runs of those before it, so a series runs on where one copy of a
+/// process stops and another goes on, and over a run its values are one
+/// member's. An integer value above 2^53 is rounded.
+fn build_unheld_counter<'a, 'expr>(
+    ctx: &Ctx<'a>,
+    sel: &'expr parser::VectorSelector,
+    metric_name: &'expr str,
+    gap_ns: u64,
+) -> Result<Built<'a>, QueryError>
+where
+    'expr: 'a,
+{
+    let grid = grid_points(ctx);
+    let mut series: SeriesSet<'a> = Vec::new();
+    for set in counter_sets(ctx, sel, metric_name, gap_ns, true)? {
+        for (labels, cs) in per_source::counter_series(set, gap_ns) {
+            let points: Vec<Point> = grid
+                .iter()
+                .filter_map(|t| {
+                    cs.raw_at(*t).map(|(v, interpolated)| Point {
+                        interpolated,
+                        ..Point::at(*t, v)
+                    })
+                })
+                .collect();
+            series.push(LabeledSeries::new(labels, points.into_iter()));
+        }
+    }
+    Ok(Built::Series {
+        series,
+        metric_name: Some(metric_name),
+        metric_name_for_error: Some(metric_name.to_string()),
+    })
+}
+
 /// A bare selector of counter `name` inside the subquery of `rate`, `irate`
 /// or `increase` ([`CounterValues::Adjusted`]): each series read as its own
-/// increase so far ([`per_source::adjusted`]), at every point of the grid,
-/// with gaps longer than `gap_ns` adding nothing. The members of a process
-/// group are taken together, in the rank the per-source combine gives
-/// them (finest first, then the tie rule), so copies of one process count
-/// once and a restart adds nothing; a source that forms no group is a
-/// member of its own. Series of one label set from several parts are
-/// summed. Each member's rows are read from two gaps before the start to
-/// a gap past the end, without recording them for conflicts.
+/// increase so far ([`per_source::counter_series`]) at every point of the
+/// grid, from the rows [`build_unheld_counter`] reads, so a restart adds
+/// nothing and copies of one process count once. Series of one label set
+/// from several parts are summed.
 fn build_adjusted_counter<'a, 'expr>(
     ctx: &Ctx<'a>,
     sel: &'expr parser::VectorSelector,
@@ -4844,79 +4839,18 @@ fn build_adjusted_counter<'a, 'expr>(
 where
     'expr: 'a,
 {
-    refuse_counter_modifiers(sel)?;
-    let selection = Selection::new(Some(metric_name), &sel.matchers);
-    let from = ctx.start_ns.saturating_sub(gap_ns.saturating_mul(2));
-    let to = ctx.end_ns.saturating_add(gap_ns);
-    let read = |source: &dyn DataSource, (lo, hi): (u64, u64), epoch: Option<String>| {
-        let (lo, hi) = (from.max(lo), to.min(hi));
-        let series = match (lo <= hi)
-            .then(|| source.counter_streams(metric_name, &selection.filter, lo, hi))
-            .flatten()
-        {
-            Some(streams) => streams
-                .into_iter()
-                .filter(|s| selection.selects(&s.labels))
-                .map(|s| {
-                    let samples = s.samples.filter(|x| (lo..=hi).contains(&x.ts)).collect();
-                    (s.labels, samples)
-                })
-                .collect(),
-            None => Vec::new(),
-        };
-        per_source::AdjustedRows { epoch, series }
-    };
-    let mut sets: Vec<Vec<per_source::AdjustedRows>> = Vec::new();
-    match ctx.groups {
-        None => sets.push(vec![read(ctx.source, (0, u64::MAX), None)]),
-        Some(groups) => {
-            for part in &groups.parts {
-                match part {
-                    per_source::Part::Single(source) => {
-                        if is_counter(source.as_ref(), metric_name) {
-                            sets.push(vec![read(source.as_ref(), (0, u64::MAX), None)]);
-                        }
-                    }
-                    per_source::Part::Group(members) => {
-                        let interval =
-                            |m: &per_source::Member| m.source.counter_interval(metric_name);
-                        let mut ranked: Vec<&per_source::Member> = members
-                            .iter()
-                            .filter(|m| is_counter(m.source.as_ref(), metric_name))
-                            .collect();
-                        ranked.sort_by(|a, b| {
-                            interval(a)
-                                .total_cmp(&interval(b))
-                                .then_with(|| a.cmp_ties(b))
-                                .then(a.lo.cmp(&b.lo))
-                        });
-                        sets.push(
-                            ranked
-                                .into_iter()
-                                .map(|m| read(m.raw.as_ref(), (m.lo, m.hi), m.epoch.clone()))
-                                .collect(),
-                        );
-                    }
-                }
-            }
-        }
-    }
-    let grid: Vec<u64> = match ctx.step_ns {
-        0 => vec![ctx.start_ns],
-        step => (ctx.start_ns..=ctx.end_ns)
-            .step_by(usize::try_from(step).unwrap_or(usize::MAX))
-            .collect(),
-    };
+    let grid = grid_points(ctx);
     let mut order: Vec<crate::labels::Labels> = Vec::new();
     let mut summed: std::collections::HashMap<crate::labels::Labels, Vec<f64>> =
         std::collections::HashMap::new();
-    for set in sets {
-        for (labels, values) in per_source::adjusted(set, &grid, gap_ns) {
+    for set in counter_sets(ctx, sel, metric_name, gap_ns, false)? {
+        for (labels, cs) in per_source::counter_series(set, gap_ns) {
+            let values = grid.iter().map(|t| cs.increase_at(*t));
             match summed.get_mut(&labels) {
                 Some(acc) => acc.iter_mut().zip(values).for_each(|(a, v)| *a += v),
                 None => {
                     order.push(labels.clone());
-                    summed.insert(labels, values);
+                    summed.insert(labels, values.collect());
                 }
             }
         }
