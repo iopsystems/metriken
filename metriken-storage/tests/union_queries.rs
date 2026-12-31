@@ -1584,25 +1584,48 @@ fn a_restart_with_downtime_reads_no_reset_where_the_rows_stop() {
     }
 }
 
+/// A producer restart of a [`spaced_spec`] source.
+#[derive(Clone, Copy)]
+struct Restart {
+    /// When the producer restarts.
+    at: u64,
+    /// Seconds from `at` with no rows.
+    down: u64,
+    /// Whether the new epoch's `from_ts` is its first row, as the recorder
+    /// writes it, rather than `at`.
+    from_first_row: bool,
+    /// A span after the restart with no rows ([`Gap`]).
+    hole: Gap,
+}
+
 /// A source of `cpu_cycles{host}` counting at a varying rate ([`varying`],
 /// `phase`) with rows every `every` seconds from `offset_ms` past 10:00 to
-/// 10:10, whose producer restarts at `restart` (when given), with no rows
-/// for `down` seconds from then: the counter starts again from 5e12, below
-/// the 1e13 it counted from before.
+/// 10:10, whose producer restarts as `restart` says (when given): the
+/// counter starts again from 5e12, below the 1e13 it counted from before.
 fn spaced_spec(
     host: &'static str,
     phase: f64,
     (every, offset_ms): (u64, u64),
-    restart: Option<(u64, u64)>,
+    restart: Option<Restart>,
 ) -> Spec {
     let from = at(10, 0, 0) + offset_ms * MS;
+    let rows: Vec<u64> = rows(from, at(10, 10, 0), every * S)
+        .into_iter()
+        .filter(|t| {
+            restart.is_none_or(|r| {
+                (*t < r.at || *t >= r.at + r.down * S)
+                    && r.hole.is_none_or(|(a, b)| *t <= a || *t >= b)
+            })
+        })
+        .collect();
     let mut epochs = vec![("e1", from)];
-    if let Some((r, _)) = restart {
-        epochs.push(("e2", r));
+    if let Some(r) = restart {
+        let first = rows.iter().copied().find(|t| *t >= r.at).unwrap();
+        epochs.push(("e2", if r.from_first_row { first } else { r.at }));
     }
     let read = move |ts: u64| {
         let value = match restart {
-            Some((r, _)) if ts >= r => 5_000_000_000_000 + varying(ts - r, phase),
+            Some(r) if ts >= r.at => 5_000_000_000_000 + varying(ts - r.at, phase),
             _ => 10_000_000_000_000 + varying(ts - from, phase),
         };
         Read {
@@ -1612,10 +1635,6 @@ fn spaced_spec(
             window: MS,
         }
     };
-    let rows = rows(from, at(10, 10, 0), every * S)
-        .into_iter()
-        .filter(|t| restart.is_none_or(|(r, down)| *t < r || *t >= r + down * S))
-        .collect();
     spec(&[("host", host)], &epochs, rows, read)
 }
 
@@ -1624,8 +1643,9 @@ fn spaced_spec(
 /// range has a point for at that time, and a range has the same points
 /// whichever start and end it has. Host a restarts at 10:05 and host b
 /// does not, with rows every second on the second, every 7 s, every second
-/// 370 ms past it (with no downtime, 12 s or 60 s) and every 5 s 370 ms
-/// past it. A series is not held past its last row before the restart, as
+/// 370 ms past it (with no downtime, 12 s or 60 s), every 5 s 370 ms past
+/// it, and every 5 s 370 ms past it with 130 s down and the new epoch
+/// starting at its first row, as the recorder writes it. A series is not held past its last row before the restart, as
 /// it would be at the end of a recording: a range that ends long after
 /// the restart reads that row as the epoch's last. After the restart,
 /// `irate`'s window, one step long (an instant's is the source's interval),
@@ -1642,23 +1662,41 @@ fn an_instant_rate_by_a_restart_has_the_series_a_range_has() {
         format!("10:{:02}:{:02}", s / 60, s % 60)
     };
     let close = |g: f64, w: f64| (g - w).abs() <= 1e-6 * w.abs().max(1.0);
-    for (every, offset_ms, down) in [
-        (1, 0, 12),
-        (7, 0, 12),
-        (1, 370, 0),
-        (1, 370, 12),
-        (1, 370, 60),
-        (5, 370, 0),
+    for (every, offset_ms, down, from_first_row) in [
+        (1, 0, 12, false),
+        (7, 0, 12, false),
+        (1, 370, 0, false),
+        (1, 370, 12, false),
+        (1, 370, 60, false),
+        (5, 370, 0, false),
+        (5, 370, 130, true),
     ] {
+        let a = Restart {
+            at: restart,
+            down,
+            from_first_row,
+            hole: None,
+        };
         let reader = archive(
             dir.path(),
-            &format!("spaced-{every}-{offset_ms}-{down}"),
+            &format!("spaced-{every}-{offset_ms}-{down}-{from_first_row}"),
             &[
-                spaced_spec("a", 0.0, (every, offset_ms), Some((restart, down))),
+                spaced_spec("a", 0.0, (every, offset_ms), Some(a)),
                 spaced_spec("b", 1.3, (every, offset_ms), None),
             ],
         );
-        let fixture = format!("rows every {every} s, {offset_ms} ms past, down {down} s");
+        let fixture = format!(
+            "rows every {every} s, {offset_ms} ms past, down {down} s, \
+             epoch from its first row {from_first_row}"
+        );
+        // Around the restart, and around the new epoch's first row when
+        // that is later.
+        let mut instants: Vec<u64> = (restart - 20 * S..=restart + 30 * S)
+            .step_by(S as usize)
+            .collect();
+        if down > 30 {
+            instants.extend((restart + down * S..=restart + (down + 30) * S).step_by(S as usize));
+        }
         for query in [
             "rate(cpu_cycles[1m])",
             "irate(cpu_cycles[1m])",
@@ -1704,7 +1742,7 @@ fn an_instant_rate_by_a_restart_has_the_series_a_range_has() {
                     .filter(|(_, pts)| !pts.is_empty())
                     .collect()
             };
-            for t in (restart - 20 * S..=restart + 30 * S).step_by(S as usize) {
+            for &t in &instants {
                 let got = instant_by_labels(&reader, query, t);
                 let want = within(t, t);
                 assert_eq!(
@@ -1735,6 +1773,98 @@ fn an_instant_rate_by_a_restart_has_the_series_a_range_has() {
                 }
             }
         }
+    }
+}
+
+/// After a restart at 10:05, host a's rows every 5 s (370 ms past the
+/// second) stop from 10:05:31 to 10:06:30, two reaches after the new
+/// epoch's start or later. A range `irate` that starts in the epoch's first
+/// two minutes, before, inside or after that hole, gives each point it has
+/// the value the range from 10:02 gives there: a window is moved to the
+/// series' first row in the epoch only when that row is near the epoch's
+/// start, not to the first row after the hole. Inside the hole a short
+/// range can lack a point the long one has, as at any series' first row,
+/// so only the points it has are compared.
+#[test]
+fn an_irate_after_a_hole_early_in_a_new_epoch_has_the_long_ranges_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let restart = at(10, 5, 0);
+    let a = Restart {
+        at: restart,
+        down: 0,
+        from_first_row: true,
+        hole: Some((restart + 31 * S, restart + 90 * S)),
+    };
+    let reader = archive(
+        dir.path(),
+        "hole",
+        &[spaced_spec("a", 0.0, (5, 370), Some(a))],
+    );
+    let query = "irate(cpu_cycles[1m])";
+    let end = restart + 130 * S;
+    let full = by_labels(&reader, query, (at(10, 2, 0), end, 1.0), Path_::Batched);
+    let [(_, want)] = &full.into_iter().collect::<Vec<_>>()[..] else {
+        panic!("{query}: not one series");
+    };
+    let close = |g: f64, w: f64| (g - w).abs() <= 1e-6 * w.abs().max(1.0);
+    for from in (restart..restart + 120 * S).step_by(S as usize) {
+        for path in [Path_::Batched, Path_::PerSeries] {
+            for (_, got) in by_labels(&reader, query, (from, end, 1.0), path) {
+                for g in got {
+                    let w = want.iter().find(|w| w.0 == g.0);
+                    assert!(
+                        w.is_some_and(|w| close(g.1, w.1)),
+                        "{query} from +{} s ({path:?}) at +{} s: {} against {w:?}",
+                        (from - restart) / S,
+                        (ns(g.0) - restart) / S,
+                        g.1
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// At explicit timestamps, an `irate`'s window (the gap from the preceding
+/// timestamp) is not moved to the series' first row in a new epoch: with
+/// rows every 5 s from 370 ms past the second and a restart at 10:05,
+/// timestamps 3 s before it, 2 s after and 7 s after give a point at 7 s
+/// only. The one at 2 s reaches back before the epoch's first row and has
+/// nothing to read there; the one 3 s before reads past the old epoch's
+/// last row, which is not held when another epoch follows.
+#[test]
+fn an_irate_at_explicit_timestamps_keeps_its_window_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let restart = at(10, 5, 0);
+    let a = Restart {
+        at: restart,
+        down: 0,
+        from_first_row: true,
+        hole: None,
+    };
+    let reader = archive(
+        dir.path(),
+        "explicit",
+        &[spaced_spec("a", 0.0, (5, 370), Some(a))],
+    );
+    let query = "irate(cpu_cycles[1m])";
+    let ts = [restart - 3 * S, restart + 2 * S, restart + 7 * S];
+    let opts = QueryOptions::default().with_eval_timestamps(Some(ts.to_vec().into()));
+    for per_series in [false, true] {
+        let result = reader
+            .query_range_opts(
+                query,
+                ts[0] as f64 / 1e9,
+                ts[2] as f64 / 1e9,
+                1.0,
+                &opts.clone().with_per_series_rates(per_series),
+            )
+            .unwrap();
+        let [series] = &from_matrix(result)[..] else {
+            panic!("{query} (per series {per_series}): not one series");
+        };
+        let times: Vec<u64> = series.points.iter().map(|p| ns(p.0)).collect();
+        assert_eq!(times, [ts[2]], "{query} (per series {per_series})");
     }
 }
 
