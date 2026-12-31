@@ -29,6 +29,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   comparisons, `and`, `on`, a function of a subquery of it other than
   `rate`, `irate` and `increase`, …) are refused, with an error that
   suggests `sum(rate(c[1m]))` instead.
+- **Fixed:** near a producer's restart, an instant `rate` or `irate` of a
+  selector could have a value for a series that a range query over the
+  same time had none for, so a sum such as `sum(rate(c[1m]))` there was
+  too high (about 1.8 times the range's value for two similar hosts, one
+  of them restarting). Before the restart, the series
+  was held past its last row up to the restart, as at the end of a
+  recording; it no longer is, in an instant or a range that ends before
+  the restart. After the restart, `irate`'s one-step window (an instant's
+  step is the source's interval) starts at the series' first row in the
+  new epoch when it would start before it, if that row is no more than
+  four of its interval after the epoch's start, which in a recorded
+  archive is the restarted process's first row, however long it was down.
+  This also gives a range `irate` a point in the first step after a
+  restart where it had none, so `sum(irate(c[1m]))` and a subquery of
+  `irate` can change there. In metriken-query 0.42.0 through 0.54.1.
 - **Fixed:** a query that ends at or past about 1.8446744074e10 s (the
   year 2554, where nanoseconds in a `u64` end), such as one given a time
   in milliseconds where seconds are expected, now returns. A range query
