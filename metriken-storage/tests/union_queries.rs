@@ -5548,7 +5548,7 @@ fn late_rows(from: u64, n: u64, every: u64) -> Vec<u64> {
 /// host with rows each second at 100 a second the sum's `rate` is 1100,
 /// where it read only the fast host's 100. And each point is the same in
 /// shorter ranges and as an instant, so the rows before and after a short
-/// query are read far enough to decide.
+/// query are read far enough to decide, also where a row is missing.
 #[test]
 fn rows_further_apart_than_the_range_add_their_increase() {
     let dir = tempfile::tempdir().unwrap();
@@ -5591,6 +5591,24 @@ fn rows_further_apart_than_the_range_add_their_increase() {
             ((at(10, 3, 0), at(10, 7, 0)), 30),
         );
     }
+    // Without the row at 10:04 the rows either side, two minutes apart, are
+    // still no hole apart, and a short query reads the one before it.
+    let mut missing = slow();
+    missing.rows.retain(|t| *t != at(10, 4, 0));
+    let missing = archive(dir.path(), "missing", &[missing]);
+    assert_all(
+        &missing,
+        "rate(sum(cpu_cycles)[10s:5s])",
+        window,
+        1000.0,
+        73,
+    );
+    assert_shorter_queries_agree(
+        &missing,
+        "rate(sum(cpu_cycles)[10s:5s])",
+        ((at(10, 4, 0), at(10, 6, 0)), 5),
+        ((at(10, 3, 0), at(10, 7, 0)), 30),
+    );
 }
 
 /// Rows a minute apart and up to 10 ms late are no gap for a subquery of a
