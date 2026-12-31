@@ -2227,7 +2227,7 @@ pub(crate) fn counter_series(
         .into_iter()
         .map(|labels| {
             let tracks = tracks.remove(&labels).expect("listed");
-            (labels, take_rows(&tracks, gap_ns))
+            (labels, take_series(&tracks, gap_ns))
         })
         .collect()
 }
@@ -2267,7 +2267,7 @@ fn union_spans(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec<(u64, u64)> {
 }
 
 /// [`counter_series`] for one series' tracks, in rank order.
-fn take_rows(tracks: &[Track], gap_ns: u64) -> CounterSeries {
+fn take_series(tracks: &[Track], gap_ns: u64) -> CounterSeries {
     // The rows taken, as (time, track, row), and the runs of the tracks
     // taken so far.
     let mut taken: Vec<(u64, usize, usize)> = Vec::new();
@@ -2305,6 +2305,13 @@ fn take_rows(tracks: &[Track], gap_ns: u64) -> CounterSeries {
                     from.no_hole(p),
                     super::rate::counter_increase(from.raw[p], to.raw[i]),
                 )
+            } else if let Some((tr, q, no_hole)) = spanning(tracks, (j, p), (k, i), gap_ns) {
+                // A member whose own rows span the seam gives the increase
+                // across it, so copies that disagree add nothing there.
+                let tr = &tracks[tr];
+                let inc = super::rate::counter_increase(tr.raw[q], tr.raw[q + 1]);
+                let span = (tr.ts[q + 1] - tr.ts[q]) as f64;
+                (no_hole, inc * (t - a) as f64 / span)
             } else {
                 let typical = match (
                     from.median_gap(p.saturating_sub(8)..p),
@@ -2337,6 +2344,43 @@ fn take_rows(tracks: &[Track], gap_ns: u64) -> CounterSeries {
     out.joined.push(false);
     out.hole.push(false);
     out
+}
+
+/// Of the two tracks either side of a seam between consecutive rows taken,
+/// row `p` of track `j` and row `i` of track `k` (two tracks), the first in
+/// rank order whose own two rows either side of the seam are no hole
+/// apart, else the first whose are no more than `gap_ns` apart: the track,
+/// the first of the two rows, and whether they are no hole apart.
+fn spanning(
+    tracks: &[Track],
+    (j, p): (usize, usize),
+    (k, i): (usize, usize),
+    gap_ns: u64,
+) -> Option<(usize, usize, bool)> {
+    let (a, t) = (tracks[j].ts[p], tracks[k].ts[i]);
+    let from = Some(p).filter(|q| tracks[j].ts.get(q + 1).is_some_and(|n| *n >= t));
+    let to = i.checked_sub(1).filter(|q| tracks[k].ts[*q] <= a);
+    let mut candidates: Vec<(usize, usize)> = [(j, from), (k, to)]
+        .into_iter()
+        .filter_map(|(tr, q)| Some((tr, q?)))
+        .collect();
+    candidates.sort_unstable();
+    let pair = |&(tr, q): &(usize, usize)| {
+        (
+            tracks[tr].no_hole(q),
+            tracks[tr].ts[q + 1] - tracks[tr].ts[q],
+        )
+    };
+    candidates
+        .iter()
+        .find(|c| pair(c).0)
+        .map(|&(tr, q)| (tr, q, true))
+        .or_else(|| {
+            candidates
+                .iter()
+                .find(|c| pair(c).1 <= gap_ns)
+                .map(|&(tr, q)| (tr, q, false))
+        })
 }
 
 /// The forward difference from `p` to `c`, at least 0: exact between two

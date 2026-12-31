@@ -5506,3 +5506,419 @@ fn copies_of_one_process_in_a_subquery_count_once_and_the_finer_answers() {
         );
     }
 }
+
+/// A source of `cpu_cycles{host}` reading `count(ns since BASE)` at each
+/// of `rows`, in producer epochs `epochs`.
+fn counting(
+    host: &'static str,
+    epochs: &[(&'static str, u64)],
+    rows: Vec<u64>,
+    count: impl Fn(u64) -> u64 + 'static,
+) -> Spec {
+    let labels: &'static [(&'static str, &'static str)] =
+        Box::leak(vec![("host", host)].into_boxed_slice());
+    spec(labels, epochs, rows, move |ts| Read {
+        counters: vec![("cpu_cycles", count(ts - BASE))],
+        gauges: Vec::new(),
+        histograms: Vec::new(),
+        window: MS,
+    })
+}
+
+/// Every point of `query` over `window` on `reader` is `want`, to within
+/// 1e-9 of it, and there are `points` of them.
+fn assert_all(
+    reader: &ArchiveReader,
+    query: &str,
+    window: (u64, u64, f64),
+    want: f64,
+    points: usize,
+) {
+    let s = one_series(reader, query, window);
+    assert_eq!(s.points.len(), points, "{query}: {:?}", s.points);
+    for &(t, v) in &s.points {
+        assert!(
+            (v - want).abs() <= 1e-9 * want,
+            "{query} at +{}s: {v}, want {want}",
+            (ns(t) - at(10, 0, 0)) / S
+        );
+    }
+}
+
+/// `n` row times every `every` from `from`, each 0 to 10 ms late.
+fn late_rows(from: u64, n: u64, every: u64) -> Vec<u64> {
+    (0..n)
+        .map(|k| from + k * every + (k * 7919 % 11) * MS)
+        .collect()
+}
+
+/// A counter whose rows are further apart than a subquery's range (60 s
+/// rows, `[30s:5s]`) is read across them: two rows a normal step apart are
+/// no gap, whatever the range. Alone, at 1000 a second, `rate` and `irate`
+/// of `sum(cpu_cycles)[30s:5s]` are 1000 and `increase` 30,000; beside a
+/// host with rows each second at 100 a second the sum's `rate` is 1100,
+/// where it read only the fast host's 100. And each point is the same in
+/// shorter ranges and as an instant, so the rows before and after a short
+/// query are read far enough to decide.
+#[test]
+fn rows_further_apart_than_the_range_add_their_increase() {
+    let dir = tempfile::tempdir().unwrap();
+    let slow = || {
+        counting(
+            "slow",
+            &[("s", at(10, 0, 0))],
+            rows(at(10, 0, 0), at(10, 10, 0), MIN),
+            |ns| ns / MS,
+        )
+    };
+    let fast = counting(
+        "fast",
+        &[("f", at(10, 0, 0))],
+        rows(at(10, 0, 0), at(10, 10, 0), S),
+        |ns| ns / (10 * MS),
+    );
+    let alone = archive(dir.path(), "alone", &[slow()]);
+    let beside = archive(dir.path(), "beside", &[slow(), fast]);
+    let window = (at(10, 2, 0), at(10, 8, 0), 5.0);
+    for (reader, rate) in [(&alone, 1000.0), (&beside, 1100.0)] {
+        assert_all(reader, "rate(sum(cpu_cycles)[30s:5s])", window, rate, 73);
+        assert_all(reader, "irate(sum(cpu_cycles)[30s:5s])", window, rate, 73);
+        assert_all(
+            reader,
+            "increase(sum(cpu_cycles)[30s:5s])",
+            window,
+            30.0 * rate,
+            73,
+        );
+    }
+    assert_shorter_queries_agree(
+        &alone,
+        "rate(sum(cpu_cycles)[30s:5s])",
+        ((at(10, 4, 0), at(10, 6, 0)), 5),
+        ((at(10, 3, 0), at(10, 7, 0)), 30),
+    );
+}
+
+/// Rows a minute apart and up to 10 ms late are no gap for a subquery of a
+/// minute: `increase(cpu_cycles[1m:5s])` of a counter at 1000 a second is
+/// 60,000 at every point, and `rate` of the sum 1000. Over two copies of
+/// one process, a record to 10:05 and a dump on from the next row, both
+/// late, the hand-over between them is no gap either.
+#[test]
+fn late_rows_are_no_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    let one = archive(
+        dir.path(),
+        "late",
+        &[counting(
+            "a",
+            &[("e", at(10, 0, 0))],
+            late_rows(at(10, 0, 0), 11, MIN),
+            |ns| ns / MS,
+        )],
+    );
+    let window = (at(10, 2, 0), at(10, 9, 0), 5.0);
+    assert_all(&one, "increase(cpu_cycles[1m:5s])", window, 60_000.0, 85);
+    assert_all(&one, "rate(sum(cpu_cycles)[1m:5s])", window, 1000.0, 85);
+    let path = dir.path().join("copies.dendro");
+    let all = late_rows(at(10, 0, 0), 11, MIN);
+    write(
+        &path,
+        &[
+            counting("a", &[("e", at(10, 0, 0))], all[..6].to_vec(), |ns| ns / MS),
+            counting(
+                "a",
+                &[("e", at(10, 0, 0))],
+                // The dump also holds the record's first row, which makes
+                // the two copies of one process.
+                [&all[..1], &all[6..]].concat(),
+                |ns| ns / MS,
+            ),
+        ],
+    );
+    let copies = open(&path);
+    assert_eq!(copies.read_groups().len(), 1);
+    assert_all(
+        &copies,
+        "increase(sum(cpu_cycles)[1m:5s])",
+        window,
+        60_000.0,
+        85,
+    );
+    assert_all(&copies, "rate(sum(cpu_cycles)[1m:5s])", window, 1000.0, 85);
+}
+
+/// A restart whose new epoch starts higher than the old one ended (from
+/// 10^12 where the old one reached 300,000) adds nothing across it, as one
+/// that starts lower: `rate(sum(cpu_cycles)[1m:5s])` stays within the
+/// counter's 1000 a second, less the second across the restart.
+#[test]
+fn a_restart_that_starts_higher_adds_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = at(10, 5, 0);
+    let reader = archive(
+        dir.path(),
+        "higher",
+        &[counting(
+            "a",
+            &[("e1", at(10, 0, 0)), ("e2", r)],
+            rows(at(10, 0, 0), at(10, 10, 0), S),
+            move |ns| match BASE + ns < r {
+                true => ns / MS,
+                false => 1_000_000_000_000 + (BASE + ns - r) / MS,
+            },
+        )],
+    );
+    for (query, want) in [
+        ("rate(sum(cpu_cycles)[1m:5s])", 1000.0),
+        ("increase(sum(cpu_cycles)[1m:5s])", 60_000.0),
+    ] {
+        let s = one_series(&reader, query, (at(10, 2, 0), at(10, 9, 0), 5.0));
+        assert_eq!(s.points.len(), 85, "{query}");
+        for &(t, v) in &s.points {
+            assert!(
+                v <= want * (1.0 + 1e-9) && v >= want * 59.0 / 60.0 - 1e-6,
+                "{query} at +{}s: {v}",
+                (ns(t) - at(10, 0, 0)) / S
+            );
+        }
+    }
+}
+
+/// Two copies of one process (the second also holds the first 30 s) that
+/// hand over across a gap longer than the range and than a normal step
+/// (rows each second to 10:03, then from 10:06) leave the gap empty: the subquery's points end a step past the
+/// first copy's last inner point and resume a range past the second's
+/// first row, at the counter's 1000 a second.
+#[test]
+fn copies_that_hand_over_across_a_long_gap_leave_it_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gap.dendro");
+    write(
+        &path,
+        &[
+            counting(
+                "a",
+                &[("e", at(10, 0, 0))],
+                rows(at(10, 0, 0), at(10, 3, 0), S),
+                |ns| ns / MS,
+            ),
+            counting(
+                "a",
+                &[("e", at(10, 0, 0))],
+                [
+                    rows(at(10, 0, 0), at(10, 0, 30), S),
+                    rows(at(10, 6, 0), at(10, 10, 0), S),
+                ]
+                .concat(),
+                |ns| ns / MS,
+            ),
+        ],
+    );
+    let reader = open(&path);
+    assert_eq!(reader.read_groups().len(), 1);
+    let s = one_series(
+        &reader,
+        "rate(sum(cpu_cycles)[1m:5s])",
+        (at(10, 1, 0), at(10, 9, 0), 5.0),
+    );
+    for &(t, v) in &s.points {
+        let t = ns(t);
+        assert!(
+            t <= at(10, 3, 0) || t > at(10, 6, 0),
+            "a point in the gap at +{}s: {v}",
+            (t - at(10, 0, 0)) / S
+        );
+        assert!(
+            (v - 1000.0).abs() < 1e-6,
+            "at +{}s: {v}",
+            (t - at(10, 0, 0)) / S
+        );
+    }
+    assert!(s.points.iter().any(|p| ns(p.0) > at(10, 7, 0)));
+}
+
+/// Two copies of one process that hand over with no rows of one spanning
+/// the other's (a record to 10:02, then a dump from the next second, which
+/// also holds the first 30 s) and
+/// read differently: where the later one reads 10^9 less, `rate` and
+/// `increase` of the subquery count nothing for the drop, and every later
+/// point is the counter's own, not held down until the later copy counts
+/// back up.
+#[test]
+fn copies_that_hand_over_lower_lose_nothing_after() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lower.dendro");
+    write(
+        &path,
+        &[
+            counting(
+                "a",
+                &[("e", at(10, 0, 0))],
+                rows(at(10, 0, 0), at(10, 2, 0), S),
+                |ns| 1_000_000_000 + ns / MS,
+            ),
+            counting(
+                "a",
+                &[("e", at(10, 0, 0))],
+                [
+                    rows(at(10, 0, 0), at(10, 0, 30), S),
+                    rows(at(10, 2, 1), at(10, 10, 0), S),
+                ]
+                .concat(),
+                |ns| ns / MS,
+            ),
+        ],
+    );
+    let reader = open(&path);
+    assert_eq!(reader.read_groups().len(), 1);
+    let s = one_series(
+        &reader,
+        "increase(sum(cpu_cycles)[1m:5s])",
+        (at(10, 1, 0), at(10, 9, 0), 5.0),
+    );
+    for &(t, v) in &s.points {
+        let t = ns(t);
+        let want = if t < at(10, 2, 0) || t > at(10, 3, 1) {
+            60_000.0
+        } else {
+            59_000.0
+        };
+        assert!(
+            (v - want).abs() < 1e-6
+                || (t >= at(10, 2, 0) && t <= at(10, 3, 1) && v <= 60_000.0 && v >= 59_000.0),
+            "at +{}s: {v}",
+            (t - at(10, 0, 0)) / S
+        );
+    }
+}
+
+/// Two copies of one process that overlap and read differently (the second
+/// 10^9 more, with its rows 500 ms after the first's): each run of rows is
+/// one copy's, so `deriv` of a subquery of the counter, which reads its
+/// values as they are, is the counter's 1000 a second, not a swing between
+/// the copies.
+#[test]
+fn overlapping_copies_give_one_copys_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("overlap.dendro");
+    write(
+        &path,
+        &[
+            counting(
+                "a",
+                &[("e", at(10, 0, 0))],
+                rows(at(10, 0, 0), at(10, 10, 0), S),
+                |ns| ns / MS,
+            ),
+            counting(
+                "a",
+                &[("e", at(10, 0, 0))],
+                rows(at(10, 0, 0) + 500 * MS, at(10, 10, 0), S),
+                |ns| 1_000_000_000 + ns / MS,
+            ),
+        ],
+    );
+    let reader = open(&path);
+    assert_eq!(reader.read_groups().len(), 1);
+    assert_all(
+        &reader,
+        "deriv(sum(cpu_cycles)[1m:5s])",
+        (at(10, 2, 0), at(10, 8, 0), 5.0),
+        1000.0,
+        73,
+    );
+    assert_all(
+        &reader,
+        "rate(sum(cpu_cycles)[1m:5s])",
+        (at(10, 2, 0), at(10, 8, 0), 5.0),
+        1000.0,
+        73,
+    );
+}
+
+/// A finer copy with a hole of 20 s (no longer than the range) where a
+/// coarser copy has rows: the coarser copy's rows answer inside the hole,
+/// so the increase there is where the counter made it (1000 a second, then
+/// 5000 for the hole's last 10 s), not spread across the hole.
+/// `rate(sum(cpu_cycles)[30s:1s])` 10 s into the hole is 1000.
+#[test]
+fn a_coarser_copy_answers_inside_a_finer_ones_hole() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h0, h1) = (at(10, 5, 0), at(10, 5, 20));
+    let count = move |ns: u64| {
+        let t = BASE + ns;
+        let fast_from = h0 + 10 * S;
+        if t <= fast_from {
+            ns / MS
+        } else {
+            (fast_from - BASE) / MS + (t - fast_from) / MS * 5
+        }
+    };
+    let path = dir.path().join("hole.dendro");
+    let fine: Vec<u64> = rows(at(10, 0, 0), at(10, 10, 0), 500 * MS)
+        .into_iter()
+        .filter(|t| *t <= h0 || *t >= h1)
+        .collect();
+    write(
+        &path,
+        &[
+            counting("a", &[("e", at(10, 0, 0))], fine, count),
+            counting(
+                "a",
+                &[("e", at(10, 0, 0))],
+                rows(at(10, 0, 0), at(10, 10, 0), S),
+                count,
+            ),
+        ],
+    );
+    let reader = open(&path);
+    assert_eq!(reader.read_groups().len(), 1);
+    let t = h0 + 10 * S;
+    let s = one_series(&reader, "rate(sum(cpu_cycles)[30s:1s])", (t, t, 1.0));
+    assert_eq!(s.points.len(), 1);
+    assert!((s.points[0].1 - 1000.0).abs() < 1e-6, "{:?}", s.points);
+}
+
+/// Two copies of one process with rows each second for 3 hours: reading
+/// `rate(sum(cpu_cycles)[1m:5s])` and `deriv` of the subquery over them
+/// takes each copy's rows outside the other's runs by a search, in well
+/// under a second, where a scan of every run per row took seconds here.
+#[test]
+fn copies_of_a_long_recording_are_read_in_time_linear_in_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("long.dendro");
+    let end = at(13, 0, 0);
+    write_sealed(
+        &path,
+        &[
+            counting(
+                "a",
+                &[("e", at(10, 0, 0))],
+                rows(at(10, 0, 0), end, S),
+                |ns| ns / MS,
+            ),
+            counting(
+                "a",
+                &[("e", at(10, 0, 0))],
+                rows(at(10, 0, 0) + 500 * MS, end, S),
+                |ns| ns / MS,
+            ),
+        ],
+        5000,
+    );
+    let reader = open(&path);
+    assert_eq!(reader.read_groups().len(), 1);
+    for query in [
+        "rate(sum(cpu_cycles)[1m:5s])",
+        "deriv(sum(cpu_cycles)[1m:5s])",
+    ] {
+        let started = std::time::Instant::now();
+        let r = reader
+            .query_range(query, at(10, 1, 0) as f64 / 1e9, end as f64 / 1e9, 60.0)
+            .unwrap();
+        let took = started.elapsed();
+        assert!(matches!(r, QueryResult::Matrix { .. }), "{query}");
+        assert!(took < Duration::from_secs(1), "{query}: {took:?}");
+    }
+}
