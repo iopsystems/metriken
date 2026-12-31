@@ -723,7 +723,7 @@ fn predict_linear_at_a_time_past_2_63_ns_returns() {
 
 /// A range of 585 years or more, which does not fit in a `u64` of
 /// nanoseconds, reaches back past time 0 as a shorter one that does is, and
-/// does not wrap to about 162 days; nor does a subquery's step.
+/// does not wrap to about 21 days; nor does a subquery's step.
 #[test]
 fn a_range_or_step_of_585_years_or_more_does_not_wrap() {
     let bytes = gauge_parquet(1_000_000_000, 60);
@@ -741,7 +741,7 @@ fn a_range_or_step_of_585_years_or_more_does_not_wrap() {
         60.0
     );
     // A step of 585 years puts the subquery's only time at or before `at`
-    // at 0, outside a 570-year window; wrapped, its times were 162 days
+    // at 0, outside a 570-year window; wrapped, its times were 21 days
     // apart and one held the rows' last value.
     let reader = crate::ParquetBuilder::new().bytes(bytes).build().unwrap();
     match reader

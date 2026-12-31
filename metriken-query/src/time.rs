@@ -185,8 +185,8 @@ mod tests {
         use std::time::Duration;
         assert_eq!(duration_nanos(Duration::from_secs(60)), 60 * NS_PER_S);
         assert_eq!(duration_nanos(Duration::from_nanos(u64::MAX)), u64::MAX);
-        // 585 years, which `as u64` wraps to about 162 days.
-        let d = Duration::from_secs(585 * 31_557_600);
+        // 585 years of 365 days, which `as u64` wraps to about 21 days.
+        let d = Duration::from_secs(585 * 365 * 86_400);
         assert_eq!(duration_nanos(d), u64::MAX);
         assert_eq!(duration_nanos(Duration::MAX), u64::MAX);
     }

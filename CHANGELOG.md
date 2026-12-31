@@ -36,12 +36,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whose window held rows (`idelta(g[580y])` at 1e12), ran without end. In
   metriken-query 0.24.0 through 0.54.1 for a gauge (`g`, `sum(g)`),
   `idelta`, `avg_over_time` and `deriv` (an instant `deriv` from 0.37.0);
-  in 0.51.0 through 0.54.1 for the other `*_over_time` functions and for a
-  `*_over_time` function of a subquery; in 0.54.0 and 0.54.1 for `delta`,
-  `changes`, `resets` and `predict_linear`.
+  in 0.51.0 through 0.54.1 for the other `*_over_time` functions but
+  `absent_over_time`, and for a `*_over_time` function of a subquery; in
+  0.54.0 and 0.54.1 for `absent_over_time`, `delta`, `changes`, `resets`
+  and `predict_linear`.
 - **Fixed:** `deriv` and `predict_linear` at a time past 9.2233720369e9 s,
   over samples from before it, no longer panic in a debug build. A release
   build gives the value it gave before.
+- **Fixed:** a range of 585 years or more, longer than nanoseconds in a
+  `u64` hold, wrapped to a much shorter one (585 years to 21 days):
+  `idelta(g[585y])` and `max_over_time(g[585y])` at 1.8e10 were empty
+  where `[570y]` had a value. Such a range now reaches back past time 0. A
+  subquery's range and step wrapped the same way: `max_over_time(g[585y:1y])`
+  was empty, and `max_over_time(g[570y:585y])` had a value where it has
+  none. In metriken-query 0.24.0 through 0.54.1 for a selector's range (in
+  0.24.0 as an error that the metric was not found), and in 0.51.0 through
+  0.54.1 for a subquery.
+- **Fixed:** a range query whose start is after its end is empty, for every
+  query and source, and no longer reports a parse error or a refusal.
+  Over a `MemoryStore` such a range of a gauge (`g`, `sum(g)`) panicked,
+  in metriken-query 0.26.0 (the earliest run) through 0.54.1; a gauge
+  histogram function gave a point at the start, in 0.42.0 through 0.54.1;
+  and a negative `offset` that moved the start past about 1.8446744074e10
+  s, as `deriv(g[580y] offset -1y)` from 1e12 to 1.7e9, evaluated every
+  step from time 0, in 0.54.0 and 0.54.1.
+- **Fixed:** a gauge histogram function at explicit evaluation timestamps
+  (`QueryOptions::with_eval_timestamps`) out of order panicked in a debug
+  build; a release build gave no value at a time before an earlier one.
+  The timestamps are now evaluated in order and once each. In
+  metriken-query 0.42.0 through 0.54.1 (a release build run at 0.54.1).
+
+### metriken-storage (unreleased)
+
+- **Fixed:** `memory::Memory`'s reads (`counters`, `gauges` and the
+  histogram reads) of a range whose start is after its end are empty. A
+  series with a row between the two panicked on a reversed slice. In
+  metriken-storage 0.1.0 through 0.15.3.
 
 ### metriken-query 0.54.1
 
