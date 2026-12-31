@@ -73,8 +73,13 @@
 //!   the four below. The look-ahead of an enclosing `rate`, `irate`,
 //!   `increase` or `deriv` of a subquery (below) does not count toward
 //!   them; where a subquery would evaluate more than twice as many points
-//!   with it (near time 0, a whole range of the enclosing subquery), the
-//!   enclosing one is evaluated without its look-ahead.
+//!   with it, the enclosing one is evaluated without its look-ahead. That
+//!   happens near time 0, where the look-ahead is a whole range of the
+//!   enclosing subquery, and at any time where the look-ahead, which
+//!   reaches the longest interval of a counter named in it past the range,
+//!   is long against the nested step (a 1 s host beside a 300 s host in
+//!   `rate(rate(c[5s:2ms])[1m:5s])`). Then a point in a gap at the query's
+//!   end can be missing where a query that ends later has it.
 //! * `rate`, `irate`, `increase` and `deriv` of a subquery take its inner
 //!   points as a counter's samples. `rate` and `increase` read them as over
 //!   a selector: interpolated to the window `[t − r, t]`, a decrease a
@@ -86,7 +91,8 @@
 //!   past it, then none until the next. Each series' next inner point is
 //!   looked for up to `r` past the query's end, and a counter's rows are
 //!   read as far past either side of what is asked as the decisions below
-//!   reach, so a point does not depend on where the query starts or ends.
+//!   reach, so a point does not depend on where the query starts or ends,
+//!   but for an enclosing look-ahead dropped as above.
 //!   A subquery nested in the inner expression is evaluated once over its
 //!   grid and that look-ahead, unless that fails: then the grid alone is
 //!   evaluated once more, with no look-ahead at any level below and no next
@@ -95,9 +101,9 @@
 //!   point at the first multiple of `s` at or after the query's end, which
 //!   the last window's right edge interpolates to, is not such a look but
 //!   part of the grid, so an error there (where `label_replace` gives two
-//!   series one label set from that point on) fails the query. A range of more than 100,000 steps
-//!   is refused wherever the query is, since the look-ahead may evaluate a
-//!   whole range.
+//!   series one label set from that point on) fails the query. A range of
+//!   more than 100,000 steps is refused wherever the query is, since the
+//!   look-ahead may evaluate a whole range.
 //!
 //!   Inside the subquery of `rate`, `irate` or `increase`, a bare counter
 //!   selector reads each series' own increase so far: 0 before its first

@@ -25,10 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   at once. Such a counter may be read only through `sum`, `+` (not below
   `sum`, `label_replace` or `label_join`: add the sums instead, as in
   `rate((sum(a) + sum(b))[5m:15s])`), `*` or `/` by a positive number,
-  `label_replace` and `label_join`; other
-  uses (`avg`, `max`, `-`, comparisons, `and`, `on`, a function of a
-  subquery of it other than `rate`, `irate` and `increase`, …) are refused,
-  with an error that suggests `sum(rate(c[1m]))` instead.
+  `label_replace` and `label_join`; other uses (`avg`, `max`, `-`,
+  comparisons, `and`, `on`, a function of a subquery of it other than
+  `rate`, `irate` and `increase`, …) are refused, with an error that
+  suggests `sum(rate(c[1m]))` instead.
 
 ### metriken-query 0.54.1
 
