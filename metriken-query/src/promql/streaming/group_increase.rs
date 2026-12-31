@@ -51,13 +51,61 @@ struct Track {
     rows: Vec<(u64, f64, f64)>,
     runs: Vec<(u64, u64)>,
     interval_ns: u64,
-    before_restart: bool,
-    /// The typical spacing of the rows (`rate::typical_spacing`).
-    typical: u64,
+}
+
+/// The times of `samples` in which each is later than the one before.
+fn row_times(samples: &[CounterSample]) -> Vec<u64> {
+    let mut ts: Vec<u64> = Vec::with_capacity(samples.len());
+    for s in samples {
+        if ts.last().is_none_or(|&t| s.ts > t) {
+            ts.push(s.ts);
+        }
+    }
+    ts
+}
+
+/// Per series of `members`, the time a point past its last row is
+/// evaluated at, for a series held there in a range ending at `end_ns`:
+/// its latest row at or before the end, when some member whose rows all
+/// are at or before the end is held past its own last row ([`held_past`]),
+/// as that member's `rate` is. A member with a row after the end is not
+/// held: it reads across the end, or resumes after it.
+pub(crate) fn holds(members: &[MemberRows], end_ns: u64) -> HashMap<Labels, u64> {
+    let mut last_row: HashMap<&Labels, (u64, bool)> = HashMap::new();
+    for m in members {
+        for (labels, samples) in &m.series {
+            let ts = row_times(samples);
+            let within = ts.partition_point(|&t| t <= end_ns);
+            let Some(&last) = ts[..within].last() else {
+                continue;
+            };
+            let held = within == ts.len()
+                && held_past(
+                    m.before_restart,
+                    ts.len(),
+                    last,
+                    end_ns,
+                    typical_spacing(
+                        ts.windows(2)
+                            .map(|w| w[1] - w[0])
+                            .take(SPACING_PROBE - 1)
+                            .collect(),
+                    ),
+                );
+            let entry = last_row.entry(labels).or_insert((last, false));
+            entry.0 = entry.0.max(last);
+            entry.1 |= held;
+        }
+    }
+    last_row
+        .into_iter()
+        .filter(|(_, (_, held))| *held)
+        .map(|(labels, (last, _))| (labels.clone(), last))
+        .collect()
 }
 
 impl Track {
-    fn new(samples: Vec<CounterSample>, interval_ns: u64, before_restart: bool) -> Self {
+    fn new(samples: Vec<CounterSample>, interval_ns: u64) -> Self {
         let mut rows: Vec<(u64, f64, f64)> = Vec::with_capacity(samples.len());
         let mut prev: Option<CounterSample> = None;
         let mut cum = 0.0;
@@ -73,18 +121,10 @@ impl Track {
         }
         let ts: Vec<u64> = rows.iter().map(|r| r.0).collect();
         let runs = if ts.is_empty() { Vec::new() } else { runs(&ts) };
-        let typical = typical_spacing(
-            ts.windows(2)
-                .map(|w| w[1] - w[0])
-                .take(SPACING_PROBE - 1)
-                .collect(),
-        );
         Self {
             rows,
             runs,
             interval_ns,
-            before_restart,
-            typical,
         }
     }
 
@@ -139,20 +179,20 @@ impl Track {
 }
 
 /// `increase(x[range_ns])` at each of `times` over `members` (in rank
-/// order), per series, in the order the series first appear, in a range
-/// ending at `end_ns`. A series has a point at `t` where a member's run
-/// holds `t` and the member has a row at or after it, as a member's `rate`
-/// has a point. Past the series' last row, its latest increase is held
-/// when any member is held past its own last row ([`held_past`]), as that
-/// member's `rate` is: a later point is then the increase over the same
-/// span ending at the series' last row, which may be a later member's. A
-/// point that crosses a stretch no member read is interpolated; no point
-/// carries a band.
+/// order), per series, in the order the series first appear. A series has
+/// a point at `t` where a member's run holds `t` and the member has a row
+/// at or after it, as a member's `rate` has a point. Where none has, and
+/// the series is held ([`holds`], decided from the rows a read for `times`
+/// gives), a point past the time it holds at is the increase over the same
+/// span ending there, which may be a later member's row than the held
+/// member's. The members must have each held series' rows from where an
+/// instant at that time reads them. A point that crosses a stretch no
+/// member read is interpolated; no point carries a band.
 pub(crate) fn increase(
     members: Vec<MemberRows>,
     times: &[u64],
     range_ns: u64,
-    end_ns: u64,
+    holds: &HashMap<Labels, u64>,
 ) -> Vec<(Labels, Vec<Point>)> {
     let n = members.len();
     let epochs: Vec<Option<String>> = members.iter().map(|m| m.epoch.clone()).collect();
@@ -164,7 +204,7 @@ pub(crate) fn increase(
                 order.push(labels.clone());
                 (0..n).map(|_| None).collect()
             });
-            tracks[i] = Some(Track::new(samples, m.interval_ns, m.before_restart));
+            tracks[i] = Some(Track::new(samples, m.interval_ns));
         }
     }
     // Whether the counter runs on from member `a`'s rows to member `b`'s.
@@ -204,34 +244,21 @@ pub(crate) fn increase(
                     (raw_p - lraw).max(0.0)
                 })
             };
-            // The series' last row, held past it at the range's end when
-            // some member is held past its own last row there, as that
-            // member's `rate` is.
-            let last_row = tracks
-                .iter()
-                .flatten()
-                .filter_map(|track| track.rows.last().map(|r| r.0))
-                .max();
-            let hold = last_row.filter(|_| {
+            // Whether a member's run holds `t` and the member has a row at
+            // or after it.
+            let read_at = |t: u64| {
                 tracks.iter().flatten().any(|track| {
-                    track.rows.last().is_some_and(|r| {
-                        held_past(
-                            track.before_restart,
-                            track.rows.len(),
-                            r.0,
-                            end_ns,
-                            track.typical,
-                        )
-                    })
+                    track.run_at(t).is_some() && track.rows.last().is_some_and(|r| r.0 >= t)
                 })
-            });
+            };
+            let hold = holds.get(&labels).copied();
             let mut points = Vec::new();
             for &out in times {
-                let t = hold.map_or(out, |last| out.min(last));
-                let held = tracks.iter().flatten().any(|track| {
-                    track.run_at(t).is_some() && track.rows.last().is_some_and(|r| r.0 >= t)
-                });
-                if !held {
+                let t = match hold {
+                    Some(last) if out > last && !read_at(out) => last,
+                    _ => out,
+                };
+                if !read_at(t) {
                     continue;
                 }
                 let from = t.saturating_sub(range_ns);
@@ -357,7 +384,8 @@ mod tests {
 
     /// The point at `t` of a range ending at `end_s`.
     fn until(members: Vec<MemberRows>, t: u64, range_s: u64, end_s: u64) -> Option<f64> {
-        increase(members, &[t * S], range_s * S, end_s * S)
+        let holds = holds(&members, end_s * S);
+        increase(members, &[t * S], range_s * S, &holds)
             .first()?
             .1
             .first()

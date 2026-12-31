@@ -5650,7 +5650,7 @@ where
             let (Some(&first), Some(&last)) = (times.first(), times.last()) else {
                 continue;
             };
-            let rows = ranked
+            let mut rows: Vec<super::group_increase::MemberRows> = ranked
                 .iter()
                 .map(|&(interval_ns, m)| {
                     let mut rows = group_increase_rows(
@@ -5665,8 +5665,47 @@ where
                     rows
                 })
                 .collect();
+            // Whether a series is held is decided from these rows. One
+            // held at a row before the first time is evaluated there, so
+            // its window starts earlier than these rows: each member reads
+            // it again, from where an instant there would, up to where its
+            // first read starts.
+            let holds = super::group_increase::holds(&rows, ctx.end_ns);
+            let early: std::collections::HashMap<&crate::labels::Labels, u64> = holds
+                .iter()
+                .filter(|(_, &at)| at < first)
+                .map(|(labels, &at)| (labels, at))
+                .collect();
+            if let Some(&at) = early.values().min() {
+                for (&(interval_ns, m), member) in ranked.iter().zip(rows.iter_mut()) {
+                    let read_from = group_increase_from(m, first, range_ns, interval_ns);
+                    let from = group_increase_from(m, at, range_ns, interval_ns);
+                    if from >= read_from {
+                        continue;
+                    }
+                    for (labels, mut before) in
+                        group_increase_streams(m, name, &selection, from, read_from - 1)
+                    {
+                        let Some(&held) = early.get(&labels) else {
+                            continue;
+                        };
+                        let start = group_increase_from(m, held, range_ns, interval_ns);
+                        before.retain(|x| x.ts >= start);
+                        if before.is_empty() {
+                            continue;
+                        }
+                        match member.series.iter_mut().find(|(l, _)| *l == labels) {
+                            Some((_, samples)) => {
+                                before.append(samples);
+                                *samples = before;
+                            }
+                            None => member.series.push((labels, before)),
+                        }
+                    }
+                }
+            }
             out.extend(super::group_increase::increase(
-                rows, &times, range_ns, ctx.end_ns,
+                rows, &times, range_ns, &holds,
             ));
             continue;
         }
@@ -5727,26 +5766,32 @@ fn group_increase_range(ctx: &Ctx<'_>, leaf: Leaf<'_>) -> Option<u64> {
     }
 }
 
-/// Member `m`'s samples of counter `name` for a group `increase` over
-/// `[range]` evaluated from `start_ns` to `end_ns`: its rows within its
-/// span from the start less the `[range]` and two reaches to the end, and
-/// each series' first row after the end (`next_samples`). Whether another
-/// epoch follows it is set by the caller, which knows the other members.
-fn group_increase_rows(
+/// Where member `m`'s rows are read from for a group `increase` over
+/// `[range]` at `start_ns` (or from `start_ns` on): the `[range]` and two
+/// reaches before it, within its span.
+fn group_increase_from(
+    m: &per_source::Member,
+    start_ns: u64,
+    range_ns: u64,
+    interval_ns: u64,
+) -> u64 {
+    let reach = crate::batch_rate::interval_reach(interval_ns as f64 / 1e9);
+    start_ns
+        .saturating_sub(range_ns.saturating_add(reach.saturating_mul(2)))
+        .max(m.lo)
+}
+
+/// Member `m`'s samples of each series of counter `name` that `selection`
+/// selects, from `from` to `to` and within its span.
+fn group_increase_streams(
     m: &per_source::Member,
     name: &str,
     selection: &Selection,
-    (start_ns, end_ns): (u64, u64),
-    range_ns: u64,
-    interval_ns: u64,
-) -> super::group_increase::MemberRows {
-    let reach = crate::batch_rate::interval_reach(interval_ns as f64 / 1e9);
-    let from = start_ns
-        .saturating_sub(range_ns.saturating_add(reach.saturating_mul(2)))
-        .max(m.lo);
-    let to = end_ns.min(m.hi);
-    let mut series: Vec<(crate::labels::Labels, Vec<crate::types::CounterSample>)> = match (from
-        <= to)
+    from: u64,
+    to: u64,
+) -> Vec<(crate::labels::Labels, Vec<crate::types::CounterSample>)> {
+    let to = to.min(m.hi);
+    match (from <= to)
         .then(|| m.source.counter_streams(name, &selection.filter, from, to))
         .flatten()
     {
@@ -5762,7 +5807,24 @@ fn group_increase_rows(
             })
             .collect(),
         None => Vec::new(),
-    };
+    }
+}
+
+/// Member `m`'s samples of counter `name` for a group `increase` over
+/// `[range]` evaluated from `start_ns` to `end_ns`: its rows from
+/// [`group_increase_from`] to the end, and each series' first row after
+/// the end (`next_samples`). Whether another epoch follows it is set by
+/// the caller, which knows the other members.
+fn group_increase_rows(
+    m: &per_source::Member,
+    name: &str,
+    selection: &Selection,
+    (start_ns, end_ns): (u64, u64),
+    range_ns: u64,
+    interval_ns: u64,
+) -> super::group_increase::MemberRows {
+    let from = group_increase_from(m, start_ns, range_ns, interval_ns);
+    let mut series = group_increase_streams(m, name, selection, from, end_ns);
     let labels: Vec<crate::labels::Labels> = series.iter().map(|(l, _)| l.clone()).collect();
     let want: std::collections::HashSet<&crate::labels::Labels> = labels.iter().collect();
     let mut next = next_samples(
