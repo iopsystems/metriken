@@ -11823,8 +11823,8 @@ fn a_subquery_range_over_the_point_cap_is_refused_at_any_time() {
 /// `rate(rate(c[1m:5ms])[200s:1s])` at 1400 s the inner subquery
 /// evaluates about 92,000 points per series before the outer look-ahead
 /// and 132,000 with it, so the query evaluates `c` once over raw values,
-/// the look-ahead included, and once over adjusted ones, rather than
-/// refusing it and evaluating it again without the look-ahead.
+/// the look-ahead included, and once over adjusted ones, and never falls
+/// back to an evaluation without the look-ahead.
 #[test]
 fn an_outer_look_ahead_does_not_count_toward_a_nested_subquerys_cap() {
     let mut source = Memory::new(1000);
@@ -11840,9 +11840,12 @@ fn an_outer_look_ahead_does_not_count_toward_a_nested_subquerys_cap() {
     );
     let engine = QueryEngine::new(Arc::new(source));
     let q = "rate(rate(c[1m:5ms])[200s:1s])";
+    use crate::promql::streaming::dispatch::LOOK_AHEAD_FALLBACKS;
+    LOOK_AHEAD_FALLBACKS.with(|n| n.set(0));
     let (result, count) = innermost_evaluations(&engine, q, 1400.0);
     result.unwrap_or_else(|e| panic!("{q}: {e}"));
     assert_eq!(count, 2, "{q}");
+    assert_eq!(LOOK_AHEAD_FALLBACKS.with(|n| n.get()), 0, "{q}");
 }
 
 /// A counter with a row every 60 s, each a few milliseconds later than the

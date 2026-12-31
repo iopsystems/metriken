@@ -940,6 +940,10 @@ thread_local! {
     /// ([`InnerOver::evaluate`]) on this thread.
     pub(crate) static INNERMOST_EVALUATIONS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
+    /// Evaluations [`evaluate_with_lookahead`] made again without the
+    /// look-ahead, on this thread.
+    pub(crate) static LOOK_AHEAD_FALLBACKS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// Whether `expr` holds a subquery.
@@ -3166,6 +3170,8 @@ fn evaluate_with_lookahead(
         .filter(|(from, to)| from <= to);
     let to = window.map_or(after_ns, |(_, to)| to);
     let Ok(all) = evaluate(to, true) else {
+        #[cfg(test)]
+        LOOK_AHEAD_FALLBACKS.with(|n| n.set(n.get() + 1));
         let series = evaluate(after_ns, false)?;
         let next = vec![None; series.len()];
         return Ok((series, next));
