@@ -894,10 +894,10 @@ fn a_subquery_of_585_years_at_a_step_of_1_ns_is_refused() {
 }
 
 /// A parquet file of gauge `g` (the k-th row `3k`) and counter `c` (the
-/// k-th row `10k²`), one row a day for `days` days from day `first` after
-/// `from` s.
+/// k-th row `10k²`), a row every `every` s for `n` rows from row `first`
+/// after `from` s.
 #[cfg(feature = "archive")]
-fn daily_parquet(from: u64, first: u64, days: u64) -> Vec<u8> {
+fn rows_parquet(from: u64, every: u64, first: u64, n: u64) -> Vec<u8> {
     use std::collections::HashMap;
 
     use arrow::array::{ArrayRef, Int64Array, UInt64Array};
@@ -916,11 +916,11 @@ fn daily_parquet(from: u64, first: u64, days: u64) -> Vec<u8> {
         field("g", "gauge", DataType::Int64),
         field("c", "counter", DataType::UInt64),
     ]));
-    let days = first..first + days;
+    let days = first..first + n;
     let columns: Vec<ArrayRef> = vec![
         Arc::new(UInt64Array::from(
             days.clone()
-                .map(|k| (from + k * 86_400) * 1_000_000_000)
+                .map(|k| (from + k * every) * 1_000_000_000)
                 .collect::<Vec<_>>(),
         )),
         Arc::new(Int64Array::from(
@@ -954,7 +954,8 @@ fn a_range_of_585_years_reads_back_past_time_0_from_every_source() {
     use crate::MetricsSource;
 
     const FROM: u64 = 1_000_000_000;
-    let recording = |first: u64, days: u64| {
+    const DAY: u64 = 86_400;
+    let recording = |every: u64, first: u64, n: u64| {
         let labels = BTreeMap::from([("source".to_string(), "a".to_string())]);
         let mut metadata = labels.clone();
         metadata.insert("producer_epoch".to_string(), "e1".to_string());
@@ -963,24 +964,24 @@ fn a_range_of_585_years_reads_back_past_time_0_from_every_source() {
             labels,
             metadata,
             complete: true,
-            tables: vec![("t".to_string(), vec![daily_parquet(FROM, first, days)])],
+            tables: vec![("t".to_string(), vec![rows_parquet(FROM, every, first, n)])],
         }
     };
     let segmented = crate::SegmentedParquetReader::open_bytes_with_pool(
-        vec![daily_parquet(FROM, 0, 60).into()],
+        vec![rows_parquet(FROM, DAY, 0, 60).into()],
         BufferPool::new(16 << 20),
     )
     .unwrap();
     let archive =
-        ArchiveReader::from_in_memory(vec![recording(0, 60)], None, BufferPool::new(16 << 20))
+        ArchiveReader::from_in_memory(vec![recording(DAY, 0, 60)], None, BufferPool::new(16 << 20))
             .unwrap();
     let group = ArchiveReader::from_in_memory(
-        vec![recording(0, 40), recording(30, 30)],
+        vec![recording(DAY, 0, 40), recording(DAY, 30, 30)],
         None,
         BufferPool::new(16 << 20),
     )
     .unwrap();
-    let at = (FROM + 59 * 86_400) as f64;
+    let at = (FROM + 59 * DAY) as f64;
     let points = |source: &dyn MetricsSource, q: &str, opts: &crate::QueryOptions| match source
         .query_range_opts(q, at, at, 60.0, opts)
     {
@@ -1010,5 +1011,16 @@ fn a_range_of_585_years_reads_back_past_time_0_from_every_source() {
             let got = points(source, "absent_over_time(g[585y])", opts);
             assert!(got.is_empty(), "{name}: {got:?}");
         }
+    }
+
+    // A month past the last row, a raw window of 585 years still holds
+    // rows; wrapped to 21 days it held none, and the metric was absent.
+    let later = at + 30.0 * DAY as f64;
+    for (name, source) in sources {
+        let r = source.query_range_opts("absent_over_time(g[585y])", later, later, 60.0, &raw);
+        assert!(
+            matches!(&r, Ok(QueryResult::Matrix { result, .. }) if result.is_empty()),
+            "{name}: {r:?}"
+        );
     }
 }
