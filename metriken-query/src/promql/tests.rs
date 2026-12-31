@@ -11936,21 +11936,22 @@ fn an_outer_look_ahead_does_not_count_through_max_over_time() {
     }
 }
 
-/// A nest of `rate` and `max_over_time` whose innermost expression always
-/// fails evaluates it once per `rate` and once more: `max_over_time` keeps
-/// the look-ahead off below the evaluation that stands in for a failed
-/// one.
+/// A nest of `rate` and `max_over_time` around a `rate` of a subquery
+/// whose inner expression always fails evaluates that expression once per
+/// `rate` and once more: `max_over_time` keeps the look-ahead off below the
+/// evaluation that stands in for a failed one, so the `rate`s below it do
+/// not fall back again.
 #[test]
 fn a_failing_nest_through_max_over_time_evaluates_its_bottom_once_per_level() {
     let engine = QueryEngine::new(Arc::new(merging_source()));
     let inner = r#"label_replace(rate(e[2s]), "x", "z", "x", ".*")"#;
     for depth in [1, 2, 4, 8] {
-        let q = (0..depth).fold(inner.to_string(), |q, _| {
+        let q = (0..depth).fold(format!("rate({inner}[10s:5s])"), |q, _| {
             format!("rate(max_over_time({q}[10s:5s])[10s:5s])")
         });
         let (result, count) = innermost_evaluations(&engine, &q, 1298.0);
         assert!(result.is_err(), "{q}");
-        assert!(count <= depth + 1, "depth {depth}: {count} evaluations");
+        assert!(count <= depth + 2, "depth {depth}: {count} evaluations");
     }
 }
 
