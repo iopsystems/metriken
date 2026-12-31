@@ -105,10 +105,11 @@
 //!   file, its declared interval), two rows are no hole apart when they are
 //!   at most `2 × I` apart (between two copies, the larger `I`), and
 //!   joined when they are no hole apart or at most `r`, rounded up to whole
-//!   steps, and one more step apart (room for late rows). Between joined rows the counter has points and the increase so
-//!   far rises by its increase, interpolated, the points across a hole
-//!   flagged as interpolated; between rows not joined it has none and rises
-//!   by nothing. Rows much further apart than both `2 × I` and `r` therefore
+//!   steps, and one more step apart (room for late rows). Between joined
+//!   rows the counter has points and the increase so far rises by its
+//!   increase, interpolated, the points across a hole flagged as
+//!   interpolated; between rows not joined it has none and rises by
+//!   nothing. Rows much further apart than both `2 × I` and `r` therefore
 //!   give no point, in a range query and an instant alike. The rows are read
 //!   `max(j, 2 × I) + 2 × I` past either side of the span the inner
 //!   expression is evaluated over (its grid, the lookback of a range or more

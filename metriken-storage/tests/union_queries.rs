@@ -5892,7 +5892,7 @@ fn a_coarser_copy_answers_inside_a_finer_ones_hole() {
 /// second apart: `rate(sum(cpu_cycles)[1m:5s])` and `deriv` of the
 /// subquery count them once, 1000 a second at every point. (That taking a
 /// copy's rows is linear in rows is `per_source`'s
-/// `copies_with_many_holes_are_taken_in_time_linear_in_rows`.)
+/// `copies_with_many_holes_are_taken_linear_in_rows`.)
 #[test]
 fn copies_of_a_long_recording_count_once() {
     let dir = tempfile::tempdir().unwrap();

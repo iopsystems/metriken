@@ -2239,22 +2239,26 @@ pub(crate) fn counter_series(
         };
         let samples = |s: Vec<crate::types::CounterSample>| s.into_iter().map(|x| (x.ts, x.value));
         if m.merge {
-            // A member's streams of one label set are one series' rows.
-            let mut by: Vec<(Labels, Vec<(u64, CounterValue)>)> = Vec::new();
+            // A member's streams of one label set are one series' rows,
+            // judged by the longest of their intervals.
+            let mut by: Vec<(Labels, Option<u64>, Vec<(u64, CounterValue)>)> = Vec::new();
             let mut index: HashMap<LabelKey, usize> = HashMap::new();
-            for (labels, _, s) in m.series {
+            for (labels, iv, s) in m.series {
                 let key = LabelKey(labels);
                 match index.get(&key) {
-                    Some(&n) => by[n].1.extend(samples(s)),
+                    Some(&n) => {
+                        by[n].1 = by[n].1.max(iv);
+                        by[n].2.extend(samples(s));
+                    }
                     None => {
-                        by.push((key.0.clone(), samples(s).collect()));
+                        by.push((key.0.clone(), iv, samples(s).collect()));
                         index.insert(key, by.len() - 1);
                     }
                 }
             }
-            for (labels, mut rows) in by {
+            for (labels, iv, mut rows) in by {
                 rows.sort_by_key(|r| r.0);
-                add(labels, None, rows);
+                add(labels, iv, rows);
             }
         } else {
             for (labels, iv, s) in m.series {
@@ -2266,7 +2270,12 @@ pub(crate) fn counter_series(
         .into_iter()
         .map(|labels| {
             let key = LabelKey(labels);
-            let tracks = tracks.remove(&key).expect("listed");
+            let mut tracks = tracks.remove(&key).expect("listed");
+            // A member's slices with no epoch in the order of their first
+            // rows (tracks are in member order already), so that where a
+            // later slice is given first and overlaps an earlier one only
+            // past `until_ns`, the earlier one's rows are read up to it.
+            tracks.sort_by_key(|t| (t.member, t.epoch.is_none().then(|| t.ts[0])));
             let labels = key.0;
             if overlapping_slices(&tracks, until_ns) {
                 return Err(CounterSeriesError::Overlap(labels));

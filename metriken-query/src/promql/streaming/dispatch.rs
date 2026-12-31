@@ -578,8 +578,8 @@ struct Ctx<'a> {
     /// whose look-ahead failed.
     look_ahead: bool,
     /// How far `end_ns` reaches past the end of what is asked, for a
-    /// subquery's look-ahead, which does not count toward a nested
-    /// subquery's [`MAX_SUBQUERY_POINTS`].
+    /// subquery's look-ahead and the step it evaluates past that, which do
+    /// not count toward a nested subquery's [`MAX_SUBQUERY_POINTS`].
     ahead_ns: u64,
 }
 
@@ -2376,6 +2376,23 @@ where
 /// The most inner points one series of a subquery may have.
 const MAX_SUBQUERY_POINTS: u64 = 100_000;
 
+/// Refuses a subquery evaluated inside an enclosing subquery's look-ahead
+/// ([`Ctx::ahead_ns`]) whose inner points per series, `points`, look-ahead
+/// included, are more than twice [`MAX_SUBQUERY_POINTS`]. The look-ahead
+/// does not count toward the cap, and near time 0 it can be far longer
+/// than what is asked; the enclosing subquery then evaluates without it
+/// ([`evaluate_with_lookahead`]), so this fails no query. Outside a
+/// look-ahead it refuses nothing.
+fn refuse_long_look_ahead(ctx: &Ctx<'_>, points: u64) -> Result<(), QueryError> {
+    if ctx.ahead_ns > 0 && points > 2 * MAX_SUBQUERY_POINTS {
+        return Err(QueryError::Unsupported(format!(
+            "this subquery evaluates {points} points per series past the query's end, \
+             more than twice {MAX_SUBQUERY_POINTS}"
+        )));
+    }
+    Ok(())
+}
+
 /// A `*_over_time` function of a subquery `expr[range:step]`: `expr`
 /// evaluated on the grid at the multiples of `step` from the first after
 /// the range's start less `range` to its end, then aggregated at each of the
@@ -2426,6 +2443,7 @@ where
              {MAX_SUBQUERY_POINTS}; use a larger subquery step or a shorter range"
         )));
     }
+    refuse_long_look_ahead(ctx, ctx.end_ns.saturating_sub(inner_start) / step_ns + 1)?;
     if let Some(name) = histogram_call_besides_quantile(&sq.expr) {
         return Err(QueryError::Unsupported(format!(
             "{name} is not evaluated inside a subquery; histogram_quantile is"
@@ -2552,7 +2570,8 @@ enum InnerKind {
 fn refused_inner(outer: &str, what: &str) -> QueryError {
     QueryError::Unsupported(format!(
         "{outer} of a subquery reads a bare counter only through sum, + between two \
-         such expressions, * or / by a positive number, label_replace and label_join; \
+         such expressions (not below sum, label_replace or label_join), * or / by a \
+         positive number, label_replace and label_join; \
          {what} of a counter is not supported there: apply {outer} to the counter \
          first, as in sum({outer}(c[1m]))"
     ))
@@ -2731,10 +2750,12 @@ fn refused_sum_of_pair(outer: &str) -> QueryError {
 /// point, from which the values resume as for a series starting there.
 /// Each series' first inner point past the grid's end is looked for over
 /// that span past it ([`evaluate_with_lookahead`]), so a shorter gap
-/// spanning the query's end is not the end of the data. Each evaluation of the inner expression
-/// runs a step past its last point, or the longest interval of a counter it
-/// names when that is longer, and drops the points there, so its last
-/// point is what it is in a longer one.
+/// spanning the query's end is not the end of the data. The raw evaluation
+/// with the look-ahead runs a step past its last point, or the longest
+/// interval of a counter it names when that is longer, and drops the
+/// points there, so its last point is what it is in a longer one; the
+/// adjusted evaluation, and the one that stands in for a failed
+/// look-ahead, do not.
 ///
 /// - `rate` and `increase` are what they are over a selector
 ///   ([`CounterGridRate`]): the values interpolated to `t − range` and `t`,
@@ -2796,6 +2817,7 @@ where
     // The last multiple of the step at or before the query's end; for
     // `rate` and `increase`, the first at or after it, which a window's
     // right edge between two multiples interpolates to.
+    let end_ns = ctx.end_ns;
     let inner_end_of = |end_ns: u64| {
         if counter_rate {
             end_ns.div_ceil(step_ns).saturating_mul(step_ns)
@@ -2803,12 +2825,12 @@ where
             end_ns
         }
     };
-    let inner_end = inner_end_of(ctx.end_ns);
+    let inner_end = inner_end_of(end_ns);
     // The points counted toward the cap: not those of an enclosing
     // subquery's look-ahead, and at least those of one range, which this
     // subquery's own look-ahead may evaluate past its grid wherever the
     // query starts (an instant at time 0 has a grid of one point).
-    let cap_end = inner_end_of(ctx.end_ns.saturating_sub(ctx.ahead_ns));
+    let cap_end = inner_end_of(end_ns.saturating_sub(ctx.ahead_ns));
     let per_series =
         (cap_end.saturating_sub(inner_start) / step_ns + 1).max(range_ns / step_ns + 1);
     if per_series > MAX_SUBQUERY_POINTS {
@@ -2817,6 +2839,7 @@ where
              {MAX_SUBQUERY_POINTS}; use a larger subquery step or a shorter range"
         )));
     }
+    refuse_long_look_ahead(ctx, inner_end.saturating_sub(inner_start) / step_ns + 1)?;
     if let Some(name) = histogram_call_besides_quantile(&sq.expr) {
         return Err(QueryError::Unsupported(format!(
             "{name} is not evaluated inside a subquery; histogram_quantile is"
@@ -2878,17 +2901,12 @@ where
             beyond: 0,
             ..raw
         };
-        // Over the look-ahead when a series has a next point there; where
-        // that fails, over the grid alone, whose error is the query's: a
-        // look past the query's end never fails it. (An expression read
-        // with adjusted values holds no subquery, so this does not
-        // multiply.)
-        let values = match next.iter().flatten().map(|n| n.0).max() {
-            Some(to) => adjusted
-                .evaluate(ctx, (inner_start, to.max(inner_end)))
-                .or_else(|_| adjusted.evaluate(ctx, (inner_start, inner_end)))?,
-            None => adjusted.evaluate(ctx, (inner_start, inner_end))?,
-        };
+        // To the last series' next point, when one has a next point past
+        // the grid. The raw evaluation has read the same rows to the
+        // query's end and no subquery is evaluated here, so what could
+        // fail this has failed the query already: no fallback is needed.
+        let to = next.iter().flatten().map(|n| n.0).fold(inner_end, u64::max);
+        let values = adjusted.evaluate(ctx, (inner_start, to))?;
         adjust(&mut series, &mut next, values);
     }
     // `(t − range, t]`: a window of `range` less a nanosecond, both ends
@@ -3066,15 +3084,16 @@ impl InnerOver<'_> {
         if !holds_subquery(self.expr) {
             INNERMOST_EVALUATIONS.with(|n| n.set(n.get() + 1));
         }
+        let end_ns = match self.look_ahead {
+            true => to.saturating_add(self.beyond),
+            false => to,
+        };
         let inner = Ctx {
             source: ctx.source,
             next_source: ctx.next_source,
             groups: ctx.groups,
             start_ns: from.saturating_sub(self.lookback),
-            end_ns: match self.look_ahead {
-                true => to.saturating_add(self.beyond),
-                false => to,
-            },
+            end_ns,
             step_ns: self.step_ns,
             rate_mode: RateMode::Grid,
             eval_timestamps: None,
@@ -3086,7 +3105,8 @@ impl InnerOver<'_> {
             query_bounds_ns: ctx.query_bounds_ns,
             counter_values: self.counter_values,
             look_ahead: self.look_ahead,
-            ahead_ns: to.saturating_sub(self.cap_end_ns),
+            // The look-ahead and the step past it ([`InnerOver::beyond`]).
+            ahead_ns: end_ns.saturating_sub(self.cap_end_ns),
         };
         let points = match build(&inner, self.expr)? {
             Built::Series { series, .. } => series
@@ -3154,8 +3174,8 @@ type InnerSeries = (crate::labels::Labels, Vec<u64>, Vec<f64>, Vec<bool>);
 /// inside costs one evaluation per level, not two. Where that evaluation
 /// fails, the points up to `after_ns` are evaluated once more with no
 /// look-ahead at any level, and no series has a next point: a look past
-/// the query's end never fails a query, and a nest that fails costs at
-/// most the square of its depth in evaluations, not a power of two. An
+/// the query's end never fails a query, and a nest that fails costs
+/// evaluations linear in its depth, not a power of two. An
 /// error in that second evaluation is the query's.
 fn evaluate_with_lookahead(
     ctx: &Ctx<'_>,
@@ -4849,6 +4869,42 @@ fn scan_counter_rows(
     )
 }
 
+/// Each of `series`' row interval, from the source's `streams` of the same
+/// read, which are not drained: draining one stream after another opens
+/// every segment again for each series once they do not fit the buffer
+/// pool. Both list a label set's series in the same order (a composed
+/// source's children in turn), so the k-th series of a label set takes the
+/// k-th stream's interval; where the counts differ (`counters` leaves out a
+/// series with no row in the read), each takes the longest of its label
+/// set's.
+fn stream_intervals(
+    streams: Option<Vec<crate::types::CounterStream<'_>>>,
+    series: &[crate::types::CounterStream<'_>],
+) -> Vec<Option<f64>> {
+    use std::collections::HashMap;
+    let mut by: HashMap<crate::labels::Labels, Vec<Option<f64>>> = HashMap::new();
+    for s in streams.into_iter().flatten() {
+        by.entry(s.labels).or_default().push(s.interval);
+    }
+    let mut count: HashMap<&crate::labels::Labels, usize> = HashMap::new();
+    for s in series {
+        *count.entry(&s.labels).or_default() += 1;
+    }
+    let mut taken: HashMap<&crate::labels::Labels, usize> = HashMap::new();
+    series
+        .iter()
+        .map(|s| {
+            let intervals = by.get(&s.labels)?;
+            let k = taken.entry(&s.labels).or_default();
+            *k += 1;
+            match intervals.len() == count[&s.labels] {
+                true => intervals[*k - 1],
+                false => intervals.iter().flatten().copied().reduce(f64::max),
+            }
+        })
+        .collect()
+}
+
 /// A bare selector of counter `name` inside a subquery, read for
 /// [`per_source::counter_series`]: one set of members per part of the
 /// source (a process group's members in the rank the per-source combine
@@ -4890,10 +4946,17 @@ fn counter_sets(
             .counter_scan(metric_name, &selection.filter, lo, hi)
             .and_then(|scan| scan_counter_rows(scan, (lo, hi)))
             .or_else(|| {
-                let streams = source.counter_streams(metric_name, &selection.filter, lo, hi)?;
-                let series = streams.into_iter().map(|s| {
+                let counters = source.counters(metric_name, &selection.filter, lo, hi)?;
+                let series: Vec<_> = counters
+                    .series
+                    .into_iter()
+                    .map(crate::types::CounterStream::from)
+                    .collect();
+                let streams = source.counter_streams(metric_name, &selection.filter, lo, hi);
+                let intervals = stream_intervals(streams, &series);
+                let series = series.into_iter().zip(intervals).map(|(s, interval)| {
                     let samples = s.samples.filter(|x| (lo..=hi).contains(&x.ts)).collect();
-                    (s.labels, s.interval, samples)
+                    (s.labels, interval, samples)
                 });
                 Some(series.collect())
             })
