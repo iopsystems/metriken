@@ -6075,15 +6075,19 @@ fn three_copies_that_disagree_read_the_true_rate_in_every_window() {
 /// `increase`, `irate` and `deriv` over the counter as by
 /// `sum(rate(cpu_cycles[3s]))`: one notice, at the row, from the rows the
 /// raw evaluation reads up to the query's end. A query ending before the
-/// row gives none, though the subquery reads past its end.
+/// row gives none, though the subquery reads past its end. The rows are
+/// kept from a row interval before the subquery's first inner point, so a
+/// query of `[30s:5s]` starting 40 s after the row gives none, as the
+/// selector's `rate` over 30 s does, and one starting 30 s after it gives
+/// the notice.
 #[test]
 fn a_subquery_of_a_counter_reports_a_conflict() {
     let dir = tempfile::tempdir().unwrap();
     let edited = conflict_archive(dir.path(), "edited.dendro", cycles_edited);
     let (s, e) = (at(10, 0, 30) as f64 / 1e9, at(10, 3, 0) as f64 / 1e9);
-    let notices = |query: &str, end: f64| {
+    let notices_from = |query: &str, start: f64, end: f64| {
         let r = edited
-            .query_range(query, s, end, 1.0)
+            .query_range(query, start, end, 1.0)
             .unwrap_or_else(|e| panic!("{query}: {e}"));
         r.notices()
             .iter()
@@ -6093,6 +6097,7 @@ fn a_subquery_of_a_counter_reports_a_conflict() {
             })
             .collect::<Vec<_>>()
     };
+    let notices = |query: &str, end: f64| notices_from(query, s, end);
     let want = notices("sum(rate(cpu_cycles[3s]))", e);
     assert_eq!(want, vec![(at(10, 1, 30) as f64 / 1e9, 1)]);
     for query in [
@@ -6107,6 +6112,11 @@ fn a_subquery_of_a_counter_reports_a_conflict() {
             vec![],
             "{query}"
         );
+    }
+    let after = |secs: u64| (at(10, 1, 30) + secs * S) as f64 / 1e9;
+    for query in ["rate(sum(cpu_cycles)[30s:5s])", "sum(rate(cpu_cycles[30s]))"] {
+        assert_eq!(notices_from(query, after(40), e), vec![], "{query}");
+        assert_eq!(notices_from(query, after(30), e), want, "{query}");
     }
 }
 
