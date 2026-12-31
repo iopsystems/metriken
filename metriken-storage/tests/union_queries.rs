@@ -5580,12 +5580,17 @@ fn rows_further_apart_than_the_range_add_their_increase() {
             73,
         );
     }
-    assert_shorter_queries_agree(
-        &alone,
+    for query in [
         "rate(sum(cpu_cycles)[30s:5s])",
-        ((at(10, 4, 0), at(10, 6, 0)), 5),
-        ((at(10, 3, 0), at(10, 7, 0)), 30),
-    );
+        "rate(sum(cpu_cycles)[10s:5s])",
+    ] {
+        assert_shorter_queries_agree(
+            &alone,
+            query,
+            ((at(10, 4, 0), at(10, 6, 0)), 5),
+            ((at(10, 3, 0), at(10, 7, 0)), 30),
+        );
+    }
 }
 
 /// Rows a minute apart and up to 10 ms late are no gap for a subquery of a
@@ -5782,11 +5787,11 @@ fn copies_that_hand_over_lower_lose_nothing_after() {
     }
 }
 
-/// Two copies of one process that overlap and read differently (the second
-/// 10^9 more, with its rows 500 ms after the first's): each run of rows is
-/// one copy's, so `deriv` of a subquery of the counter, which reads its
-/// values as they are, is the counter's 1000 a second, not a swing between
-/// the copies.
+/// Two copies of one process that overlap and read differently (the
+/// second 10^9 more, with rows every 700 ms where the first has them each
+/// second): the finer copy's rows answer where it has them, so `deriv` of
+/// a subquery of the counter, which reads its values as they are, is the
+/// counter's 1000 a second, not a swing between the copies.
 #[test]
 fn overlapping_copies_give_one_copys_values() {
     let dir = tempfile::tempdir().unwrap();
@@ -5803,20 +5808,24 @@ fn overlapping_copies_give_one_copys_values() {
             counting(
                 "a",
                 &[("e", at(10, 0, 0))],
-                rows(at(10, 0, 0) + 500 * MS, at(10, 10, 0), S),
+                rows(at(10, 0, 0) + 500 * MS, at(10, 10, 0), 700 * MS),
                 |ns| 1_000_000_000 + ns / MS,
             ),
         ],
     );
     let reader = open(&path);
     assert_eq!(reader.read_groups().len(), 1);
-    assert_all(
+    // `deriv` reads the values as they are, the last row's at each inner
+    // point, so it is within a few per mille of the counter's rate.
+    let s = one_series(
         &reader,
         "deriv(sum(cpu_cycles)[1m:5s])",
         (at(10, 2, 0), at(10, 8, 0), 5.0),
-        1000.0,
-        73,
     );
+    assert_eq!(s.points.len(), 73);
+    for &(t, v) in &s.points {
+        assert!((v - 1000.0).abs() < 10.0, "deriv at {t}: {v}");
+    }
     assert_all(
         &reader,
         "rate(sum(cpu_cycles)[1m:5s])",
