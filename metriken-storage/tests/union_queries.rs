@@ -5985,6 +5985,45 @@ fn a_change_of_row_interval_gives_the_same_points_in_every_window() {
             assert_window_independent_at(&reader, query, want, &hot);
         }
     }
+    // Rows each second to 10:00, then each 5 minutes: under `[1m:5s]` rows
+    // 300 s apart are neither within twice the interval nor joined, so the
+    // subquery has no point among them, in a range of any window and as
+    // instants alike; under `[5m:15s]` they are joined.
+    let reader = archive(
+        dir.path(),
+        "fine_then_rare",
+        &[counting(
+            "a",
+            &[("e", at(9, 50, 0))],
+            cat(
+                rows(at(9, 50, 0), at(10, 0, 0), S),
+                rows(at(10, 5, 0), at(10, 30, 0), 5 * MIN),
+            ),
+            |ns| ns / MS,
+        )],
+    );
+    let query = "rate(sum(cpu_cycles)[1m:5s])";
+    for (from, to) in [
+        (at(10, 2, 0), at(10, 9, 0)),
+        (at(10, 4, 0), at(10, 11, 0)),
+        (at(10, 5, 0), at(10, 5, 0)),
+    ] {
+        let got = range(&reader, query, (from, to, 1.0), Path_::PerSeries);
+        assert!(got.iter().all(|s| s.points.is_empty()), "{query}: {got:?}");
+    }
+    for t in rows(at(10, 2, 0), at(10, 11, 0), 5 * S) {
+        let QueryResult::Vector { result, .. } = reader.query(query, Some(t as f64 / 1e9)).unwrap()
+        else {
+            panic!("{query}: not a vector");
+        };
+        assert!(result.is_empty(), "{query} at {t}: {result:?}");
+    }
+    assert_window_independent_at(
+        &reader,
+        "rate(sum(cpu_cycles)[5m:15s])",
+        1000.0,
+        &[at(10, 5, 0)],
+    );
 }
 
 /// A series with a row each 120 s in a table with a row each second (the
@@ -6114,7 +6153,10 @@ fn a_subquery_of_a_counter_reports_a_conflict() {
         );
     }
     let after = |secs: u64| (at(10, 1, 30) + secs * S) as f64 / 1e9;
-    for query in ["rate(sum(cpu_cycles)[30s:5s])", "sum(rate(cpu_cycles[30s]))"] {
+    for query in [
+        "rate(sum(cpu_cycles)[30s:5s])",
+        "sum(rate(cpu_cycles[30s]))",
+    ] {
         assert_eq!(notices_from(query, after(40), e), vec![], "{query}");
         assert_eq!(notices_from(query, after(30), e), want, "{query}");
     }
