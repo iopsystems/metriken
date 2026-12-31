@@ -5798,7 +5798,7 @@ fn copies_that_hand_over_lower_lose_nothing_after() {
         };
         assert!(
             (v - want).abs() < 1e-6
-                || (t >= at(10, 2, 0) && t <= at(10, 3, 1) && v <= 60_000.0 && v >= 59_000.0),
+                || (t >= at(10, 2, 0) && t <= at(10, 3, 1) && (59_000.0..=60_000.0).contains(&v)),
             "at +{}s: {v}",
             (t - at(10, 0, 0)) / S
         );
