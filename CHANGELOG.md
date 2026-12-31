@@ -29,6 +29,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   comparisons, `and`, `on`, a function of a subquery of it other than
   `rate`, `irate` and `increase`, …) are refused, with an error that
   suggests `sum(rate(c[1m]))` instead.
+- **Fixed:** a query that ends at or past about 1.8446744074e10 s (the
+  year 2554, where nanoseconds in a `u64` end), such as one given a time
+  in milliseconds where seconds are expected, now returns. A range query
+  whose steps passed that time, and an instant query of a range function
+  whose window held rows (`idelta(g[580y])` at 1e12), ran without end. In
+  metriken-query 0.24.0 through 0.54.1 for a gauge (`g`, `sum(g)`),
+  `idelta`, `avg_over_time` and `deriv` (an instant `deriv` from 0.37.0);
+  in 0.51.0 through 0.54.1 for the other `*_over_time` functions and for a
+  `*_over_time` function of a subquery; in 0.54.0 and 0.54.1 for `delta`,
+  `changes`, `resets` and `predict_linear`.
+- **Fixed:** `deriv` and `predict_linear` at a time past 9.2233720369e9 s,
+  over samples from before it, no longer panic in a debug build. A release
+  build gives the value it gave before.
 
 ### metriken-query 0.54.1
 
