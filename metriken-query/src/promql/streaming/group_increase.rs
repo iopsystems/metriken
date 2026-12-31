@@ -420,6 +420,23 @@ mod tests {
         assert_eq!(at(vec![member("e", 1, &rows), lone], 32, 10), None);
     }
 
+    /// A member with one row is not held past it, even where the range
+    /// ends within the typical spacing that one row gives (1 ns): read
+    /// each second to 25 s and once at 31 s, an increase at 31 s and 1 ns
+    /// has no point. The member read to 25 s ends 6 s before, too far to
+    /// be held itself; a held point would be the increase to 31 s.
+    #[test]
+    fn a_member_with_one_row_is_not_held() {
+        let rows: Vec<(u64, u64)> = (0..=25).map(|t| (t, t)).collect();
+        let members = || vec![member("e", 1, &rows), member("e", 1, &[(31, 31)])];
+        assert_eq!(at(members(), 31, 10), Some(10.0));
+        let end = 31 * S + 1;
+        let held = holds(&members(), end);
+        assert!(held.is_empty(), "held: {held:?}");
+        let got = increase(members(), &[end], 10 * S, &held);
+        assert!(got.iter().all(|(_, p)| p.is_empty()), "{got:?}");
+    }
+
     /// A coarser member answering a piece after a finer one's run ends
     /// does not take the next bridge back over what the finer one counted:
     /// a counter equal to its second, read each second (with a hole from
