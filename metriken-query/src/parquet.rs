@@ -1383,11 +1383,32 @@ mod tests {
                 err.contains("same time") && err.contains("bytes_labeled"),
                 "{query}: {err}"
             );
-            // From 520 s the subquery reads rows from about 390 s on.
+            // From 520 s the subquery reads rows from about 328 s on: the
+            // inner expression's lookback of a range before its grid, and
+            // the rows that decide the first.
             assert!(
                 overlapping.query_range(query, 520.0, 600.0, 1.0).is_ok(),
                 "{query}"
             );
+        }
+        // Rows past the query's end are read only to look ahead: files that
+        // overlap from 200 s do not fail a query that ends before, however
+        // far past its end the subquery looks.
+        for query in [
+            "rate(sum(c)[10m:1m])",
+            "increase(sum(c)[10m:1m])",
+            "irate(c[10m:1m])",
+            "deriv(sum(c)[10m:1m])",
+            "rate(sum(c)[1m:5s])",
+        ] {
+            for t in [100.0, 180.0, 199.0] {
+                overlapping
+                    .query(query, Some(t))
+                    .unwrap_or_else(|e| panic!("{query} at {t}: {e}"));
+            }
+            overlapping
+                .query_range(query, 60.0, 199.0, 1.0)
+                .unwrap_or_else(|e| panic!("{query}: {e}"));
         }
         for start2 in [300, 301] {
             let slices = ParquetBuilder::new()

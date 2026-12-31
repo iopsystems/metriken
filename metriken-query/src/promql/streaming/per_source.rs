@@ -2212,10 +2212,13 @@ impl CounterSeries {
 /// asks about.
 ///
 /// Refused ([`CounterSeriesError::Overlap`]) where two series of one label
-/// set from one source with no epoch overlap in time, past sharing a row.
+/// set from one source with no epoch overlap in time, past sharing a row,
+/// among their rows at or before `until_ns` (the query's end: rows past it
+/// are read only to look ahead).
 pub(crate) fn counter_series(
     members: Vec<CounterRows>,
     join_ns: u64,
+    until_ns: u64,
 ) -> Result<Vec<(Labels, CounterSeries)>, CounterSeriesError> {
     let mut order: Vec<Labels> = Vec::new();
     let mut tracks: HashMap<Labels, Vec<Track>> = HashMap::new();
@@ -2261,7 +2264,7 @@ pub(crate) fn counter_series(
         .into_iter()
         .map(|labels| {
             let tracks = tracks.remove(&labels).expect("listed");
-            if overlapping_slices(&tracks) {
+            if overlapping_slices(&tracks, until_ns) {
                 return Err(CounterSeriesError::Overlap(labels));
             }
             Ok((labels, take_series(&tracks, join_ns)))
@@ -2282,12 +2285,15 @@ pub(crate) fn counter_reach(join_ns: u64, max_interval_ns: u64) -> u64 {
 
 /// Whether two of one series' tracks of one member with no epoch (the
 /// slices of a recording, as a source read alone gives them) overlap in
-/// time beyond sharing a row.
-fn overlapping_slices(tracks: &[Track]) -> bool {
+/// time beyond sharing a row, among their rows at or before `until_ns`.
+fn overlapping_slices(tracks: &[Track], until_ns: u64) -> bool {
     let mut spans: Vec<(usize, u64, u64)> = tracks
         .iter()
         .filter(|t| t.epoch.is_none())
-        .map(|t| (t.member, t.ts[0], *t.ts.last().expect("not empty")))
+        .filter_map(|t| {
+            let k = t.ts.partition_point(|ts| *ts <= until_ns);
+            (k > 0).then(|| (t.member, t.ts[0], t.ts[k - 1]))
+        })
         .collect();
     spans.sort_unstable();
     spans
@@ -3557,7 +3563,7 @@ mod tests {
 
     /// The one series of `members`, joined within `join_s` seconds.
     fn one(members: Vec<CounterRows>, join_s: u64) -> CounterSeries {
-        let mut all = counter_series(members, join_s * S).unwrap();
+        let mut all = counter_series(members, join_s * S, u64::MAX).unwrap();
         assert_eq!(all.len(), 1);
         all.remove(0).1
     }
@@ -3696,8 +3702,9 @@ mod tests {
     }
 
     /// Two series of one label set from one source with no epoch are
-    /// refused where they overlap in time, and read as slices where they
-    /// only share a row.
+    /// refused where they overlap in time among the rows up to the query's
+    /// end, and read as slices where they only share a row there or overlap
+    /// only past it.
     #[test]
     fn overlapping_slices_are_refused() {
         let slices = |second_from: u64| CounterRows {
@@ -3709,12 +3716,16 @@ mod tests {
                 (Labels::default(), None, samples(second_from..=200, |s| s)),
             ],
         };
-        assert!(counter_series(vec![slices(100)], 65 * S).is_ok());
-        assert!(counter_series(vec![slices(101)], 65 * S).is_ok());
+        assert!(counter_series(vec![slices(100)], 65 * S, u64::MAX).is_ok());
+        assert!(counter_series(vec![slices(101)], 65 * S, u64::MAX).is_ok());
         assert_eq!(
-            counter_series(vec![slices(99)], 65 * S).err(),
+            counter_series(vec![slices(99)], 65 * S, u64::MAX).err(),
             Some(CounterSeriesError::Overlap(Labels::default()))
         );
+        // The second's first row is at 99 s: up to 99 s they share a row.
+        assert!(counter_series(vec![slices(99)], 65 * S, 99 * S).is_ok());
+        assert!(counter_series(vec![slices(99)], 65 * S, 98 * S).is_ok());
+        assert!(counter_series(vec![slices(99)], 65 * S, 100 * S).is_err());
     }
 
     /// The read reaches the join or twice the largest interval, whichever
@@ -3750,7 +3761,7 @@ mod tests {
         let time = |n: usize| {
             let m = member(n);
             let started = std::time::Instant::now();
-            let all = counter_series(vec![m], 65 * S).unwrap();
+            let all = counter_series(vec![m], 65 * S, u64::MAX).unwrap();
             let took = started.elapsed();
             assert_eq!(all.len(), n);
             took

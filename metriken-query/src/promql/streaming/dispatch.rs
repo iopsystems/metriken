@@ -185,6 +185,8 @@ fn make_ctx<'a>(
             false => (raw_start_ns, crate::time::nanos(end)),
         },
         counter_values: CounterValues::Refused,
+        look_ahead: true,
+        ahead_ns: 0,
     }
 }
 
@@ -569,6 +571,16 @@ struct Ctx<'a> {
     /// How a bare selector of a counter is read: refused, except inside
     /// the subquery of `rate`, `irate`, `increase` or `deriv`.
     counter_values: CounterValues,
+    /// Whether the subquery of `rate`, `irate`, `increase` or `deriv` looks
+    /// past its grid, for each series' next inner point
+    /// ([`evaluate_with_lookahead`]) and a step past its last
+    /// ([`InnerOver`]): not inside the evaluation that stands in for one
+    /// whose look-ahead failed.
+    look_ahead: bool,
+    /// How far `end_ns` reaches past the end of what is asked, for a
+    /// subquery's look-ahead, which does not count toward a nested
+    /// subquery's [`MAX_SUBQUERY_POINTS`].
+    ahead_ns: u64,
 }
 
 /// How a bare selector of a counter is read ([`Ctx::counter_values`]).
@@ -619,6 +631,8 @@ impl<'a> Ctx<'a> {
             instant: self.instant,
             query_bounds_ns: self.query_bounds_ns,
             counter_values: self.counter_values,
+            look_ahead: self.look_ahead,
+            ahead_ns: self.ahead_ns,
         }
     }
 
@@ -918,6 +932,28 @@ thread_local! {
 thread_local! {
     /// Queries [`batch_rates`] answered on this thread.
     pub(crate) static BATCH_RATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Evaluations of a subquery's inner expression that holds no subquery
+    /// ([`InnerOver::evaluate`]) on this thread.
+    pub(crate) static INNERMOST_EVALUATIONS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Whether `expr` holds a subquery.
+#[cfg(test)]
+fn holds_subquery(expr: &Expr) -> bool {
+    match expr {
+        Expr::Subquery(_) => true,
+        Expr::Aggregate(a) => holds_subquery(&a.expr),
+        Expr::Unary(u) => holds_subquery(&u.expr),
+        Expr::Binary(b) => holds_subquery(&b.lhs) || holds_subquery(&b.rhs),
+        Expr::Paren(p) => holds_subquery(&p.expr),
+        Expr::Call(call) => call.args.args.iter().any(|a| holds_subquery(a)),
+        _ => false,
+    }
 }
 
 /// A display query computed by the source as it reads, holding one bucket
@@ -2377,7 +2413,9 @@ where
         });
     // The first multiple of the step after the first window's start.
     let inner_start = (ctx.start_ns.saturating_sub(range_ns) / step_ns + 1).saturating_mul(step_ns);
-    let per_series = ctx.end_ns.saturating_sub(inner_start) / step_ns + 1;
+    // An enclosing subquery's look-ahead does not count.
+    let cap_end = ctx.end_ns.saturating_sub(ctx.ahead_ns);
+    let per_series = cap_end.saturating_sub(inner_start) / step_ns + 1;
     if per_series > MAX_SUBQUERY_POINTS {
         return Err(QueryError::Unsupported(format!(
             "this subquery evaluates {per_series} points per series, more than \
@@ -2419,6 +2457,8 @@ where
         instant: false,
         query_bounds_ns: ctx.query_bounds_ns,
         counter_values: CounterValues::Refused,
+        look_ahead: ctx.look_ahead,
+        ahead_ns: ctx.ahead_ns,
     };
     /// One inner series: its labels, and its points' times, values and
     /// interpolated flags.
@@ -2673,9 +2713,9 @@ fn refused_sum_of_pair(outer: &str) -> QueryError {
 /// the others when `expr` reads no bare counter, that is also its value.
 /// Under `rate`, `irate` and `increase`, an `expr` that reads a bare counter
 /// ([`classify`]) is evaluated a second time with each counter read as its
-/// increase so far ([`CounterValues::Adjusted`]), over the grid and the
-/// span [`lookahead`] reads, and each inner point takes its value from
-/// there, so a sum of counters never drops when one stops or restarts.
+/// increase so far ([`CounterValues::Adjusted`]), over the grid and as far
+/// as the series' next inner points past it (over the grid alone where
+/// that fails), and each inner point takes its value from there, so a sum of counters never drops when one stops or restarts.
 /// A function of those values reads only their differences, so where their
 /// zero lies does not matter. A value below the inner point before it (a
 /// float's rounding) is raised to it.
@@ -2685,8 +2725,8 @@ fn refused_sum_of_pair(outer: &str) -> QueryError {
 /// point for less than a step past it and none after, until the next inner
 /// point, from which the values resume as for a series starting there.
 /// Each series' first inner point past the grid's end is looked for over
-/// that span past it ([`lookahead`]), so a shorter gap spanning the query's
-/// end is not the end of the data. Each evaluation of the inner expression
+/// that span past it ([`evaluate_with_lookahead`]), so a shorter gap
+/// spanning the query's end is not the end of the data. Each evaluation of the inner expression
 /// runs a step past its last point, or the longest interval of a counter it
 /// names when that is longer, and drops the points there, so its last
 /// point is what it is in a longer one.
@@ -2705,7 +2745,8 @@ fn refused_sum_of_pair(outer: &str) -> QueryError {
 /// The points carry no band and no metric name; one whose value reads an
 /// interpolated inner point is interpolated. A subquery with `offset` or
 /// `@`, of a scalar, or of more than [`MAX_SUBQUERY_POINTS`] inner points
-/// per series is refused.
+/// per series, or in its range alone, is refused; an enclosing subquery's
+/// look-ahead does not count toward them.
 fn build_subquery_counter<'a, 'expr>(
     ctx: &Ctx<'a>,
     call: &'expr parser::Call,
@@ -2750,12 +2791,21 @@ where
     // The last multiple of the step at or before the query's end; for
     // `rate` and `increase`, the first at or after it, which a window's
     // right edge between two multiples interpolates to.
-    let inner_end = if counter_rate {
-        ctx.end_ns.div_ceil(step_ns).saturating_mul(step_ns)
-    } else {
-        ctx.end_ns
+    let inner_end_of = |end_ns: u64| {
+        if counter_rate {
+            end_ns.div_ceil(step_ns).saturating_mul(step_ns)
+        } else {
+            end_ns
+        }
     };
-    let per_series = inner_end.saturating_sub(inner_start) / step_ns + 1;
+    let inner_end = inner_end_of(ctx.end_ns);
+    // The points counted toward the cap: not those of an enclosing
+    // subquery's look-ahead, and at least those of one range, which this
+    // subquery's own look-ahead may evaluate past its grid wherever the
+    // query starts (an instant at time 0 has a grid of one point).
+    let cap_end = inner_end_of(ctx.end_ns.saturating_sub(ctx.ahead_ns));
+    let per_series =
+        (cap_end.saturating_sub(inner_start) / step_ns + 1).max(range_ns / step_ns + 1);
     if per_series > MAX_SUBQUERY_POINTS {
         return Err(QueryError::Unsupported(format!(
             "this subquery evaluates {per_series} points per series, more than \
@@ -2801,22 +2851,39 @@ where
         step_ns,
         counter_values: CounterValues::Unheld(read),
         beyond,
+        look_ahead: true,
+        cap_end_ns: cap_end,
     };
-    let evaluate = |from: u64, to: u64| -> Result<Vec<InnerSeries>, QueryError> {
-        raw.evaluate(ctx, (from, to))
+    let (mut series, mut next) = if ctx.look_ahead {
+        evaluate_with_lookahead(ctx, inner_end, step_ns, gap_ns, |to, look_ahead| {
+            InnerOver { look_ahead, ..raw }.evaluate(ctx, (inner_start, to))
+        })?
+    } else {
+        let raw = InnerOver {
+            look_ahead: false,
+            ..raw
+        };
+        let series = raw.evaluate(ctx, (inner_start, inner_end))?;
+        let next = vec![None; series.len()];
+        (series, next)
     };
-    let (mut series, mut next) =
-        evaluate_with_lookahead(ctx, inner_end, step_ns, gap_ns, |a, b| {
-            evaluate(inner_start.max(a), b)
-        })?;
     if kind == InnerKind::Adjusted && !series.is_empty() {
-        let (_, to) = lookahead_window(inner_end, step_ns, gap_ns, u64::MAX);
         let adjusted = InnerOver {
             counter_values: CounterValues::Adjusted(read),
             beyond: 0,
             ..raw
         };
-        let values = adjusted.evaluate(ctx, (inner_start, to.max(inner_end)))?;
+        // Over the look-ahead when a series has a next point there; where
+        // that fails, over the grid alone, whose error is the query's: a
+        // look past the query's end never fails it. (An expression read
+        // with adjusted values holds no subquery, so this does not
+        // multiply.)
+        let values = match next.iter().flatten().map(|n| n.0).max() {
+            Some(to) => adjusted
+                .evaluate(ctx, (inner_start, to.max(inner_end)))
+                .or_else(|_| adjusted.evaluate(ctx, (inner_start, inner_end)))?,
+            None => adjusted.evaluate(ctx, (inner_start, inner_end))?,
+        };
         adjust(&mut series, &mut next, values);
     }
     // `(t − range, t]`: a window of `range` less a nanosecond, both ends
@@ -2964,7 +3031,10 @@ fn adjust(series: &mut [InnerSeries], next: &mut [Option<InnerPoint>], values: V
 /// in it is read, and how far past its last point it is evaluated, its
 /// points there dropped (a step, or the longest interval of a counter it
 /// names when that is longer, in whole steps), so an evaluation's last
-/// point is what it is in a longer one.
+/// point is what it is in a longer one; whether a subquery nested in it
+/// looks past its grid ([`Ctx::look_ahead`]); and the last of its points
+/// that counts toward a nested subquery's [`MAX_SUBQUERY_POINTS`], those
+/// after it being a look-ahead.
 #[derive(Clone, Copy)]
 struct InnerOver<'e> {
     expr: &'e Expr,
@@ -2972,6 +3042,8 @@ struct InnerOver<'e> {
     step_ns: u64,
     counter_values: CounterValues,
     beyond: u64,
+    look_ahead: bool,
+    cap_end_ns: u64,
 }
 
 impl InnerOver<'_> {
@@ -2985,12 +3057,19 @@ impl InnerOver<'_> {
         if from > to {
             return Ok(Vec::new());
         }
+        #[cfg(test)]
+        if !holds_subquery(self.expr) {
+            INNERMOST_EVALUATIONS.with(|n| n.set(n.get() + 1));
+        }
         let inner = Ctx {
             source: ctx.source,
             next_source: ctx.next_source,
             groups: ctx.groups,
             start_ns: from.saturating_sub(self.lookback),
-            end_ns: to.saturating_add(self.beyond),
+            end_ns: match self.look_ahead {
+                true => to.saturating_add(self.beyond),
+                false => to,
+            },
             step_ns: self.step_ns,
             rate_mode: RateMode::Grid,
             eval_timestamps: None,
@@ -3001,6 +3080,8 @@ impl InnerOver<'_> {
             instant: false,
             query_bounds_ns: ctx.query_bounds_ns,
             counter_values: self.counter_values,
+            look_ahead: self.look_ahead,
+            ahead_ns: to.saturating_sub(self.cap_end_ns),
         };
         let points = match build(&inner, self.expr)? {
             Built::Series { series, .. } => series
@@ -3061,102 +3142,52 @@ type InnerSeries = (crate::labels::Labels, Vec<u64>, Vec<f64>, Vec<bool>);
 /// before it (`None` where it has none), as far as the selector's `rate`
 /// reads a series' next sample ([`next_bounds`]).
 ///
-/// `evaluate(from, to)` gives the inner expression's points from the
-/// grid's first, or from `from` when that is later, to `to`. One evaluation reads to the end of the look-ahead and
-/// is split at `after_ns`, so a subquery nested inside costs one evaluation
-/// per level, not two. Where that evaluation fails, the points up to
-/// `after_ns` are evaluated alone and the look-ahead separately
-/// ([`lookahead`]): a look past the query's end never fails a query.
+/// `evaluate(to, look_ahead)` gives the inner expression's points from the
+/// grid's first to `to`, with or without looking past `to` at this level
+/// and each one below ([`Ctx::look_ahead`]). One evaluation reads to the
+/// end of the look-ahead and is split at `after_ns`, so a subquery nested
+/// inside costs one evaluation per level, not two. Where that evaluation
+/// fails, the points up to `after_ns` are evaluated once more with no
+/// look-ahead at any level, and no series has a next point: a look past
+/// the query's end never fails a query, and a nest that fails costs at
+/// most the square of its depth in evaluations, not a power of two. An
+/// error in that second evaluation is the query's.
 fn evaluate_with_lookahead(
     ctx: &Ctx<'_>,
     after_ns: u64,
     step_ns: u64,
     span_ns: u64,
-    evaluate: impl Fn(u64, u64) -> Result<Vec<InnerSeries>, QueryError>,
+    evaluate: impl Fn(u64, bool) -> Result<Vec<InnerSeries>, QueryError>,
 ) -> Result<(Vec<InnerSeries>, Vec<Option<InnerPoint>>), QueryError> {
     let (source, span) = ctx.next_from();
     let window = next_bounds(source, span, after_ns)
         .map(|(_, until)| lookahead_window(after_ns, step_ns, span_ns, until))
         .filter(|(from, to)| from <= to);
-    let Some((_, to)) = window else {
-        let series = evaluate(0, after_ns)?;
+    let to = window.map_or(after_ns, |(_, to)| to);
+    let Ok(all) = evaluate(to, true) else {
+        let series = evaluate(after_ns, false)?;
         let next = vec![None; series.len()];
         return Ok((series, next));
     };
-    if let Ok(all) = evaluate(0, to) {
-        let (mut series, mut next) = (Vec::with_capacity(all.len()), Vec::new());
-        for (labels, mut ts, mut vs, mut fs) in all {
-            let k = ts.partition_point(|t| *t <= after_ns);
-            let ahead = ts.get(k).map(|t| (*t, vs[k], fs[k]));
-            if k == 0 && ahead.is_some() {
-                // A series with points only past `after_ns` is not one of
-                // the points up to it.
-                continue;
-            }
-            ts.truncate(k);
-            vs.truncate(k);
-            fs.truncate(k);
-            series.push((labels, ts, vs, fs));
-            next.push(ahead);
+    let (mut series, mut next) = (Vec::with_capacity(all.len()), Vec::new());
+    for (labels, mut ts, mut vs, mut fs) in all {
+        let k = ts.partition_point(|t| *t <= after_ns);
+        let ahead = ts.get(k).map(|t| (*t, vs[k], fs[k]));
+        if k == 0 && ahead.is_some() {
+            // A series with points only past `after_ns` is not one of
+            // the points up to it.
+            continue;
         }
-        return Ok((series, next));
+        ts.truncate(k);
+        vs.truncate(k);
+        fs.truncate(k);
+        series.push((labels, ts, vs, fs));
+        next.push(ahead);
     }
-    let series = evaluate(0, after_ns)?;
-    let next = if series.is_empty() {
-        Vec::new()
-    } else {
-        lookahead(ctx, &series, after_ns, step_ns, span_ns, |a, b| {
-            evaluate(a, b)
-        })
-    };
     Ok((series, next))
 }
 
-/// Each of `series`' first inner point after `after_ns` and within
-/// `span_ns` of the last multiple of `step_ns` at or before it, found by
-/// evaluating the inner expression (`evaluate(from, to)`, its points from
-/// `from` to `to`) once over that span, as far as the selector's `rate`
-/// reads a series' next sample ([`next_bounds`]), and matched to `series`
-/// by labels. A series with none has `None`, as has every series when the
-/// evaluation fails: a later point can only be further on, past the gap a
-/// series' data may have before it ends.
-///
-/// Its cost is one evaluation of the inner expression over at most
-/// `span_ns` and the lookback before it. A subquery nested inside reads on
-/// past that by its own lookahead.
-fn lookahead(
-    ctx: &Ctx<'_>,
-    series: &[InnerSeries],
-    after_ns: u64,
-    step_ns: u64,
-    span_ns: u64,
-    evaluate: impl FnOnce(u64, u64) -> Result<Vec<InnerSeries>, QueryError>,
-) -> Vec<Option<InnerPoint>> {
-    let mut found: Vec<Option<InnerPoint>> = vec![None; series.len()];
-    let (source, span) = ctx.next_from();
-    let Some((_, until)) = next_bounds(source, span, after_ns) else {
-        return found;
-    };
-    let (from, to) = lookahead_window(after_ns, step_ns, span_ns, until);
-    if from > to {
-        return found;
-    }
-    let Ok(ahead) = evaluate(from, to) else {
-        return found;
-    };
-    let mut ahead: std::collections::HashMap<_, _> = ahead
-        .into_iter()
-        .filter_map(|(labels, ts, vs, fs)| {
-            Some((labels, (*ts.first()?, *vs.first()?, *fs.first()?)))
-        })
-        .collect();
-    for (slot, (labels, ..)) in found.iter_mut().zip(series) {
-        *slot = ahead.remove(labels);
-    }
-    found
-}
-
-/// The inner points [`lookahead`] evaluates, from the first multiple of
+/// The inner points the look-ahead evaluates, from the first multiple of
 /// `step_ns` after `after_ns` to `span_ns` past the last at or before it,
 /// or to `until`, the last row it may read, if that is earlier.
 fn lookahead_window(after_ns: u64, step_ns: u64, span_ns: u64, until: u64) -> (u64, u64) {
@@ -4953,11 +4984,12 @@ fn counter_sets(
 /// [`per_source::counter_series`] of one set from [`counter_sets`], with
 /// its refusal as the query's error.
 fn series_of(
+    ctx: &Ctx<'_>,
     set: Vec<per_source::CounterRows>,
     metric_name: &str,
     read: CounterRead,
 ) -> Result<Vec<(crate::labels::Labels, per_source::CounterSeries)>, QueryError> {
-    per_source::counter_series(set, read.join_ns).map_err(|e| match e {
+    per_source::counter_series(set, read.join_ns, ctx.query_bounds_ns.1).map_err(|e| match e {
         per_source::CounterSeriesError::Overlap(labels) => {
             let mut shown: Vec<String> = labels
                 .inner
@@ -5008,7 +5040,7 @@ where
     let grid = grid_points(ctx);
     let mut series: SeriesSet<'a> = Vec::new();
     for set in counter_sets(ctx, sel, metric_name, read, true)? {
-        for (labels, cs) in series_of(set, metric_name, read)? {
+        for (labels, cs) in series_of(ctx, set, metric_name, read)? {
             let points: Vec<Point> = grid
                 .iter()
                 .filter_map(|t| {
@@ -5048,7 +5080,7 @@ where
     let mut summed: std::collections::HashMap<crate::labels::Labels, Vec<f64>> =
         std::collections::HashMap::new();
     for set in counter_sets(ctx, sel, metric_name, read, false)? {
-        for (labels, cs) in series_of(set, metric_name, read)? {
+        for (labels, cs) in series_of(ctx, set, metric_name, read)? {
             let values = grid.iter().map(|t| cs.increase_at(*t));
             match summed.get_mut(&labels) {
                 Some(acc) => acc.iter_mut().zip(values).for_each(|(a, v)| *a += v),

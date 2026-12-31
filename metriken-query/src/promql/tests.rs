@@ -11694,3 +11694,151 @@ fn a_sum_of_counters_inside_a_subquery_does_not_drop_when_one_stops() {
         assert!((v - want).abs() < 1e-6, "at {t}: {v}, want {want}");
     }
 }
+
+/// Counter `c` with series `x="a"` (rows each second from 1000 s to
+/// 1300 s) and `x="b"` (from 1302 s to 1600 s), which `label_replace` of
+/// `x` merges only where both have a point, around 1301 s; and counter `e`
+/// with series `x="p"` and `x="q"` from 1000 s to 1600 s, which it merges
+/// everywhere.
+fn merging_source() -> Memory {
+    let mut source = Memory::new(1000);
+    for (name, x, from, to) in [
+        ("c", "a", 1000u64, 1300u64),
+        ("c", "b", 1302, 1600),
+        ("e", "p", 1000, 1600),
+        ("e", "q", 1000, 1600),
+    ] {
+        let secs: Vec<u64> = (from..=to).collect();
+        source.add_counter(
+            name,
+            Counter {
+                labels: make_labels(&[("x", x)]),
+                timestamps: secs.iter().map(|s| s * 1_000_000_000).collect(),
+                values: secs.iter().map(|s| s * 10).collect(),
+                windows: None,
+            },
+        );
+    }
+    source
+}
+
+/// `rate(…[10s:5s])` nested `depth` times around `inner`.
+fn nested_rate(inner: &str, depth: usize) -> String {
+    (0..depth).fold(inner.to_string(), |q, _| format!("rate({q}[10s:5s])"))
+}
+
+/// The instant query `q` at `t`, and how many times it evaluated the
+/// innermost expression of a subquery.
+fn innermost_evaluations(
+    engine: &QueryEngine,
+    q: &str,
+    t: f64,
+) -> (Result<QueryResult, QueryError>, usize) {
+    use crate::promql::streaming::dispatch::INNERMOST_EVALUATIONS;
+    INNERMOST_EVALUATIONS.with(|n| n.set(0));
+    let result = engine.query(q, Some(t));
+    (result, INNERMOST_EVALUATIONS.with(|n| n.get()))
+}
+
+/// A nest of subqueries whose innermost expression always fails evaluates
+/// it once per level and once more, not twice per level: where an
+/// evaluation with the look-ahead fails, the one without it turns the
+/// look-ahead off at every level below, which then cannot fall back again.
+/// The error is the innermost one.
+#[test]
+fn a_nested_subquery_that_fails_evaluates_its_bottom_once_per_level() {
+    let engine = QueryEngine::new(Arc::new(merging_source()));
+    let inner = r#"label_replace(rate(e[2s]), "x", "z", "x", ".*")"#;
+    for depth in [1, 2, 4, 8, 12, 16] {
+        let q = nested_rate(inner, depth);
+        let (result, count) = innermost_evaluations(&engine, &q, 1200.0);
+        let err = result.expect_err(&q).to_string();
+        assert!(err.contains("same labelset"), "{q}: {err}");
+        assert!(count <= depth + 1, "depth {depth}: {count} evaluations");
+    }
+}
+
+/// A nest whose innermost expression fails only past the query's end (the
+/// two series of `c` merge from 1302 s, and an instant at 1298 s reads its
+/// inner grid to 1300 s, the look-ahead past it) gives the query's value:
+/// a look past the end never fails a query. It evaluates the innermost
+/// expression at most twice per level.
+#[test]
+fn a_nested_subquery_that_fails_only_past_the_end_gives_a_value() {
+    let engine = QueryEngine::new(Arc::new(merging_source()));
+    let inner = r#"label_replace(rate(c[2s]), "x", "z", "x", ".*")"#;
+    for depth in [1, 2, 4, 8, 12, 16] {
+        let q = nested_rate(inner, depth);
+        let (result, count) = innermost_evaluations(&engine, &q, 1298.0);
+        let result = result.unwrap_or_else(|e| panic!("{q}: {e}"));
+        let QueryResult::Vector { result, .. } = result else {
+            panic!("{q}: not a vector");
+        };
+        assert_eq!(result.len(), 1, "{q}");
+        assert!(count <= 2 * depth, "depth {depth}: {count} evaluations");
+    }
+}
+
+/// The four functions of a subquery refuse a range of more than 100,000
+/// inner points wherever the query is, as at time 0, where the grid before
+/// the query's end holds one point but the look-ahead past it would
+/// evaluate the whole range; `max_over_time` keeps its own count of the
+/// points before the end, and one range under the cap runs.
+#[test]
+fn a_subquery_range_over_the_point_cap_is_refused_at_any_time() {
+    let mut source = Memory::new(1000);
+    let secs: Vec<u64> = (0..=600).collect();
+    source.add_counter(
+        "c",
+        Counter {
+            labels: Labels::default(),
+            timestamps: secs.iter().map(|s| s * 1_000_000_000).collect(),
+            values: secs.iter().map(|s| s * 10).collect(),
+            windows: None,
+        },
+    );
+    let engine = QueryEngine::new(Arc::new(source));
+    for f in ["rate", "irate", "increase", "deriv"] {
+        let q = format!("{f}(c[50h:1ms])");
+        for t in [0.0, 1.0, 300.0] {
+            let err = engine.query(&q, Some(t)).expect_err(&q).to_string();
+            assert!(err.contains("more than 100000"), "{q} at {t}: {err}");
+        }
+        let q = format!("{f}(c[99s:1ms])");
+        for t in [0.0, 1.0, 300.0] {
+            engine
+                .query(&q, Some(t))
+                .unwrap_or_else(|e| panic!("{q} at {t}: {e}"));
+        }
+    }
+    engine
+        .query("max_over_time(rate(c[1m])[50h:1ms])", Some(0.0))
+        .unwrap();
+}
+
+/// A nested subquery near the point cap over its grid is not pushed over
+/// it by the outer subquery's look-ahead, which does not count: in
+/// `rate(rate(c[1m:5ms])[200s:1s])` at 1400 s the inner subquery
+/// evaluates about 92,000 points per series before the outer look-ahead
+/// and 132,000 with it, so the query evaluates `c` once over raw values,
+/// the look-ahead included, and once over adjusted ones, rather than
+/// refusing it and evaluating it again without the look-ahead.
+#[test]
+fn an_outer_look_ahead_does_not_count_toward_a_nested_subquerys_cap() {
+    let mut source = Memory::new(1000);
+    let secs: Vec<u64> = (1000..=1600).collect();
+    source.add_counter(
+        "c",
+        Counter {
+            labels: Labels::default(),
+            timestamps: secs.iter().map(|s| s * 1_000_000_000).collect(),
+            values: secs.iter().map(|s| s * 10).collect(),
+            windows: None,
+        },
+    );
+    let engine = QueryEngine::new(Arc::new(source));
+    let q = "rate(rate(c[1m:5ms])[200s:1s])";
+    let (result, count) = innermost_evaluations(&engine, q, 1400.0);
+    result.unwrap_or_else(|e| panic!("{q}: {e}"));
+    assert_eq!(count, 2, "{q}");
+}
