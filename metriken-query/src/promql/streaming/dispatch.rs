@@ -4753,6 +4753,14 @@ fn refuse_counter_modifiers(sel: &parser::VectorSelector) -> Result<(), QueryErr
     Ok(())
 }
 
+/// A series a counter scan read: its labels, its recording's interval in
+/// seconds where the scan knows it, and its rows.
+type ScannedSeries = (
+    crate::labels::Labels,
+    Option<f64>,
+    Vec<crate::types::CounterSample>,
+);
+
 /// The rows of each of `scan`'s series from `lo` to `hi` (both included),
 /// in time order, with their acquisition windows as a [`Recorded`] read
 /// keeps them; `None` where a segment cannot be read.
@@ -4761,13 +4769,7 @@ fn refuse_counter_modifiers(sel: &parser::VectorSelector) -> Result<(), QueryErr
 fn scan_counter_rows(
     mut scan: crate::scan::CounterScan<'_>,
     (lo, hi): (u64, u64),
-) -> Option<
-    Vec<(
-        crate::labels::Labels,
-        Option<f64>,
-        Vec<crate::types::CounterSample>,
-    )>,
-> {
+) -> Option<Vec<ScannedSeries>> {
     use crate::scan::RowSeries;
     let mut rows: Vec<Vec<crate::types::CounterSample>> = vec![Vec::new(); scan.series.len()];
     while let Some(chunk) = scan.next_chunk(4).ok()? {

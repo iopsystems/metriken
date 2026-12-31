@@ -2316,8 +2316,13 @@ thread_local! {
 
 /// A label set as a key of [`counter_series`]' maps, whose comparisons a
 /// test counts.
-#[derive(Hash)]
 struct LabelKey(Labels);
+
+impl std::hash::Hash for LabelKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
 
 impl PartialEq for LabelKey {
     fn eq(&self, other: &Self) -> bool {
