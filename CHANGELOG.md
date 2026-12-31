@@ -59,10 +59,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   build gives the value it gave before.
 - **Fixed:** a grid `increase` over a process group of several members
   (copies or dumps of a recording, or a source whose producer restarted)
-  is now held past the group's last row as `rate` is: up to the series'
-  typical spacing after it, at the increase over the window ending at
-  that row. An instant query just after a recording's last row lost such
-  series, and a range ending there had no points after the last row, so
+  is now held past the group's last row as `rate` over one source is:
+  while a member's last row is within its typical spacing of the range's
+  end, and no later producer epoch of its source follows it, at the
+  increase over the window ending at the group's last row. An instant
+  query just after a recording's last row lost such series, and a range
+  ending there had no points after the last row, so
   `sum(increase(c[1m]))` there was too low or empty (for two hosts, one
   of them restarted, it fell to the other host's increase). Results at
   and before a group's last row are unchanged. In metriken-query 0.51.0

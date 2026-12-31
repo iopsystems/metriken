@@ -350,9 +350,12 @@ pub use union::UnionMetricsSource;
 /// last sample is held
 /// only when that sample is within the series' typical spacing of the
 /// range's end: the rate (or the increase) over the same span, ending at
-/// that sample. Over a process group of several members, the series' last
-/// sample is the latest any member has, and the series is held when a
-/// member whose last sample that is would be. A
+/// that sample. An `increase` over a process group of several members is
+/// held when any member would be held past its own last sample, and is
+/// then the increase over the window ending at the latest sample any
+/// member has; so where the members end at different times (a finer one
+/// after a coarser one), a held `increase` is not the held `rate`, which
+/// is the coarser member's, times the window's length. A
 /// series whose last sample is further from the end has no points past it,
 /// so there a point can differ between a range ending just after the last
 /// sample and a longer one. A series of a producer epoch that another of

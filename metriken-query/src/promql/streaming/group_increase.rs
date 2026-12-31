@@ -142,11 +142,12 @@ impl Track {
 /// order), per series, in the order the series first appear, in a range
 /// ending at `end_ns`. A series has a point at `t` where a member's run
 /// holds `t` and the member has a row at or after it, as a member's `rate`
-/// has a point. Past the series' last row, its latest increase is held as
-/// a `rate` is ([`held_past`]): when a member with that row is held past
-/// it, a later point is the increase over the same span ending at that
-/// row. A point that crosses a stretch no member read is interpolated; no
-/// point carries a band.
+/// has a point. Past the series' last row, its latest increase is held
+/// when any member is held past its own last row ([`held_past`]), as that
+/// member's `rate` is: a later point is then the increase over the same
+/// span ending at the series' last row, which may be a later member's. A
+/// point that crosses a stretch no member read is interpolated; no point
+/// carries a band.
 pub(crate) fn increase(
     members: Vec<MemberRows>,
     times: &[u64],
