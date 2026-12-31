@@ -65,7 +65,7 @@ use crate::promql::streaming::{
     matrix_grouped_op, matrix_matrix_op, matrix_scalar_op, matrix_set_op, select_k, AggOp,
     AtPoints, BinOp, CounterGridRate, CounterPairwiseRate, GaugeDeriv, GaugeIdelta, GaugeOverTime,
     GaugeRangeFn, GaugeStepGrid, GroupBy, Join, LabeledSeries, MatchSpec, OneSide, OverTime, Pick,
-    Point, RangeFn, Reducer, SeriesSet, SetOp,
+    Point, RangeFn, Reducer, SeriesSet, SetOp, ValuesIrate,
 };
 use crate::promql::Selection;
 use crate::promql::{nothing_read, MatrixSample, MetricKind, QueryError, QueryResult};
@@ -184,6 +184,9 @@ fn make_ctx<'a>(
             true => (crate::time::nanos(end), crate::time::nanos(end)),
             false => (raw_start_ns, crate::time::nanos(end)),
         },
+        counter_values: CounterValues::Refused,
+        look_ahead: true,
+        ahead_ns: 0,
     }
 }
 
@@ -565,6 +568,48 @@ struct Ctx<'a> {
     /// an instant query, both the time asked for. A subquery's or an
     /// offset's context keeps them.
     query_bounds_ns: (u64, u64),
+    /// How a bare selector of a counter is read: refused, except inside
+    /// the subquery of `rate`, `irate`, `increase` or `deriv`.
+    counter_values: CounterValues,
+    /// Whether the subquery of `rate`, `irate`, `increase` or `deriv` looks
+    /// past its grid, for each series' next inner point
+    /// ([`evaluate_with_lookahead`]) and a step past its last
+    /// ([`InnerOver`]): not inside the evaluation that stands in for one
+    /// whose look-ahead failed.
+    look_ahead: bool,
+    /// How far `end_ns` reaches past the end of what is asked, for a
+    /// subquery's look-ahead and the step it evaluates past that, which do
+    /// not count toward a nested subquery's [`MAX_SUBQUERY_POINTS`].
+    ahead_ns: u64,
+}
+
+/// How a bare selector of a counter is read ([`Ctx::counter_values`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CounterValues {
+    /// Refused: a counter is read through `rate` and its kin.
+    Refused,
+    /// Its values as read ([`build_unheld_counter`]), at the points between
+    /// two rows that are joined ([`per_source::counter_series`]): inside
+    /// the subquery of `deriv`, and the raw evaluation of the subquery of
+    /// `rate`, `irate` or `increase`, which says where the inner expression
+    /// has points.
+    Unheld(CounterRead),
+    /// Its own increase so far ([`build_adjusted_counter`]), with gaps, as
+    /// for `Unheld`, adding nothing: the evaluation of the subquery of
+    /// `rate`, `irate` or `increase` that gives the inner points' values.
+    Adjusted(CounterRead),
+}
+
+/// How a subquery reads a bare counter inside it ([`CounterValues`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct CounterRead {
+    /// The longest gap between two rows that are joined although a hole
+    /// apart: the subquery's range rounded up to whole steps, plus a step
+    /// for rows that come late ([`per_source::counter_series`]).
+    join_ns: u64,
+    /// The subquery's first inner point: conflicts are recorded from a row
+    /// interval before it.
+    first_ns: u64,
 }
 
 impl<'a> Ctx<'a> {
@@ -585,6 +630,9 @@ impl<'a> Ctx<'a> {
             raw_depth: self.raw_depth,
             instant: self.instant,
             query_bounds_ns: self.query_bounds_ns,
+            counter_values: self.counter_values,
+            look_ahead: self.look_ahead,
+            ahead_ns: self.ahead_ns,
         }
     }
 
@@ -884,6 +932,45 @@ thread_local! {
 thread_local! {
     /// Queries [`batch_rates`] answered on this thread.
     pub(crate) static BATCH_RATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Evaluations of a subquery's inner expression that holds no subquery
+    /// ([`InnerOver::evaluate`]) on this thread.
+    pub(crate) static INNERMOST_EVALUATIONS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// Evaluations [`evaluate_with_lookahead`] made again without the
+    /// look-ahead, on this thread.
+    pub(crate) static LOOK_AHEAD_FALLBACKS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// The most steps between the start and the end of a subquery's inner
+    /// evaluation on this thread: the length of the longest inner grid
+    /// built.
+    pub(crate) static LONGEST_INNER_GRID: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Records an inner evaluation from `start_ns` to `end_ns` at `step_ns`
+/// in [`LONGEST_INNER_GRID`].
+#[cfg(test)]
+fn record_inner_grid(start_ns: u64, end_ns: u64, step_ns: u64) {
+    let steps = end_ns.saturating_sub(start_ns) / step_ns.max(1);
+    LONGEST_INNER_GRID.with(|n| n.set(n.get().max(steps)));
+}
+
+/// Whether `expr` holds a subquery.
+#[cfg(test)]
+fn holds_subquery(expr: &Expr) -> bool {
+    match expr {
+        Expr::Subquery(_) => true,
+        Expr::Aggregate(a) => holds_subquery(&a.expr),
+        Expr::Unary(u) => holds_subquery(&u.expr),
+        Expr::Binary(b) => holds_subquery(&b.lhs) || holds_subquery(&b.rhs),
+        Expr::Paren(p) => holds_subquery(&p.expr),
+        Expr::Call(call) => call.args.args.iter().any(|a| holds_subquery(a)),
+        _ => false,
+    }
 }
 
 /// A display query computed by the source as it reads, holding one bucket
@@ -1809,12 +1896,15 @@ where
         Join::Latest(hold) => hold,
         Join::Exact => 0,
     };
-    let series = distinct_label_sets(series, ctx.start_ns, hold).map_err(|labels| {
-        QueryError::EvaluationError(format!(
-            "label_replace: vector cannot contain metrics with the same labelset {}",
-            braces(&labels.inner)
-        ))
-    })?;
+    let series = match ctx.counter_values {
+        CounterValues::Adjusted(_) => sum_same_labels(series),
+        _ => distinct_label_sets(series, ctx.start_ns, hold).map_err(|labels| {
+            QueryError::EvaluationError(format!(
+                "label_replace: vector cannot contain metrics with the same labelset {}",
+                braces(&labels.inner)
+            ))
+        })?,
+    };
     Ok(Built::Series {
         series,
         metric_name,
@@ -2277,12 +2367,15 @@ where
         Join::Latest(hold) => hold,
         Join::Exact => 0,
     };
-    let series = distinct_label_sets(series, ctx.start_ns, hold).map_err(|labels| {
-        QueryError::EvaluationError(format!(
-            "label_join: vector cannot contain metrics with the same labelset {}",
-            braces(&labels.inner)
-        ))
-    })?;
+    let series = match ctx.counter_values {
+        CounterValues::Adjusted(_) => sum_same_labels(series),
+        _ => distinct_label_sets(series, ctx.start_ns, hold).map_err(|labels| {
+            QueryError::EvaluationError(format!(
+                "label_join: vector cannot contain metrics with the same labelset {}",
+                braces(&labels.inner)
+            ))
+        })?,
+    };
     Ok(rematerialize(
         Built::Series {
             series,
@@ -2295,6 +2388,23 @@ where
 
 /// The most inner points one series of a subquery may have.
 const MAX_SUBQUERY_POINTS: u64 = 100_000;
+
+/// Refuses a subquery evaluated inside an enclosing subquery's look-ahead
+/// ([`Ctx::ahead_ns`]) whose inner points per series, `points`, look-ahead
+/// included, are more than twice [`MAX_SUBQUERY_POINTS`]. The look-ahead
+/// does not count toward the cap, and near time 0 it can be far longer
+/// than what is asked; the enclosing subquery then evaluates without it
+/// ([`evaluate_with_lookahead`]), so this fails no query. Outside a
+/// look-ahead it refuses nothing.
+fn refuse_long_look_ahead(ctx: &Ctx<'_>, points: u64) -> Result<(), QueryError> {
+    if ctx.ahead_ns > 0 && points > 2 * MAX_SUBQUERY_POINTS {
+        return Err(QueryError::Unsupported(format!(
+            "this subquery evaluates {points} points per series past the query's end, \
+             more than twice {MAX_SUBQUERY_POINTS}"
+        )));
+    }
+    Ok(())
+}
 
 /// A `*_over_time` function of a subquery `expr[range:step]`: `expr`
 /// evaluated on the grid at the multiples of `step` from the first after
@@ -2337,13 +2447,16 @@ where
         });
     // The first multiple of the step after the first window's start.
     let inner_start = (ctx.start_ns.saturating_sub(range_ns) / step_ns + 1).saturating_mul(step_ns);
-    let per_series = ctx.end_ns.saturating_sub(inner_start) / step_ns + 1;
+    // An enclosing subquery's look-ahead does not count.
+    let cap_end = ctx.end_ns.saturating_sub(ctx.ahead_ns);
+    let per_series = cap_end.saturating_sub(inner_start) / step_ns + 1;
     if per_series > MAX_SUBQUERY_POINTS {
         return Err(QueryError::Unsupported(format!(
             "this subquery evaluates {per_series} points per series, more than \
              {MAX_SUBQUERY_POINTS}; use a larger subquery step or a shorter range"
         )));
     }
+    refuse_long_look_ahead(ctx, ctx.end_ns.saturating_sub(inner_start) / step_ns + 1)?;
     if let Some(name) = histogram_call_besides_quantile(&sq.expr) {
         return Err(QueryError::Unsupported(format!(
             "{name} is not evaluated inside a subquery; histogram_quantile is"
@@ -2378,10 +2491,15 @@ where
         raw_depth: ctx.raw_depth,
         instant: false,
         query_bounds_ns: ctx.query_bounds_ns,
+        counter_values: CounterValues::Refused,
+        look_ahead: ctx.look_ahead,
+        ahead_ns: ctx.ahead_ns,
     };
     /// One inner series: its labels, and its points' times, values and
     /// interpolated flags.
     type Inner = (crate::labels::Labels, Vec<u64>, Vec<f64>, Vec<bool>);
+    #[cfg(test)]
+    record_inner_grid(inner.start_ns, inner.end_ns, step_ns);
     let series: Vec<Inner> = if inner_start > ctx.end_ns {
         Vec::new()
     } else {
@@ -2447,6 +2565,895 @@ where
         metric_name: None,
         metric_name_for_error: None,
     })
+}
+
+/// How the subquery of `rate`, `irate` or `increase` reads its inner
+/// expression ([`classify`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum InnerKind {
+    /// It reads no bare counter: its values as they are, a decrease a
+    /// reset.
+    Raw,
+    /// It reads a bare counter, and only through the operations that add
+    /// series: each counter read as its increase so far
+    /// ([`CounterValues::Adjusted`]).
+    Adjusted,
+}
+
+/// The error for an inner expression of `outer`'s subquery that reads a
+/// counter through `what`.
+fn refused_inner(outer: &str, what: &str) -> QueryError {
+    QueryError::Unsupported(format!(
+        "{outer} of a subquery reads a bare counter only through sum, + between two \
+         such expressions (not below sum, label_replace or label_join), * or / by a \
+         positive number, label_replace and label_join; \
+         {what} of a counter is not supported there: apply {outer} to the counter \
+         first, as in sum({outer}(c[1m]))"
+    ))
+}
+
+/// Whether `expr` is a positive number, in parentheses or not.
+fn positive_number(expr: &Expr) -> bool {
+    match expr {
+        Expr::Paren(p) => positive_number(&p.expr),
+        Expr::NumberLiteral(n) => n.val > 0.0 && n.val.is_finite(),
+        _ => false,
+    }
+}
+
+/// How the subquery of `outer` (`rate`, `irate` or `increase`) reads
+/// `expr`: [`InnerKind::Adjusted`] when it reads a bare counter of
+/// `source`, which it may do only through a bare selector, `sum` (with `by`
+/// or `without`), `+` between two such expressions with no matching
+/// modifier and nothing above it that merges series (`sum`,
+/// `label_replace`, `label_join`), `*` or `/` by a positive number
+/// literal, `label_replace`, `label_join` and parentheses; any other way is
+/// refused, as is a counter selector with `offset` or `@`. A function of a
+/// range, or `rate`, `irate` or `increase` of a subquery, is evaluated on
+/// its own and reads no bare counter here; any other function of a
+/// subquery that reads one is refused.
+fn classify(source: &dyn DataSource, expr: &Expr, outer: &str) -> Result<InnerKind, QueryError> {
+    classify_below(source, expr, outer, false)
+}
+
+/// [`classify`], with `merged` saying whether an operation above `expr`
+/// merges series (`sum`, `label_replace`, `label_join`).
+fn classify_below(
+    source: &dyn DataSource,
+    expr: &Expr,
+    outer: &str,
+    merged: bool,
+) -> Result<InnerKind, QueryError> {
+    use InnerKind::{Adjusted, Raw};
+    let kind = |e: &Expr| classify_below(source, e, outer, merged);
+    let merging = |e: &Expr| classify_below(source, e, outer, true);
+    Ok(match expr {
+        Expr::Paren(p) => kind(&p.expr)?,
+        Expr::VectorSelector(sel) => match sel.name.as_deref() {
+            Some(name) if is_counter(source, name) => {
+                refuse_counter_modifiers(sel)?;
+                Adjusted
+            }
+            _ => Raw,
+        },
+        Expr::Aggregate(agg) => {
+            let param = match &agg.param {
+                Some(p) => kind(p)?,
+                None => Raw,
+            };
+            match (merging(&agg.expr)?, param) {
+                (Raw, Raw) => Raw,
+                (Adjusted, Raw) if agg.op.to_string() == "sum" => Adjusted,
+                _ => return Err(refused_inner(outer, &agg.op.to_string())),
+            }
+        }
+        Expr::Binary(bin) => {
+            let (l, r) = (kind(&bin.lhs)?, kind(&bin.rhs)?);
+            if (l, r) == (Raw, Raw) {
+                return Ok(Raw);
+            }
+            let op = bin.op.to_string();
+            let what = match &bin.modifier {
+                _ if SetOp::from_token(&bin.op).is_some() => op.clone(),
+                Some(m) if m.return_bool => format!("{op} bool"),
+                Some(m) if m.matching.is_some() => format!("{op} with on or ignoring"),
+                Some(m) if !matches!(m.card, parser::VectorMatchCardinality::OneToOne) => {
+                    format!("{op} with group_left or group_right")
+                }
+                _ => op.clone(),
+            };
+            let plain = what == op
+                && bin
+                    .modifier
+                    .as_ref()
+                    .is_none_or(|m| !m.return_bool && m.matching.is_none());
+            if plain && op == "+" && (l, r) == (Adjusted, Adjusted) && merged {
+                return Err(refused_sum_of_pair(outer));
+            }
+            let accepted = plain
+                && match op.as_str() {
+                    "+" => (l, r) == (Adjusted, Adjusted),
+                    "*" => {
+                        (l == Adjusted && positive_number(&bin.rhs))
+                            || (r == Adjusted && positive_number(&bin.lhs))
+                    }
+                    "/" => l == Adjusted && positive_number(&bin.rhs),
+                    _ => false,
+                };
+            if !accepted {
+                return Err(refused_inner(outer, &what));
+            }
+            Adjusted
+        }
+        Expr::Unary(u) => match kind(&u.expr)? {
+            Raw => Raw,
+            Adjusted => return Err(refused_inner(outer, "negation")),
+        },
+        Expr::Call(call) => {
+            if matches!(call.func.name, "label_replace" | "label_join") {
+                return match call.args.args.first() {
+                    Some(arg) => merging(arg),
+                    None => Ok(Raw),
+                };
+            }
+            if let Some(Expr::Subquery(sq)) = range_arg(call) {
+                // `rate`, `irate` and `increase` of a subquery read its
+                // counters as their own increase so far themselves.
+                if matches!(call.func.name, "rate" | "irate" | "increase") {
+                    return Ok(Raw);
+                }
+                if classify(source, &sq.expr, outer)? == Adjusted {
+                    return Err(refused_inner(
+                        outer,
+                        &format!("{} of a subquery", call.func.name),
+                    ));
+                }
+                return Ok(Raw);
+            }
+            for arg in &call.args.args {
+                if kind(arg)? == Adjusted {
+                    return Err(refused_inner(outer, call.func.name));
+                }
+            }
+            Raw
+        }
+        Expr::Subquery(sq) => match kind(&sq.expr)? {
+            Raw => Raw,
+            Adjusted => return Err(refused_inner(outer, "a subquery")),
+        },
+        _ => Raw,
+    })
+}
+
+/// The error for `+` between two expressions that read a bare counter
+/// below an operation that merges series, inside the subquery of `outer`:
+/// a series of the sum has a point only where both have one, which the
+/// merge would not see.
+fn refused_sum_of_pair(outer: &str) -> QueryError {
+    QueryError::Unsupported(format!(
+        "{outer} of a subquery does not read + between two counter expressions below sum, \
+         label_replace or label_join: add the sums, as in {outer}((sum(a) + sum(b))[5m:15s]), \
+         or apply {outer} to each counter first, as in sum({outer}(a[1m]) + {outer}(b[1m]))"
+    ))
+}
+
+/// `rate`, `irate`, `increase` or `deriv` of a subquery `expr[range:step]`:
+/// `expr` evaluated on the grid at the multiples of `step` from the first
+/// after the range's start less `range` to the last at or before its end
+/// (for `rate` and `increase`, from the last at or before a step before the
+/// first to the first at or after the last), then the function applied at
+/// each of the query's points to the inner points as a counter's samples.
+/// Without `step` it is the query's step (for an instant, the source's
+/// interval, at least a second).
+///
+/// Where `expr` has a point is where it has one with each bare counter in
+/// it read as it is ([`CounterValues::Unheld`]). Under `deriv`, and under
+/// the others when `expr` reads no bare counter, that is also its value.
+/// Under `rate`, `irate` and `increase`, an `expr` that reads a bare counter
+/// ([`classify`]) is evaluated a second time with each counter read as its
+/// increase so far ([`CounterValues::Adjusted`]), over the grid and as far
+/// as the series' next inner points past it, and each inner point takes
+/// its value from there, so a sum of counters never drops when one stops
+/// or restarts.
+/// A function of those values reads only their differences, so where their
+/// zero lies does not matter. A value below the inner point before it (a
+/// float's rounding) is raised to it.
+///
+/// A series' data ends at an inner point with no next inner point within
+/// the range, rounded up to whole steps, after it: a function gives a
+/// point for less than a step past it and none after, until the next inner
+/// point, from which the values resume as for a series starting there.
+/// Each series' first inner point past the grid's end is looked for over
+/// that span past it ([`evaluate_with_lookahead`]), so a shorter gap
+/// spanning the query's end is not the end of the data. The raw evaluation
+/// with the look-ahead runs a step past its last point, or the longest
+/// interval of a counter it names when that is longer, and drops the
+/// points there, so its last point is what it is in a longer one; the
+/// adjusted evaluation, and the one that stands in for a failed
+/// look-ahead, do not.
+///
+/// - `rate` and `increase` are what they are over a selector
+///   ([`CounterGridRate`]): the values interpolated to `t − range` and `t`,
+///   a decrease a reset, no extrapolation; a window starts at the first
+///   point after `t − range` where there is none a step before it. For less
+///   than a step past the last inner point of data that ends, a point holds
+///   the value at that inner point.
+/// - `irate` is the rate between the last two inner points in
+///   `(t − range, t]`, a decrease a reset ([`ValuesIrate`]).
+/// - `deriv` is the least-squares slope of the inner points in
+///   `(t − range, t]` ([`GaugeDeriv`]), with no reset handling.
+///
+/// The points carry no band and no metric name; one whose value reads an
+/// interpolated inner point is interpolated. A subquery with `offset` or
+/// `@`, of a scalar, or of more than [`MAX_SUBQUERY_POINTS`] inner points
+/// per series, or in its range alone, is refused; an enclosing subquery's
+/// look-ahead does not count toward them.
+fn build_subquery_counter<'a, 'expr>(
+    ctx: &Ctx<'a>,
+    call: &'expr parser::Call,
+    sq: &'expr parser::SubqueryExpr,
+) -> Result<Built<'a>, QueryError>
+where
+    'expr: 'a,
+{
+    if sq.offset.is_some() || sq.at.is_some() {
+        return Err(QueryError::Unsupported(
+            "a subquery with offset or @ is not supported".to_string(),
+        ));
+    }
+    let name = call.func.name;
+    let kind = match name {
+        "deriv" => InnerKind::Raw,
+        _ => classify(ctx.source, &sq.expr, name)?,
+    };
+    let range_ns = sq.range.as_nanos() as u64;
+    let step_ns = sq
+        .step
+        .map(|d| d.as_nanos() as u64)
+        .filter(|s| *s > 0)
+        .unwrap_or(if ctx.step_ns > 0 {
+            ctx.step_ns
+        } else {
+            1_000_000_000
+        });
+    // The first multiple of the step after the first window's start; for
+    // `rate` and `increase`, the last at or before a step before it: a
+    // window's left edge interpolates from the last inner point at or
+    // before it, and a value held past the last inner point is over the
+    // window ending at that point, up to a step before the query's start.
+    let counter_rate = matches!(name, "rate" | "increase");
+    let first_window = ctx.start_ns.saturating_sub(range_ns);
+    let inner_start = if counter_rate {
+        first_window.saturating_sub(step_ns) / step_ns
+    } else {
+        first_window / step_ns + 1
+    }
+    .saturating_mul(step_ns);
+    // The last multiple of the step at or before the query's end; for
+    // `rate` and `increase`, the first at or after it, which a window's
+    // right edge between two multiples interpolates to: the query's end as
+    // asked, without [`crate::promql::RANGE_SLACK_NS`], so an end on a
+    // multiple is not rounded up a whole step.
+    let end_ns = match ctx.end_ns
+        == ctx
+            .query_bounds_ns
+            .1
+            .saturating_add(crate::promql::RANGE_SLACK_NS)
+    {
+        true if counter_rate => ctx.query_bounds_ns.1,
+        _ => ctx.end_ns,
+    };
+    let inner_end_of = |end_ns: u64| {
+        if counter_rate {
+            end_ns.div_ceil(step_ns).saturating_mul(step_ns)
+        } else {
+            end_ns
+        }
+    };
+    let inner_end = inner_end_of(end_ns);
+    // The points counted toward the cap: not those of an enclosing
+    // subquery's look-ahead, and at least those of one range, which this
+    // subquery's own look-ahead may evaluate past its grid wherever the
+    // query starts (an instant at time 0 has a grid of one point).
+    let cap_end = inner_end_of(end_ns.saturating_sub(ctx.ahead_ns));
+    let per_series =
+        (cap_end.saturating_sub(inner_start) / step_ns + 1).max(range_ns / step_ns + 1);
+    if per_series > MAX_SUBQUERY_POINTS {
+        return Err(QueryError::Unsupported(format!(
+            "this subquery evaluates {per_series} points per series, more than \
+             {MAX_SUBQUERY_POINTS}; use a larger subquery step or a shorter range"
+        )));
+    }
+    refuse_long_look_ahead(ctx, inner_end.saturating_sub(inner_start) / step_ns + 1)?;
+    if let Some(name) = histogram_call_besides_quantile(&sq.expr) {
+        return Err(QueryError::Unsupported(format!(
+            "{name} is not evaluated inside a subquery; histogram_quantile is"
+        )));
+    }
+    // The inner expression is read from a lookback before the grid's first
+    // point (the range, at least a step, and at least the row interval of a
+    // histogram it reads, in whole steps); the points before the grid are
+    // dropped.
+    let names = metric_names(&sq.expr);
+    let histogram_ns = names
+        .iter()
+        .map(|n| (ctx.source.histogram_interval(n).max(0.0) * 1e9) as u64)
+        .max()
+        .unwrap_or(0);
+    let lookback = range_ns
+        .max(step_ns)
+        .max(histogram_ns)
+        .div_ceil(step_ns)
+        .saturating_mul(step_ns);
+    // The longest gap between two inner points of a series that is not the
+    // end of its data: the range, rounded up to whole steps.
+    let gap_ns = range_ns.max(1).div_ceil(step_ns).saturating_mul(step_ns);
+    let read = CounterRead {
+        join_ns: gap_ns.saturating_add(step_ns),
+        first_ns: inner_start,
+    };
+    let beyond = names
+        .iter()
+        .map(|n| (ctx.source.counter_interval(n).max(0.0) * 1e9) as u64)
+        .fold(step_ns, u64::max)
+        .div_ceil(step_ns)
+        .saturating_mul(step_ns);
+    let raw = InnerOver {
+        expr: &sq.expr,
+        lookback,
+        step_ns,
+        counter_values: CounterValues::Unheld(read),
+        beyond,
+        look_ahead: true,
+        cap_end_ns: cap_end,
+    };
+    let (mut series, mut next) = if ctx.look_ahead {
+        evaluate_with_lookahead(ctx, inner_end, step_ns, gap_ns, |to, look_ahead| {
+            InnerOver { look_ahead, ..raw }.evaluate(ctx, (inner_start, to))
+        })?
+    } else {
+        let raw = InnerOver {
+            look_ahead: false,
+            ..raw
+        };
+        let series = raw.evaluate(ctx, (inner_start, inner_end))?;
+        let next = vec![None; series.len()];
+        (series, next)
+    };
+    if kind == InnerKind::Adjusted && !series.is_empty() {
+        let adjusted = InnerOver {
+            counter_values: CounterValues::Adjusted(read),
+            beyond: 0,
+            ..raw
+        };
+        // To the last series' next point, when one has a next point past
+        // the grid. The raw evaluation has read the same rows to the
+        // query's end and no subquery is evaluated here, so what could
+        // fail this has failed the query already: no fallback is needed.
+        let to = next.iter().flatten().map(|n| n.0).fold(inner_end, u64::max);
+        let values = adjusted.evaluate(ctx, (inner_start, to))?;
+        adjust(&mut series, &mut next, values);
+    }
+    // `(t − range, t]`: a window of `range` less a nanosecond, both ends
+    // included.
+    let open_range = range_ns.saturating_sub(1);
+    // Whether the explicit evaluation timestamps are in order, which lets a
+    // stretch of a series between gaps be evaluated over its own span
+    // ([`query_span`]).
+    let sorted = ctx
+        .eval_timestamps
+        .as_ref()
+        .is_some_and(|p| p.windows(2).all(|w| w[0] < w[1]));
+    let out: SeriesSet<'a> = series
+        .into_iter()
+        .zip(next)
+        .map(|((labels, timestamps, values, interpolated), next)| {
+            // A next inner point further than `gap_ns` past the last is
+            // after the end of the data.
+            let next = next.filter(|n| {
+                timestamps
+                    .last()
+                    .is_none_or(|last| n.0.saturating_sub(*last) <= gap_ns)
+            });
+            let producer: Box<dyn Iterator<Item = Point> + 'a> = match name {
+                "irate" | "deriv" => {
+                    // The stretches with no point: from a step past each
+                    // inner point that ends its data to the next inner point.
+                    let dead = dead_stretches(&timestamps, next.is_some(), step_ns, gap_ns);
+                    let producer: Box<dyn Iterator<Item = Point> + 'a> = if name == "irate" {
+                        Box::new(ctx.place(ValuesIrate::new(
+                            timestamps,
+                            values,
+                            interpolated,
+                            ctx.start_ns,
+                            ctx.end_ns,
+                            ctx.step_ns,
+                            open_range,
+                        )))
+                    } else {
+                        Box::new(
+                            ctx.place(
+                                GaugeDeriv::new(
+                                    timestamps,
+                                    values,
+                                    ctx.start_ns,
+                                    ctx.end_ns,
+                                    ctx.step_ns,
+                                    open_range,
+                                    false,
+                                )
+                                .with_interpolated(interpolated),
+                            ),
+                        )
+                    };
+                    Box::new(producer.filter(move |p| !in_stretches(&dead, p.t)))
+                }
+                // `rate` and `increase`: each run of inner points between
+                // two ends of the data is a counter of its own, which holds
+                // its last value for less than a step past its last point;
+                // the last run's right edge interpolates to the next inner
+                // point, when there is one.
+                _ => {
+                    let increase = name == "increase";
+                    let runs = runs(&timestamps, gap_ns);
+                    let count = runs.len();
+                    let mut out: Vec<Box<dyn Iterator<Item = Point> + 'a>> = Vec::new();
+                    for (k, (i, j)) in runs.into_iter().enumerate() {
+                        let mut ts = timestamps[i..j].to_vec();
+                        let mut vs = values[i..j].to_vec();
+                        let mut fs = interpolated[i..j].to_vec();
+                        let last = timestamps[j - 1];
+                        let hold_end = match (k + 1 == count, next) {
+                            (true, Some((t, v, f))) => {
+                                ts.push(t);
+                                vs.push(v);
+                                fs.push(f);
+                                None
+                            }
+                            _ => Some(last.saturating_add(step_ns)),
+                        };
+                        // A run after the first starts at its first point.
+                        let from = if k == 0 { 0 } else { timestamps[i] };
+                        let to = hold_end.map_or(u64::MAX, |h| h - 1);
+                        out.push(Box::new(subquery_rate(
+                            ctx,
+                            (ts, vs, fs),
+                            (from, to),
+                            (range_ns, step_ns),
+                            (increase, sorted),
+                            hold_end,
+                        )));
+                    }
+                    Box::new(out.into_iter().flatten())
+                }
+            };
+            LabeledSeries::new(labels, producer)
+        })
+        .collect();
+    // A function of a subquery has no metric name.
+    Ok(Built::Series {
+        series: out,
+        metric_name: None,
+        metric_name_for_error: None,
+    })
+}
+
+/// The inner points of `series` (and each one's first past the grid,
+/// `next`) with their values taken from `values`, the inner expression's
+/// points with each counter read as its increase so far, matched by labels
+/// and time: a point with no match, or with an infinite value, is
+/// dropped. A value below the one
+/// before it is raised to it, so the rounding of a float sum is not read
+/// as a reset; a point is interpolated where either evaluation's is.
+fn adjust(series: &mut [InnerSeries], next: &mut [Option<InnerPoint>], values: Vec<InnerSeries>) {
+    let by: std::collections::HashMap<_, _> = values
+        .into_iter()
+        .map(|(labels, ts, vs, fs)| (labels, (ts, vs, fs)))
+        .collect();
+    let at = |labels: &crate::labels::Labels, t: u64| -> Option<(f64, bool)> {
+        let (ts, vs, fs) = by.get(labels)?;
+        let i = ts.binary_search(&t).ok()?;
+        // An infinite value (a factor that overflows) gives no point.
+        vs[i].is_finite().then_some((vs[i], fs[i]))
+    };
+    for ((labels, ts, vs, fs), next) in series.iter_mut().zip(next.iter_mut()) {
+        let (mut ts2, mut vs2, mut fs2) = (Vec::new(), Vec::new(), Vec::new());
+        let mut floor = f64::NEG_INFINITY;
+        for k in 0..ts.len() {
+            if let Some((v, f)) = at(labels, ts[k]) {
+                floor = floor.max(v);
+                ts2.push(ts[k]);
+                vs2.push(floor);
+                fs2.push(fs[k] || f);
+            }
+        }
+        *ts = ts2;
+        *vs = vs2;
+        *fs = fs2;
+        *next = next.and_then(|(t, _, f)| at(labels, t).map(|(v, g)| (t, v.max(floor), f || g)));
+    }
+}
+
+/// What a subquery's inner expression is evaluated with: the expression,
+/// the lookback read before its first point, its step, how a bare counter
+/// in it is read, and how far past its last point it is evaluated, its
+/// points there dropped (a step, or the longest interval of a counter it
+/// names when that is longer, in whole steps), so an evaluation's last
+/// point is what it is in a longer one; whether a subquery nested in it
+/// looks past its grid ([`Ctx::look_ahead`]); and the last of its points
+/// that counts toward a nested subquery's [`MAX_SUBQUERY_POINTS`], those
+/// after it being a look-ahead.
+#[derive(Clone, Copy)]
+struct InnerOver<'e> {
+    expr: &'e Expr,
+    lookback: u64,
+    step_ns: u64,
+    counter_values: CounterValues,
+    beyond: u64,
+    look_ahead: bool,
+    cap_end_ns: u64,
+}
+
+impl InnerOver<'_> {
+    /// The inner expression's points from `from` to `to`, read from the
+    /// lookback before `from`.
+    fn evaluate(
+        &self,
+        ctx: &Ctx<'_>,
+        (from, to): (u64, u64),
+    ) -> Result<Vec<InnerSeries>, QueryError> {
+        if from > to {
+            return Ok(Vec::new());
+        }
+        #[cfg(test)]
+        if !holds_subquery(self.expr) {
+            INNERMOST_EVALUATIONS.with(|n| n.set(n.get() + 1));
+        }
+        let end_ns = match self.look_ahead {
+            true => to.saturating_add(self.beyond),
+            false => to,
+        };
+        let inner = Ctx {
+            source: ctx.source,
+            next_source: ctx.next_source,
+            groups: ctx.groups,
+            start_ns: from.saturating_sub(self.lookback),
+            end_ns,
+            step_ns: self.step_ns,
+            rate_mode: RateMode::Grid,
+            eval_timestamps: None,
+            per_series_rates: ctx.per_series_rates,
+            recording_keys: ctx.recording_keys.clone(),
+            raw_hold_ns: 0,
+            raw_depth: ctx.raw_depth,
+            instant: false,
+            query_bounds_ns: ctx.query_bounds_ns,
+            counter_values: self.counter_values,
+            look_ahead: self.look_ahead,
+            // The look-ahead and the step past it ([`InnerOver::beyond`]).
+            ahead_ns: end_ns.saturating_sub(self.cap_end_ns),
+        };
+        #[cfg(test)]
+        record_inner_grid(inner.start_ns, inner.end_ns, self.step_ns);
+        let points = match build(&inner, self.expr)? {
+            Built::Series { series, .. } => series
+                .into_iter()
+                .filter_map(|ls| {
+                    let (mut ts, mut vs, mut fs) = (Vec::new(), Vec::new(), Vec::new());
+                    let mut past = false;
+                    for p in ls.iter.filter(|p| !p.timing && p.t >= from) {
+                        if p.t > to {
+                            past = true;
+                            continue;
+                        }
+                        ts.push(p.t);
+                        vs.push(p.v);
+                        fs.push(p.interpolated);
+                    }
+                    // A series with points only past `to` is not one of
+                    // this evaluation's.
+                    (!past || !ts.is_empty()).then_some((ls.labels, ts, vs, fs))
+                })
+                .collect(),
+            Built::Materialized { result, name } => materialized_to_series(result)
+                .into_iter()
+                .map(|ls| {
+                    let labels = ls.labels;
+                    let rows: Vec<(u64, f64)> = ls.iter.map(|p| (p.t, p.v)).collect();
+                    let lone = (ctx
+                        .source
+                        .histogram_interval(&name)
+                        .max(ctx.source.interval())
+                        .max(0.0)
+                        * 1e9) as u64;
+                    let first = from.div_ceil(self.step_ns).saturating_mul(self.step_ns);
+                    let (ts, vs) = on_grid(&rows, first, to, self.step_ns, lone);
+                    let fs = vec![false; ts.len()];
+                    (labels, ts, vs, fs)
+                })
+                .collect(),
+            Built::Scalar(_) | Built::ScalarAt(_) => {
+                return Err(QueryError::Unsupported(
+                    "a subquery of a scalar is not supported".to_string(),
+                ))
+            }
+        };
+        Ok(points)
+    }
+}
+
+/// One inner point: its time, value and interpolated flag.
+type InnerPoint = (u64, f64, bool);
+
+/// One inner series of a subquery: its labels, and its points' times,
+/// values and interpolated flags.
+type InnerSeries = (crate::labels::Labels, Vec<u64>, Vec<f64>, Vec<bool>);
+
+/// The inner points up to `after_ns`, with each series' first inner point
+/// after it and within `span_ns` of the last multiple of `step_ns` at or
+/// before it (`None` where it has none), as far as the selector's `rate`
+/// reads a series' next sample ([`next_bounds`]).
+///
+/// `evaluate(to, look_ahead)` gives the inner expression's points from the
+/// grid's first to `to`, with or without looking past `to` at this level
+/// and each one below ([`Ctx::look_ahead`]). One evaluation reads to the
+/// end of the look-ahead and is split at `after_ns`, so a subquery nested
+/// inside costs one evaluation per level, not two. Where that evaluation
+/// fails, the points up to `after_ns` are evaluated once more with no
+/// look-ahead at any level, and no series has a next point: a look past
+/// the query's end never fails a query, and a nest that fails costs
+/// evaluations linear in its depth, not a power of two. An
+/// error in that second evaluation is the query's.
+fn evaluate_with_lookahead(
+    ctx: &Ctx<'_>,
+    after_ns: u64,
+    step_ns: u64,
+    span_ns: u64,
+    evaluate: impl Fn(u64, bool) -> Result<Vec<InnerSeries>, QueryError>,
+) -> Result<(Vec<InnerSeries>, Vec<Option<InnerPoint>>), QueryError> {
+    let (source, span) = ctx.next_from();
+    let window = next_bounds(source, span, after_ns)
+        .map(|(_, until)| lookahead_window(after_ns, step_ns, span_ns, until))
+        .filter(|(from, to)| from <= to);
+    let to = window.map_or(after_ns, |(_, to)| to);
+    let Ok(all) = evaluate(to, true) else {
+        #[cfg(test)]
+        LOOK_AHEAD_FALLBACKS.with(|n| n.set(n.get() + 1));
+        let series = evaluate(after_ns, false)?;
+        let next = vec![None; series.len()];
+        return Ok((series, next));
+    };
+    let (mut series, mut next) = (Vec::with_capacity(all.len()), Vec::new());
+    for (labels, mut ts, mut vs, mut fs) in all {
+        let k = ts.partition_point(|t| *t <= after_ns);
+        // A series with points only past `after_ns` is kept with none: it
+        // gives no point.
+        let ahead = ts.get(k).map(|t| (*t, vs[k], fs[k]));
+        ts.truncate(k);
+        vs.truncate(k);
+        fs.truncate(k);
+        series.push((labels, ts, vs, fs));
+        next.push(ahead);
+    }
+    Ok((series, next))
+}
+
+/// The inner points the look-ahead evaluates, from the first multiple of
+/// `step_ns` after `after_ns` to `span_ns` past the last at or before it,
+/// or to `until`, the last row it may read, if that is earlier.
+fn lookahead_window(after_ns: u64, step_ns: u64, span_ns: u64, until: u64) -> (u64, u64) {
+    let last_step = after_ns / step_ns * step_ns;
+    let from = last_step.saturating_add(step_ns);
+    let to = last_step.saturating_add(span_ns).min(until);
+    (from, to)
+}
+
+/// The runs of `timestamps` (start and end indices, the end exclusive)
+/// between gaps longer than `gap_ns`, each the data of a counter that ends
+/// at its last point.
+fn runs(timestamps: &[u64], gap_ns: u64) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for i in 1..timestamps.len() {
+        if timestamps[i] - timestamps[i - 1] > gap_ns {
+            out.push((start, i));
+            start = i;
+        }
+    }
+    if start < timestamps.len() {
+        out.push((start, timestamps.len()));
+    }
+    out
+}
+
+/// The stretches of time (from, to, both included) where a function of a
+/// subquery gives no point: from a step past each inner point that ends
+/// its series' data (one followed by a gap longer than `gap_ns`, or the
+/// last, unless `next` says the data goes on) to before the next.
+fn dead_stretches(timestamps: &[u64], next: bool, step_ns: u64, gap_ns: u64) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = timestamps
+        .windows(2)
+        .filter(|w| w[1] - w[0] > gap_ns)
+        .map(|w| (w[0].saturating_add(step_ns), w[1] - 1))
+        .collect();
+    if let (false, Some(last)) = (next, timestamps.last()) {
+        out.push((last.saturating_add(step_ns), u64::MAX));
+    }
+    out
+}
+
+/// Whether `t` is in one of `stretches`, which are in order.
+fn in_stretches(stretches: &[(u64, u64)], t: u64) -> bool {
+    let k = stretches.partition_point(|s| s.1 < t);
+    stretches.get(k).is_some_and(|s| s.0 <= t)
+}
+
+/// The query's points from `from` to `to` (both included), so a stretch of
+/// a series between gaps is not evaluated over the whole query: the grid's first point at
+/// or after `from` and its end or `to`, whichever is first (a start past the
+/// end where there is none), and explicit timestamps those from `from` to
+/// `to` when they are in order (`sorted`), else all of them, for the caller
+/// to filter.
+fn query_span(
+    ctx: &Ctx<'_>,
+    (from, to): (u64, u64),
+    sorted: bool,
+) -> (u64, u64, Option<std::sync::Arc<[u64]>>) {
+    let step = ctx.step_ns;
+    let (start_ns, end_ns) = match &ctx.eval_timestamps {
+        None if step > 0 && from > ctx.start_ns => {
+            let k = (from - ctx.start_ns).div_ceil(step);
+            let start = ctx.start_ns.saturating_add(k.saturating_mul(step));
+            (start, ctx.end_ns.min(to))
+        }
+        None => (ctx.start_ns, ctx.end_ns.min(to)),
+        Some(_) => (ctx.start_ns, ctx.end_ns),
+    };
+    let points = ctx.eval_timestamps.as_ref().map(|points| {
+        if sorted {
+            let lo = points.partition_point(|t| *t < from);
+            let hi = points.partition_point(|t| *t <= to);
+            std::sync::Arc::from(&points[lo..hi.max(lo)])
+        } else {
+            points.clone()
+        }
+    });
+    (start_ns, end_ns, points)
+}
+
+/// `rate` (or `increase`) of a subquery's inner points of one series
+/// (times, values, interpolated flags) over `range_ns`, the points
+/// `step_ns` apart: the selector's producer ([`CounterGridRate`]) over the
+/// points as a float counter's samples with no acquisition windows, so no
+/// band, each window starting where [`range_start`] says with a reach of
+/// one step.
+///
+/// Only the query's points from `from` to `to` (both included) are given.
+///
+/// With `hold_end` (the series' data ends at its last inner point), a
+/// point after the last inner point and before `hold_end`, a step past it,
+/// holds the value at it, the rate over `[last − range, last]`; from
+/// `hold_end` there is none. Without `hold_end`, the last point is the
+/// series' first inner point past the grid's end; the right edge reads it
+/// and no query point is after it. The selector's producer's own hold
+/// past the last sample depends on the query's end, so it is not used.
+///
+/// A point is interpolated where an inner point its value reads is: one in
+/// `[t − range, t]`, the last before `t − range` when it is within a step
+/// (the left edge interpolates from it), and the first after `t` (the right
+/// edge interpolates to it). A held point is interpolated where the point
+/// at the last inner point is.
+///
+/// [`range_start`]: super::range_start
+fn subquery_rate<'a>(
+    ctx: &Ctx<'a>,
+    (timestamps, values, interpolated): (Vec<u64>, Vec<f64>, Vec<bool>),
+    (from, to): (u64, u64),
+    (range_ns, step_ns): (u64, u64),
+    (increase, sorted): (bool, bool),
+    hold_end: Option<u64>,
+) -> impl Iterator<Item = Point> + 'a {
+    // The times of the interpolated inner points.
+    let flagged: Vec<u64> = timestamps
+        .iter()
+        .zip(&interpolated)
+        .filter(|(_, f)| **f)
+        .map(|(t, _)| *t)
+        .collect();
+    let times = timestamps.clone();
+    // Whether the value at `t` reads an interpolated inner point.
+    let reads_flagged = move |t: u64| -> bool {
+        let from = t.saturating_sub(range_ns);
+        let i = times.partition_point(|s| *s <= from);
+        let lo = match i.checked_sub(1).map(|k| times[k]) {
+            Some(s) if from - s <= step_ns => s,
+            _ => from,
+        };
+        let hi = times
+            .get(times.partition_point(|s| *s < t))
+            .copied()
+            .unwrap_or(t);
+        let k = flagged.partition_point(|f| *f < lo);
+        flagged.get(k).is_some_and(|f| *f <= hi)
+    };
+    let last = timestamps.last().copied().unwrap_or(0);
+    let producer = |timestamps: Vec<u64>, values: Vec<f64>, start_ns, end_ns, step| {
+        let samples: super::rate::Samples<'a> =
+            Box::new(timestamps.into_iter().zip(values).map(|(ts, v)| {
+                crate::types::CounterSample {
+                    ts,
+                    value: crate::types::CounterValue::Float(v),
+                    window: None,
+                }
+            }));
+        let rate = CounterGridRate::from_stream(samples, false, start_ns, end_ns, step, range_ns)
+            .over_range(step_ns);
+        if increase {
+            rate.over_increase()
+        } else {
+            rate
+        }
+    };
+    // The value at the last inner point, held until `hold_end`.
+    let held = hold_end
+        .and_then(|_| {
+            producer(timestamps.clone(), values.clone(), last, last, 1)
+                .at_points(std::sync::Arc::from([last]))
+                .next()
+        })
+        .map(|mut p| {
+            p.interpolated |= reads_flagged(last);
+            p
+        });
+    let hold_end = hold_end.unwrap_or(last);
+    let in_hold = move |t: u64| t > last && t < hold_end;
+    let query_step = ctx.step_ns;
+    let (start_ns, end_ns, points) = query_span(ctx, (from, to), sorted);
+    // The query's points in the hold, in the order the producer gives them.
+    let hold_points: Vec<u64> = match (&held, &points) {
+        (None, _) => Vec::new(),
+        (Some(_), Some(points)) => {
+            let mut out: Vec<u64> = Vec::new();
+            for &t in points.iter() {
+                if t >= start_ns && t <= end_ns && in_hold(t) && out.last().is_none_or(|p| *p < t) {
+                    out.push(t);
+                }
+            }
+            out
+        }
+        (Some(_), None) => {
+            let mut out = Vec::new();
+            let mut t = start_ns;
+            while t <= end_ns && t < hold_end {
+                if in_hold(t) {
+                    out.push(t);
+                }
+                match t.checked_add(query_step) {
+                    Some(next) if query_step > 0 => t = next,
+                    _ => break,
+                }
+            }
+            out
+        }
+    };
+    let rate = producer(timestamps, values, start_ns, end_ns, query_step);
+    let rate = match points {
+        Some(points) => rate.at_points(points),
+        None => rate,
+    };
+    let held = hold_points.into_iter().filter_map(move |t| {
+        held.map(|mut p| {
+            p.t = t;
+            p
+        })
+    });
+    rate.take_while(move |p| p.t <= last)
+        .map(move |mut p| {
+            p.interpolated |= reads_flagged(p.t);
+            p
+        })
+        .chain(held)
+        .filter(move |p| p.t >= from && p.t <= to)
 }
 
 /// `rows` (time, value), one per histogram row, taken onto the multiples of
@@ -2577,8 +3584,12 @@ where
         if is_over_time(call.func.name) {
             return build_subquery_over_time(ctx, call, sq);
         }
+        if matches!(call.func.name, "rate" | "irate" | "increase" | "deriv") {
+            return build_subquery_counter(ctx, call, sq);
+        }
         return Err(QueryError::Unsupported(format!(
-            "function {} does not take a subquery; the *_over_time functions do",
+            "function {} does not take a subquery; rate, irate, increase, deriv \
+             and the *_over_time functions do",
             call.func.name
         )));
     }
@@ -3649,6 +4660,17 @@ fn build_vector_selector_with<'a, 'expr>(
 where
     'expr: 'a,
 {
+    if let (Some(name), false) = (sel.name.as_deref(), sample_times) {
+        match ctx.counter_values {
+            CounterValues::Adjusted(read) if is_counter(ctx.source, name) => {
+                return build_adjusted_counter(ctx, sel, name, read);
+            }
+            CounterValues::Unheld(read) if is_counter(ctx.source, name) => {
+                return build_unheld_counter(ctx, sel, name, read);
+            }
+            _ => {}
+        }
+    }
     if let Some(groups) = ctx.groups {
         let leaf = match sample_times {
             true => Leaf::SampleTimes(sel),
@@ -3714,6 +4736,486 @@ where
                 });
                 LabeledSeries::new(g.labels, producer)
             })
+        })
+        .collect();
+    Ok(Built::Series {
+        series,
+        metric_name: Some(metric_name),
+        metric_name_for_error: Some(metric_name.to_string()),
+    })
+}
+
+/// `series` with those of one label set summed point by point: in the
+/// evaluation of a subquery's inner points that reads each counter as its
+/// increase so far ([`CounterValues::Adjusted`]), where every series has a
+/// point at every inner point. Two series of one label set with points
+/// together are refused by the evaluation that says where the points are,
+/// so a sum here adds one series' value and others' that stay flat.
+fn sum_same_labels(series: SeriesSet<'_>) -> SeriesSet<'_> {
+    let mut order: Vec<crate::labels::Labels> = Vec::new();
+    let mut by: std::collections::HashMap<crate::labels::Labels, Vec<Point>> =
+        std::collections::HashMap::new();
+    for ls in series {
+        let points: Vec<Point> = ls.iter.collect();
+        match by.get_mut(&ls.labels) {
+            Some(acc) => {
+                let mut extra = Vec::new();
+                for p in points {
+                    match acc.binary_search_by_key(&p.t, |q| q.t) {
+                        Ok(i) => {
+                            acc[i].v += p.v;
+                            acc[i].interpolated |= p.interpolated;
+                        }
+                        Err(_) => extra.push(p),
+                    }
+                }
+                acc.extend(extra);
+                acc.sort_by_key(|p| p.t);
+            }
+            None => {
+                order.push(ls.labels.clone());
+                by.insert(ls.labels, points);
+            }
+        }
+    }
+    order
+        .into_iter()
+        .map(|labels| {
+            let points = by.remove(&labels).expect("listed");
+            LabeledSeries::new(labels, points.into_iter())
+        })
+        .collect()
+}
+
+/// Whether `source` holds `name` as a counter.
+fn is_counter(source: &dyn DataSource, name: &str) -> bool {
+    source.counter_names().iter().any(|n| n == name)
+}
+
+/// A counter selector with `offset` or `@` inside a subquery is refused:
+/// its reads there do not apply them.
+fn refuse_counter_modifiers(sel: &parser::VectorSelector) -> Result<(), QueryError> {
+    if sel.offset.is_some() || sel.at.is_some() {
+        let modifier = if sel.offset.is_some() { "offset" } else { "@" };
+        return Err(QueryError::Unsupported(format!(
+            "a counter selector inside a subquery does not support `{modifier}`; \
+             take `rate` of the counter first, as in \
+             `rate(sum(rate(c[1m] offset 5m))[1m:5s])`"
+        )));
+    }
+    Ok(())
+}
+
+/// A series a counter scan read: its labels, its recording's interval in
+/// seconds where the scan knows it, and its rows.
+type ScannedSeries = (
+    crate::labels::Labels,
+    Option<f64>,
+    Vec<crate::types::CounterSample>,
+);
+
+/// The rows of each of `scan`'s series from `lo` to `hi` (both included),
+/// in time order, with their acquisition windows as a [`Recorded`] read
+/// keeps them; `None` where a segment cannot be read.
+///
+/// [`Recorded`]: super::conflicts::Recorded
+fn scan_counter_rows(
+    mut scan: crate::scan::CounterScan<'_>,
+    (lo, hi): (u64, u64),
+) -> Option<Vec<ScannedSeries>> {
+    use crate::scan::RowSeries;
+    let mut rows: Vec<Vec<crate::types::CounterSample>> = vec![Vec::new(); scan.series.len()];
+    while let Some(chunk) = scan.next_chunk(4).ok()? {
+        for segment in &chunk.segments {
+            let columns = &segment.columns;
+            for (batch, series) in columns.batches.iter().zip(&segment.series) {
+                let Some(ts) = columns.u64s(batch, columns.ts) else {
+                    continue;
+                };
+                let duration = columns.duration.and_then(|c| columns.u64s(batch, c));
+                for (col, series) in segment.cols.iter().zip(series) {
+                    let Some(values) =
+                        crate::batch_rate::CounterColumn::of(columns, batch, col.values)
+                    else {
+                        continue;
+                    };
+                    let begin = col.begin.and_then(|c| columns.i64s(batch, c));
+                    let width = col.width.and_then(|c| columns.u64s(batch, c));
+                    let windowed = (begin.is_some() && width.is_some()) || duration.is_some();
+                    let mut push = |r: usize, s: u32| {
+                        use arrow::array::Array;
+                        if ts.is_null(r) {
+                            return;
+                        }
+                        let t = ts.value(r);
+                        if !(lo..=hi).contains(&t) {
+                            return;
+                        }
+                        let (Some(value), Some(out)) = (values.get(r), rows.get_mut(s as usize))
+                        else {
+                            return;
+                        };
+                        let window = windowed.then(|| {
+                            let begin = begin.and_then(|b| (!b.is_null(r)).then(|| b.value(r)));
+                            let get = |a: Option<&arrow::array::UInt64Array>| {
+                                a.and_then(|a| (!a.is_null(r)).then(|| a.value(r)))
+                            };
+                            metriken_storage::parquet::resolve_window(
+                                t,
+                                begin,
+                                get(width),
+                                get(duration),
+                            )
+                        });
+                        out.push(crate::types::CounterSample {
+                            ts: t,
+                            value,
+                            window,
+                        });
+                    };
+                    match series {
+                        RowSeries::One(s) => (0..batch.num_rows()).for_each(|r| push(r, *s)),
+                        RowSeries::PerRow(v) => {
+                            for (r, s) in v.iter().enumerate() {
+                                if *s != u32::MAX {
+                                    push(r, *s);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(
+        scan.series
+            .into_iter()
+            .zip(rows)
+            .map(|(s, r)| (s.labels, s.interval, r))
+            .collect(),
+    )
+}
+
+/// Each of `series`' row interval, from the source's `streams` of the same
+/// read, which are not drained: draining one stream after another opens
+/// every segment again for each series once they do not fit the buffer
+/// pool. Both list a label set's series in the same order (a composed
+/// source's children in turn), so the k-th series of a label set takes the
+/// k-th stream's interval.
+///
+/// `counters` leaves out a series with no row in `[lo, hi]`; the streams do
+/// not. Where a label set's counts differ (two composed archives of one
+/// label set, the read reaching rows of only one), its streams with no row
+/// in `[lo, hi]` are dropped first, so each series is judged by its own
+/// archive's interval, as in a longer read. Only there is a stream pulled,
+/// and only to its first row in the read: one that has rows stops there,
+/// one that has none fetches only segments that touch the read. Both read the same rows, so the counts then agree; if
+/// they still do not (a source whose two listings disagree), each series of
+/// that label set takes the longest interval of the streams left.
+fn stream_intervals(
+    streams: Option<Vec<crate::types::CounterStream<'_>>>,
+    series: &[crate::types::CounterStream<'_>],
+    (lo, hi): (u64, u64),
+) -> Vec<Option<f64>> {
+    use std::collections::HashMap;
+    let mut by: HashMap<crate::labels::Labels, Vec<crate::types::CounterStream<'_>>> =
+        HashMap::new();
+    for s in streams.into_iter().flatten() {
+        by.entry(s.labels.clone()).or_default().push(s);
+    }
+    let mut count: HashMap<&crate::labels::Labels, usize> = HashMap::new();
+    for s in series {
+        *count.entry(&s.labels).or_default() += 1;
+    }
+    for (labels, streams) in &mut by {
+        if count.get(labels).is_some_and(|n| *n != streams.len()) {
+            // `counters` leaves out a series with no row in the read; drop
+            // its stream, found by having no row there.
+            streams.retain_mut(|s| s.samples.any(|x| (lo..=hi).contains(&x.ts)));
+        }
+    }
+    let mut taken: HashMap<&crate::labels::Labels, usize> = HashMap::new();
+    series
+        .iter()
+        .map(|s| {
+            let streams = by.get(&s.labels)?;
+            let k = taken.entry(&s.labels).or_default();
+            *k += 1;
+            match streams.len() == count[&s.labels] {
+                true => streams[*k - 1].interval,
+                false => streams.iter().filter_map(|s| s.interval).reduce(f64::max),
+            }
+        })
+        .collect()
+}
+
+/// A bare selector of counter `name` inside a subquery, read for
+/// [`per_source::counter_series`]: one set of members per part of the
+/// source (a process group's members in the rank the per-source combine
+/// gives them, finest first, then the tie rule; a source that forms no
+/// group alone), each member's rows read from [`per_source::counter_reach`]
+/// before the context's start to as far past its end, over the largest
+/// counter interval of the set's members, so every decision about a pair
+/// of rows there is what it is in any longer read. With `record`, the rows
+/// a group's member holds from a row interval before the subquery's first
+/// inner point to the query's end are kept for conflicts (S4); rows past
+/// the query's end, and those read only to decide a row, are not.
+fn counter_sets(
+    ctx: &Ctx<'_>,
+    sel: &parser::VectorSelector,
+    metric_name: &str,
+    read: CounterRead,
+    record: bool,
+) -> Result<Vec<Vec<per_source::CounterRows>>, QueryError> {
+    refuse_counter_modifiers(sel)?;
+    let selection = Selection::new(Some(metric_name), &sel.matchers);
+    let interval_ns =
+        |source: &dyn DataSource| (source.counter_interval(metric_name).max(0.0) * 1e9) as u64;
+    let window = |max_interval_ns: u64, (lo, hi): (u64, u64)| {
+        let margin = per_source::counter_reach(read.join_ns, max_interval_ns);
+        let from = ctx.start_ns.saturating_sub(margin).max(lo);
+        let to = ctx.end_ns.saturating_add(margin).min(hi);
+        (from, to)
+    };
+    // Read through the source's scan, which decodes each segment once for
+    // all the series, as the batched `rate` does; pulling one series' stream
+    // after another opens every segment again for each once they do not fit
+    // the buffer pool. A source with no scan, or a segment the scan cannot
+    // read, is read through `counters`. Every row read is kept here anyway.
+    let pull = |source: &dyn DataSource, (lo, hi): (u64, u64)| {
+        if lo > hi {
+            return Vec::new();
+        }
+        let series = source
+            .counter_scan(metric_name, &selection.filter, lo, hi)
+            .and_then(|scan| scan_counter_rows(scan, (lo, hi)))
+            .or_else(|| {
+                let counters = source.counters(metric_name, &selection.filter, lo, hi)?;
+                let series: Vec<_> = counters
+                    .series
+                    .into_iter()
+                    .map(crate::types::CounterStream::from)
+                    .collect();
+                let streams = source.counter_streams(metric_name, &selection.filter, lo, hi);
+                let intervals = stream_intervals(streams, &series, (lo, hi));
+                let series = series.into_iter().zip(intervals).map(|(s, interval)| {
+                    let samples = s.samples.filter(|x| (lo..=hi).contains(&x.ts)).collect();
+                    (s.labels, interval, samples)
+                });
+                Some(series.collect())
+            })
+            .unwrap_or_default();
+        series
+            .into_iter()
+            .filter(|(labels, _, _)| selection.selects(labels))
+            .map(|(l, iv, r)| (l, iv.map(|i: f64| (i.max(0.0) * 1e9) as u64), r))
+            .collect::<Vec<_>>()
+    };
+    let alone = |source: &dyn DataSource| {
+        let interval_ns = interval_ns(source);
+        per_source::CounterRows {
+            epoch: None,
+            interval_ns,
+            merge: false,
+            series: pull(source, window(interval_ns, (0, u64::MAX))),
+        }
+    };
+    let mut sets: Vec<Vec<per_source::CounterRows>> = Vec::new();
+    let Some(groups) = ctx.groups else {
+        sets.push(vec![alone(ctx.source)]);
+        return Ok(sets);
+    };
+    for part in &groups.parts {
+        let members = match part {
+            per_source::Part::Single(source) => {
+                if is_counter(source.as_ref(), metric_name) {
+                    sets.push(vec![alone(source.as_ref())]);
+                }
+                continue;
+            }
+            per_source::Part::Group(members) => members,
+        };
+        let interval = |m: &per_source::Member| m.source.counter_interval(metric_name);
+        let mut ranked: Vec<&per_source::Member> = members
+            .iter()
+            .filter(|m| is_counter(m.source.as_ref(), metric_name))
+            .collect();
+        ranked.sort_by(|a, b| {
+            interval(a)
+                .total_cmp(&interval(b))
+                .then_with(|| a.cmp_ties(b))
+                .then(a.lo.cmp(&b.lo))
+        });
+        // Every member's interval counts toward every member's read: a
+        // finer copy's run can hide a coarser copy's row, and a coarser
+        // copy's rows can span a finer copy's seam.
+        let max_interval_ns = ranked
+            .iter()
+            .map(|m| interval_ns(m.raw.as_ref()))
+            .max()
+            .unwrap_or(0);
+        let set = ranked
+            .into_iter()
+            .map(|m| {
+                let (lo, hi) = window(max_interval_ns, (m.lo, m.hi));
+                let interval_ns = interval_ns(m.raw.as_ref());
+                let keep_from = read.first_ns.saturating_sub(interval_ns);
+                let keep_to = ctx.query_bounds_ns.1;
+                let series = pull(m.raw.as_ref(), (lo, hi));
+                if record {
+                    // Kept as a read through the member's `Recorded` source
+                    // keeps them, but only those from `keep_from` to
+                    // `keep_to`: a scan through it would keep every row of
+                    // the segments it reads. (`Recorded` also leaves out
+                    // the rows before any other member's first row, which no
+                    // other member's row can conflict with.)
+                    let name = m.source_name();
+                    for (labels, _, samples) in &series {
+                        let rows = samples
+                            .iter()
+                            .filter(|x| (keep_from..=keep_to).contains(&x.ts))
+                            .map(|x| {
+                                let reading = super::conflicts::Reading::counter(x.value);
+                                (x.ts, x.window, reading)
+                            });
+                        groups
+                            .conflicts
+                            .record_counter(metric_name, labels, &name, rows);
+                    }
+                }
+                per_source::CounterRows {
+                    epoch: m.epoch.clone(),
+                    interval_ns,
+                    merge: true,
+                    series,
+                }
+            })
+            .collect();
+        sets.push(set);
+    }
+    Ok(sets)
+}
+
+/// [`per_source::counter_series`] of one set from [`counter_sets`], with
+/// its refusal as the query's error.
+fn series_of(
+    ctx: &Ctx<'_>,
+    set: Vec<per_source::CounterRows>,
+    metric_name: &str,
+    read: CounterRead,
+) -> Result<Vec<(crate::labels::Labels, per_source::CounterSeries)>, QueryError> {
+    per_source::counter_series(set, read.join_ns, ctx.query_bounds_ns.1).map_err(|e| match e {
+        per_source::CounterSeriesError::Overlap(labels) => {
+            let mut shown: Vec<String> = labels
+                .inner
+                .iter()
+                .filter(|(k, _)| k.as_str() != "__name__")
+                .map(|(k, v)| format!("{k}={v:?}"))
+                .collect();
+            shown.sort();
+            QueryError::Unsupported(format!(
+                "two files hold the counter {metric_name}{{{}}} with the same labels over \
+                 the same time, which a subquery cannot read as one series; give each \
+                 file its own labels (ParquetBuilder::bytes_labeled)",
+                shown.join(", ")
+            ))
+        }
+    })
+}
+
+/// The grid of `ctx`'s points: from its start to its end, a step apart.
+fn grid_points(ctx: &Ctx<'_>) -> Vec<u64> {
+    match ctx.step_ns {
+        0 => vec![ctx.start_ns],
+        step => (ctx.start_ns..=ctx.end_ns)
+            .step_by(usize::try_from(step).unwrap_or(usize::MAX))
+            .collect(),
+    }
+}
+
+/// A bare selector of counter `name` inside a subquery read as it is
+/// ([`CounterValues::Unheld`]): each series' values with no reset handling
+/// at each grid point with a row at it or between two rows no gap apart
+/// ([`per_source::counter_series`], `read.join_ns` the longest gap still
+/// joined across a hole), the last row's value at or before the
+/// point; none before the first row, past the last, or in a gap. The
+/// members of a process group are taken in rank order, each outside the
+/// runs of those before it, so a series runs on where one copy of a
+/// process stops and another goes on, and over a run its values are one
+/// member's. An integer value above 2^53 is rounded.
+fn build_unheld_counter<'a, 'expr>(
+    ctx: &Ctx<'a>,
+    sel: &'expr parser::VectorSelector,
+    metric_name: &'expr str,
+    read: CounterRead,
+) -> Result<Built<'a>, QueryError>
+where
+    'expr: 'a,
+{
+    let grid = grid_points(ctx);
+    let mut series: SeriesSet<'a> = Vec::new();
+    for set in counter_sets(ctx, sel, metric_name, read, true)? {
+        for (labels, cs) in series_of(ctx, set, metric_name, read)? {
+            let points: Vec<Point> = grid
+                .iter()
+                .filter_map(|t| {
+                    cs.raw_at(*t).map(|(v, interpolated)| Point {
+                        interpolated,
+                        ..Point::at(*t, v)
+                    })
+                })
+                .collect();
+            series.push(LabeledSeries::new(labels, points.into_iter()));
+        }
+    }
+    Ok(Built::Series {
+        series,
+        metric_name: Some(metric_name),
+        metric_name_for_error: Some(metric_name.to_string()),
+    })
+}
+
+/// A bare selector of counter `name` inside the subquery of `rate`, `irate`
+/// or `increase` ([`CounterValues::Adjusted`]): each series read as its own
+/// increase so far ([`per_source::counter_series`]) at every point of the
+/// grid, from the rows [`build_unheld_counter`] reads, so a restart adds
+/// nothing and copies of one process count once. Series of one label set
+/// from several parts are summed.
+fn build_adjusted_counter<'a, 'expr>(
+    ctx: &Ctx<'a>,
+    sel: &'expr parser::VectorSelector,
+    metric_name: &'expr str,
+    read: CounterRead,
+) -> Result<Built<'a>, QueryError>
+where
+    'expr: 'a,
+{
+    let grid = grid_points(ctx);
+    let mut order: Vec<crate::labels::Labels> = Vec::new();
+    let mut summed: std::collections::HashMap<crate::labels::Labels, Vec<f64>> =
+        std::collections::HashMap::new();
+    for set in counter_sets(ctx, sel, metric_name, read, false)? {
+        for (labels, cs) in series_of(ctx, set, metric_name, read)? {
+            let values = grid.iter().map(|t| cs.increase_at(*t));
+            match summed.get_mut(&labels) {
+                Some(acc) => acc.iter_mut().zip(values).for_each(|(a, v)| *a += v),
+                None => {
+                    order.push(labels.clone());
+                    summed.insert(labels, values.collect());
+                }
+            }
+        }
+    }
+    let series: SeriesSet<'a> = order
+        .into_iter()
+        .map(|labels| {
+            let values = summed.remove(&labels).expect("listed");
+            let points: Vec<Point> = grid
+                .iter()
+                .zip(values)
+                .map(|(t, v)| Point::at(*t, v))
+                .collect();
+            LabeledSeries::new(labels, points.into_iter())
         })
         .collect();
     Ok(Built::Series {
@@ -4263,5 +5765,115 @@ mod depth_tests {
             let expr = promql_parser::parser::parse(query).unwrap();
             assert_eq!(join_depth(&expr), depth, "{query}");
         }
+    }
+}
+
+#[cfg(test)]
+mod adjust_tests {
+    use super::adjust;
+    use crate::labels::Labels;
+
+    /// A value of the increase so far below the one before it (the
+    /// rounding of a float sum) is raised to it, so a function of the
+    /// subquery does not read it as a reset; an infinite one gives no
+    /// point; a point is interpolated where either evaluation's is.
+    #[test]
+    fn adjust_raises_a_value_below_the_one_before() {
+        let labels = Labels::default();
+        let ts = vec![0, 5, 10, 15, 20];
+        let mut series = vec![(
+            labels.clone(),
+            ts.clone(),
+            vec![0.0; 5],
+            vec![false, true, false, false, false],
+        )];
+        let mut next = vec![Some((25, 0.0, false))];
+        let below = 1e17_f64.next_down();
+        let values = vec![(
+            labels,
+            vec![0, 5, 10, 15, 20, 25],
+            vec![1e17, below, 1e17 + 16.0, f64::INFINITY, 1e17 + 32.0, 1e17],
+            vec![false, false, true, false, false, false],
+        )];
+        adjust(&mut series, &mut next, values);
+        let (_, ts, vs, fs) = &series[0];
+        assert_eq!(ts, &vec![0, 5, 10, 20]);
+        assert_eq!(vs, &vec![1e17, 1e17, 1e17 + 16.0, 1e17 + 32.0]);
+        assert_eq!(fs, &vec![false, true, true, false]);
+        assert_eq!(next[0], Some((25, 1e17 + 32.0, false)));
+    }
+}
+
+#[cfg(test)]
+mod interval_tests {
+    use super::stream_intervals;
+    use crate::labels::Labels;
+    use crate::types::{CounterSample, CounterStream, CounterValue};
+
+    /// A stream of `labels` with `interval` and rows at `ts`.
+    fn stream(labels: &Labels, interval: f64, ts: &[u64]) -> CounterStream<'static> {
+        let samples: Vec<CounterSample> = ts
+            .iter()
+            .map(|&ts| CounterSample {
+                ts,
+                value: CounterValue::Int(ts),
+                window: None,
+            })
+            .collect();
+        CounterStream {
+            labels: labels.clone(),
+            windowed: false,
+            float: false,
+            interval: Some(interval),
+            samples: Box::new(samples.into_iter()),
+        }
+    }
+
+    /// Equal counts match by order. Where `counters` leaves out a series
+    /// with no row in the read, the streams with no row in `[lo, hi]` (none,
+    /// or only outside it) are dropped, so the series takes its own
+    /// stream's interval whichever order the streams come in. Where the
+    /// counts still differ, each series takes the longest interval left.
+    #[test]
+    fn a_series_takes_its_own_streams_interval() {
+        let x = Labels::from([("arm", "x")]);
+        let z = Labels::from([("arm", "z")]);
+        let read = (100, 200);
+        let series = |sets: &[(&Labels, &[u64])]| -> Vec<CounterStream<'static>> {
+            sets.iter().map(|(l, ts)| stream(l, 0.0, ts)).collect()
+        };
+
+        // Two of x read, in the streams' order, beside z.
+        let got = stream_intervals(
+            Some(vec![
+                stream(&x, 1.0, &[150]),
+                stream(&z, 5.0, &[150]),
+                stream(&x, 30.0, &[180]),
+            ]),
+            &series(&[(&x, &[150]), (&z, &[150]), (&x, &[180])]),
+            read,
+        );
+        assert_eq!(got, vec![Some(1.0), Some(5.0), Some(30.0)]);
+
+        // One of x read: the other stream has no row, or rows only outside
+        // the read, in either order.
+        for other in [&[][..], &[50, 250][..]] {
+            for reversed in [false, true] {
+                let mut streams = vec![stream(&x, 1.0, &[150]), stream(&x, 30.0, other)];
+                if reversed {
+                    streams.reverse();
+                }
+                let got = stream_intervals(Some(streams), &series(&[(&x, &[150])]), read);
+                assert_eq!(got, vec![Some(1.0)], "other {other:?}, reversed {reversed}");
+            }
+        }
+
+        // Listings that still disagree: the longest left.
+        let got = stream_intervals(
+            Some(vec![stream(&x, 1.0, &[150]), stream(&x, 30.0, &[160])]),
+            &series(&[(&x, &[150])]),
+            read,
+        );
+        assert_eq!(got, vec![Some(30.0)]);
     }
 }

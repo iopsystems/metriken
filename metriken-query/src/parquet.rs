@@ -943,12 +943,17 @@ mod tests {
     /// Build a single-row-group parquet from explicit `(Field, ArrayRef)`
     /// pairs, in column order, with a fixed 1s sampling interval.
     fn build_table(field_specs: Vec<(Field, ArrayRef)>) -> Vec<u8> {
+        build_table_every(field_specs, 1000)
+    }
+
+    /// [`build_table`] with a declared interval of `interval_ms`.
+    fn build_table_every(field_specs: Vec<(Field, ArrayRef)>, interval_ms: u64) -> Vec<u8> {
         let fields: Vec<Field> = field_specs.iter().map(|(f, _)| f.clone()).collect();
         let arrays: Vec<ArrayRef> = field_specs.into_iter().map(|(_, a)| a).collect();
         let schema = Arc::new(Schema::new(fields));
         let kv = vec![KeyValue {
             key: "sampling_interval_ms".to_string(),
-            value: Some("1000".to_string()),
+            value: Some(interval_ms.to_string()),
         }];
         let props = WriterProperties::builder()
             .set_compression(Compression::UNCOMPRESSED)
@@ -1228,5 +1233,284 @@ mod tests {
             !out.contains("intervals: Some"),
             "a partial (begin-only) table-level pair must not produce a band: {out}"
         );
+    }
+
+    /// A counter `c` over `[from, to]` (seconds) with a row each `every`
+    /// seconds at `base` plus 1000 a second, and 0 plus 1000 a second from
+    /// `reset` on.
+    fn counter_table(from: u64, to: u64, every: u64, base: u64, reset: Option<u64>) -> Vec<u8> {
+        let secs: Vec<u64> = (from..=to).step_by(every as usize).collect();
+        counter_table_at(&secs, 1, base, reset)
+    }
+
+    /// [`counter_table`] with rows at `secs`, declaring an interval of
+    /// `interval` seconds.
+    fn counter_table_at(secs: &[u64], interval: u64, base: u64, reset: Option<u64>) -> Vec<u8> {
+        let ts: Vec<u64> = secs.iter().map(|s| s * 1_000_000_000).collect();
+        let vals: Vec<u64> = secs
+            .iter()
+            .map(|&s| match reset {
+                Some(r) if s >= r => (s - r) * 1000,
+                _ => base + s * 1000 + (s % 7) * 100,
+            })
+            .collect();
+        build_table_every(
+            vec![
+                (
+                    Field::new("timestamp", DataType::UInt64, false),
+                    Arc::new(UInt64Array::from(ts)) as ArrayRef,
+                ),
+                (
+                    counter_field("c"),
+                    Arc::new(UInt64Array::from(vals)) as ArrayRef,
+                ),
+            ],
+            interval * 1000,
+        )
+    }
+
+    /// Each series of `query` over 120 s to 500 s at 1 s, by labels.
+    fn subquery_points(reader: &ParquetReader, query: &str) -> Vec<(String, Vec<(f64, f64)>)> {
+        let QueryResult::Matrix { result, .. } = reader
+            .query_range(query, 120.0, 500.0, 1.0)
+            .unwrap_or_else(|e| panic!("{query}: {e}"))
+        else {
+            panic!("{query}: not a matrix");
+        };
+        let mut out: Vec<(String, Vec<(f64, f64)>)> = result
+            .into_iter()
+            .map(|s| (format!("{:?}", s.metric), s.values))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// Host a's recording given as two files (rows to 302 s and from 303 s,
+    /// each second or each ten), beside host b's whole file: inside the
+    /// subquery of `rate`, `irate` and `increase` a counter reads its own
+    /// increase so far across both files, a file's last row to the next's
+    /// first adding the counter's increase, so a sum gives what it gives
+    /// over host a's whole file.
+    #[test]
+    fn a_counter_in_a_subquery_reads_on_across_the_files_of_one_recording() {
+        let h = |n: &'static str| Labels::from(&[("host", n)][..]);
+        let (a, b) = (1u64 << 40, 1u64 << 41);
+        for (every, end1, start2) in [(1u64, 302u64, 303u64), (10, 300, 310)] {
+            let first = every.min(10);
+            let sliced = ParquetBuilder::new()
+                .bytes_labeled(counter_table(first, end1, every, a, None), h("a"))
+                .bytes_labeled(counter_table(first, 600, every, b, None), h("b"))
+                .bytes_labeled(counter_table(start2, 600, every, a, None), h("a"))
+                .build()
+                .unwrap();
+            let whole = ParquetBuilder::new()
+                .bytes_labeled(counter_table(first, 600, every, a, None), h("a"))
+                .bytes_labeled(counter_table(first, 600, every, b, None), h("b"))
+                .build()
+                .unwrap();
+            for query in [
+                "rate(sum(c)[1m:5s])",
+                "increase(sum(c)[1m:5s])",
+                "irate(sum(c)[1m:5s])",
+                "rate(sum by (host) (c)[1m:5s])",
+            ] {
+                let (got, want) = (
+                    subquery_points(&sliced, query),
+                    subquery_points(&whole, query),
+                );
+                assert_eq!(got.len(), want.len(), "{query} every {every}");
+                for (g, w) in got.iter().zip(&want) {
+                    assert_eq!(g.0, w.0, "{query} every {every}");
+                    assert_eq!(g.1.len(), w.1.len(), "{query} every {every}");
+                    for (p, q) in g.1.iter().zip(&w.1) {
+                        assert!(
+                            p.0 == q.0 && (p.1 - q.1).abs() <= 1e-9 * q.1.abs(),
+                            "{query} every {every}: {p:?} against {q:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A reader with no producer epochs reads a decrease of a counter as a
+    /// reset inside a subquery too: host a's counter drops from above 1e12
+    /// to 0 at 300 s, and `rate(sum(c)[1m:5s])` stays at the two hosts'
+    /// 2000 a second, give or take a's row-to-row wobble, where the raw sum
+    /// would read the drop as a reset of 1e12.
+    #[test]
+    fn a_reset_in_one_file_inside_a_subquery_adds_what_a_reset_adds() {
+        let h = |n: &'static str| Labels::from(&[("host", n)][..]);
+        let reader = ParquetBuilder::new()
+            .bytes_labeled(counter_table(1, 600, 1, 1 << 40, Some(300)), h("a"))
+            .bytes_labeled(counter_table(1, 600, 1, 1 << 41, None), h("b"))
+            .build()
+            .unwrap();
+        for query in ["rate(sum(c)[1m:5s])", "irate(sum(c)[1m:5s])"] {
+            for (_, points) in subquery_points(&reader, query) {
+                for (t, v) in points {
+                    assert!(v > 1500.0 && v < 2500.0, "{query} at {t}: {v}");
+                }
+            }
+        }
+    }
+
+    /// Two files with no labels over the same time give one counter two
+    /// series with one label set, which a subquery cannot read as the
+    /// slices of one recording: `rate`, `increase` and `irate` of a subquery
+    /// of it are refused with an error that names
+    /// `ParquetBuilder::bytes_labeled` where the files' rows overlap within
+    /// what the query reads. A query that reads only the second file's rows
+    /// runs, as do files that touch or share their boundary row. Before
+    /// the overlap is refused, the values are the counter's, in either
+    /// order of the files.
+    #[test]
+    fn overlapping_files_of_one_label_set_are_refused_inside_a_subquery() {
+        let overlapping = ParquetBuilder::new()
+            .bytes(counter_table(1, 300, 1, 1 << 40, None))
+            .bytes(counter_table(200, 600, 1, 1 << 41, None))
+            .build()
+            .unwrap();
+        for query in [
+            "rate(sum(c)[1m:5s])",
+            "rate(c[1m:5s])",
+            "increase(sum(c)[1m:5s])",
+            "irate(c[1m:5s])",
+        ] {
+            let err = match overlapping.query_range(query, 120.0, 500.0, 1.0) {
+                Ok(_) => panic!("{query}: not refused"),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                err.contains("same time") && err.contains("bytes_labeled"),
+                "{query}: {err}"
+            );
+            // From 520 s the subquery reads rows from about 328 s on: the
+            // inner expression's lookback of a range before its grid, and
+            // the rows that decide the first.
+            assert!(
+                overlapping.query_range(query, 520.0, 600.0, 1.0).is_ok(),
+                "{query}"
+            );
+        }
+        // Rows past the query's end are read only to look ahead: files that
+        // overlap from 200 s do not fail a query that ends before, however
+        // far past its end the subquery looks.
+        for query in [
+            "rate(sum(c)[10m:1m])",
+            "increase(sum(c)[10m:1m])",
+            "irate(c[10m:1m])",
+            "deriv(sum(c)[10m:1m])",
+            "rate(sum(c)[1m:5s])",
+        ] {
+            for t in [100.0, 180.0, 199.0] {
+                overlapping
+                    .query(query, Some(t))
+                    .unwrap_or_else(|e| panic!("{query} at {t}: {e}"));
+            }
+            overlapping
+                .query_range(query, 60.0, 199.0, 1.0)
+                .unwrap_or_else(|e| panic!("{query}: {e}"));
+        }
+        // Up to the first refusal the values are the counter's (1000 a
+        // second, give or take the 100s its rows add every 7 s), whichever
+        // file is given first: the earlier file's rows are read to the
+        // query's end, not the later one's, which start 2^40 higher.
+        for later_first in [false, true] {
+            let (early, late) = (
+                counter_table(1, 300, 1, 1 << 40, None),
+                counter_table(200, 600, 1, 1 << 41, None),
+            );
+            let reader = match later_first {
+                false => ParquetBuilder::new().bytes(early).bytes(late),
+                true => ParquetBuilder::new().bytes(late).bytes(early),
+            }
+            .build()
+            .unwrap();
+            for (query, per_second) in [
+                ("rate(c[1m:5s])", 1.0),
+                ("rate(sum(c)[1m:5s])", 1.0),
+                ("increase(c[1m:5s])", 60.0),
+                ("irate(c[1m:5s])", 1.0),
+                ("deriv(c[1m:10s])", 1.0),
+            ] {
+                for k in 0..=11 {
+                    let t = 195.0 + 0.5 * k as f64;
+                    let QueryResult::Vector { result, .. } = reader
+                        .query(query, Some(t))
+                        .unwrap_or_else(|e| panic!("{query} at {t}: {e}"))
+                    else {
+                        panic!("{query}: not a vector");
+                    };
+                    assert_eq!(result.len(), 1, "{query} at {t}, later first {later_first}");
+                    let v = result[0].value.1 / per_second;
+                    assert!(
+                        (v - 1000.0).abs() < 150.0,
+                        "{query} at {t}, later first {later_first}: {v}"
+                    );
+                }
+                let err = reader.query(query, Some(201.0)).expect_err(query);
+                assert!(err.to_string().contains("same time"), "{query}: {err}");
+            }
+        }
+        for start2 in [300, 301] {
+            let slices = ParquetBuilder::new()
+                .bytes(counter_table(1, 300, 1, 1 << 40, None))
+                .bytes(counter_table(start2, 600, 1, 1 << 40, None))
+                .build()
+                .unwrap();
+            let points = subquery_points(&slices, "rate(sum(c)[1m:5s])");
+            assert_eq!(points.len(), 1, "from {start2}");
+            assert_eq!(points[0].1.len(), 381, "from {start2}");
+            for (t, v) in &points[0].1 {
+                assert!(*v > 980.0 && *v < 1020.0, "from {start2}: {v} at {t}");
+            }
+        }
+    }
+
+    /// Host a's file has a row every second and none from 401 s to 499 s;
+    /// host b's a row every 60 s, declared so. Each series' holes are judged
+    /// by its own file's interval, not the longest of the reader's: host a
+    /// reads the same beside b as alone, with no point in its outage.
+    #[test]
+    fn a_files_holes_are_judged_by_its_own_interval() {
+        let h = |n: &'static str| Labels::from(&[("host", n)][..]);
+        let fine = || {
+            let secs: Vec<u64> = (1..=400).chain(500..=900).collect();
+            counter_table_at(&secs, 1, 1 << 40, None)
+        };
+        let coarse: Vec<u64> = (60..=900).step_by(60).collect();
+        let alone = ParquetBuilder::new()
+            .bytes_labeled(fine(), h("a"))
+            .build()
+            .unwrap();
+        let both = ParquetBuilder::new()
+            .bytes_labeled(fine(), h("a"))
+            .bytes_labeled(counter_table_at(&coarse, 60, 1 << 41, None), h("b"))
+            .build()
+            .unwrap();
+        let points = |reader: &ParquetReader, query: &str, (from, to): (f64, f64)| {
+            let QueryResult::Matrix { result, .. } = reader
+                .query_range(query, from, to, 5.0)
+                .unwrap_or_else(|e| panic!("{query}: {e}"))
+            else {
+                panic!("{query}: not a matrix");
+            };
+            result
+                .into_iter()
+                .map(|s| (format!("{:?}", s.metric), s.values))
+                .collect::<Vec<_>>()
+        };
+        for query in [
+            "rate(c{host=\"a\"}[10s:5s])",
+            "irate(c{host=\"a\"}[10s:5s])",
+            "increase(c{host=\"a\"}[10s:5s])",
+            "deriv(c{host=\"a\"}[30s:5s])",
+        ] {
+            assert!(points(&both, query, (420.0, 490.0)).is_empty(), "{query}");
+            let got = points(&both, query, (100.0, 900.0));
+            assert!(!got.is_empty(), "{query}");
+            assert_eq!(got, points(&alone, query, (100.0, 900.0)), "{query}");
+        }
     }
 }

@@ -67,9 +67,101 @@
 //!   `histogram_quantile`'s points, one per row, are taken onto that grid;
 //!   the other histogram functions are refused inside a subquery. The
 //!   points carry no band and no metric name (Prometheus keeps the name for
-//!   `last_over_time`), and are on the grid in raw mode too. A subquery with `offset` or `@`, of a scalar, or of more than
-//!   100,000 inner points per series, and any other function of a
-//!   subquery, are refused.
+//!   `last_over_time`), and are on the grid in raw mode too. A subquery with
+//!   `offset` or `@`, of a scalar, or of more than 100,000 inner points per
+//!   series is refused, as is a function of a subquery other than these and
+//!   the four below. The look-ahead of an enclosing `rate`, `irate`,
+//!   `increase` or `deriv` of a subquery (below) does not count toward
+//!   them; where a subquery would evaluate more than twice as many points
+//!   with it, the enclosing one is evaluated without its look-ahead. That
+//!   happens near time 0, where the look-ahead is a whole range of the
+//!   enclosing subquery, and at any time where the look-ahead, which
+//!   reaches the longest interval of a counter named in it past the range,
+//!   is long against the nested step (a 1 s host beside a 300 s host in
+//!   `rate(rate(c[5s:2ms])[1m:5s])`). Then a point in a gap at the query's
+//!   end can be missing where a query that ends later has it.
+//! * `rate`, `irate`, `increase` and `deriv` of a subquery take its inner
+//!   points as a counter's samples. `rate` and `increase` read them as over
+//!   a selector: interpolated to the window `[t − r, t]`, a decrease a
+//!   reset, no extrapolation; the inner grid starts at the multiple of `s`
+//!   at or before `t − r − s`. `irate` is the rate between the last two
+//!   inner points in `(t − r, t]`, and `deriv` their least-squares slope,
+//!   with no reset handling. Inner points further apart than `r` (in whole
+//!   steps) end a series' data there: a point is held for less than a step
+//!   past it, then none until the next. Each series' next inner point is
+//!   looked for up to `r` past the query's end, and a counter's rows are
+//!   read as far past either side of what is asked as the decisions below
+//!   reach, so a point does not depend on where the query starts or ends,
+//!   but for an enclosing look-ahead dropped as above.
+//!   A subquery nested in the inner expression is evaluated once over its
+//!   grid and that look-ahead, unless that fails: then the grid alone is
+//!   evaluated once more, with no look-ahead at any level below and no next
+//!   inner point, and an error there is the query's. A look past the
+//!   query's end never fails a query; for `rate` and `increase`, the inner
+//!   point at the first multiple of `s` at or after the query's end, which
+//!   the last window's right edge interpolates to, is not such a look but
+//!   part of the grid, so an error there (where `label_replace` gives two
+//!   series one label set from that point on) fails the query. A range of
+//!   more than 100,000 steps is refused wherever the query is, since the
+//!   look-ahead may evaluate a whole range.
+//!
+//!   Inside the subquery of `rate`, `irate` or `increase`, a bare counter
+//!   selector reads each series' own increase so far: 0 before its first
+//!   row, rising by the counter's increase between rows (a decrease a
+//!   reset), flat after its last. A sum of counters therefore never drops
+//!   when a host leaves, restarts or loses a series, as it would read the
+//!   raw values as a reset. Each decision about two consecutive rows reads
+//!   only rows near them. With `I` the counter's interval in the recording
+//!   that holds the series' rows, not the longest of the reader's (for an
+//!   archive, the row spacing of the table's first segment; for a parquet
+//!   file, its declared interval), two rows are no hole apart when they are
+//!   at most `2 × I` apart (between two copies, the larger `I`), and
+//!   joined when they are no hole apart or at most `r`, rounded up to whole
+//!   steps, and one more step apart (room for late rows). Between joined
+//!   rows the counter has points and the increase so far rises by its
+//!   increase, interpolated, the points across a hole flagged as
+//!   interpolated; between rows not joined it has none and rises by
+//!   nothing. Rows much further apart than both `2 × I` and `r` therefore
+//!   give no point, in a range query and an instant alike. The rows are read
+//!   `max(j, 2 × I) + 2 × I` past either side of the span the inner
+//!   expression is evaluated over (its grid, the lookback of a range or more
+//!   before it and the look-ahead after it), with `j` that join limit and
+//!   `I` the largest of the counter's intervals among the reader's
+//!   recordings, or a process group's copies. Across a producer restart
+//!   the increase so far rises by nothing. Copies of one process (one
+//!   process group) count once: each copy's rows are taken outside the runs
+//!   of rows no hole apart of finer copies. Across a hand-over from one copy
+//!   to another, or a hole in one copy, the first copy whose own two rows
+//!   either side are no hole apart (failing that, joined) gives the increase
+//!   across it, pro-rated; where no copy does, a hand-over adds the forward
+//!   difference of the two copies' values (at least 0) between copies of
+//!   one producer epoch, and nothing otherwise. Where a reader has no
+//!   producer epochs (a `ParquetBuilder`), files of one label set are read as
+//!   the slices of one recording, a decrease from one to the next a reset;
+//!   two such files whose rows up to the query's end overlap in time, past
+//!   sharing a row, are refused with an error that suggests
+//!   `ParquetBuilder::bytes_labeled`.
+//!   Where the inner expression has a point is where it has one over the
+//!   counters' raw values, read from those rows. Such a counter may be read
+//!   only through `sum` (with `by` or `without`), `+` between two such
+//!   expressions with no matching modifier and no `sum`, `label_replace` or
+//!   `label_join` above it (whose series might not all have the points the
+//!   sum has), `*` or `/` by a positive number, `label_replace`,
+//!   `label_join` and parentheses; any other use of it (`avg`, `max`, `-`,
+//!   comparisons, `and`, `on`, a function of a subquery of it other than
+//!   `rate`, `irate` and `increase`, …) is refused, as is `offset` or `@` on
+//!   it: take `rate` of the counter first, as in `sum(rate(c[1m]))`. An
+//!   inner expression that reads no bare counter (a gauge,
+//!   `sum(rate(c[1m]))`, a nested `rate` of a subquery) is read as it is.
+//!   `deriv` reads a bare counter's raw values, on the same points. Under
+//!   `rate`, `irate` and `increase`, an infinite inner value gives no
+//!   point; `deriv` takes the inner values as they are, so a slope over
+//!   values that overflow to infinity may be NaN. A conflict between copies
+//!   is reported from the rows read from one row interval before the
+//!   subquery's first inner point up to the query's end, as for a selector.
+//!   The points carry no band and no metric name. These four functions hold
+//!   every counter row they read in memory at once: about 2.7 GB for 300
+//!   series of 1 s rows over 24 h, against 0.84 GB for `sum(rate(c[5m]))`.
 //! * An unstrided histogram function (`histogram_quantile(q, h)`,
 //!   `histogram_quantiles([..], h)`, `histogram_count(h)`, `histogram_sum(h)`,
 //!   `histogram_mean(h)`, `histogram_irate(h)`, and `histogram_heatmap(h)`,

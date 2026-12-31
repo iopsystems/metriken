@@ -43,7 +43,7 @@ use std::sync::{Arc, Mutex};
 use super::Point;
 use crate::histogram_stream::{HistogramRow, HistogramStream, HistogramStreamMeta, Overflow};
 use crate::labels::Labels;
-use crate::types::{CounterStream, Counters, Gauges};
+use crate::types::{CounterStream, CounterValue, Counters, Gauges};
 use crate::DataSource;
 
 /// One member of a process group: one source, or one producer epoch of one
@@ -2029,6 +2029,474 @@ impl DataSource for GroupSource {
     }
 }
 
+/// One member's rows of a counter, for [`counter_series`]: its producer
+/// epoch (`None` for a source with none), its counter interval in
+/// nanoseconds (`I`, which decides a hole), whether its streams of one
+/// label set are one series' rows (a member of a process group, whose
+/// tables are read together) or each a series of its own (a source read
+/// alone, whose streams of one label set may be the slices of a
+/// recording), and its streams' samples in time order.
+pub(crate) struct CounterRows {
+    pub epoch: Option<String>,
+    pub interval_ns: u64,
+    pub merge: bool,
+    pub series: Vec<(Labels, Option<u64>, Vec<crate::types::CounterSample>)>,
+}
+
+/// Why [`counter_series`] refuses a set of members.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CounterSeriesError {
+    /// Two series of one label set from one source with no producer epoch
+    /// overlap in time: two files of one recording's slices cannot overlap,
+    /// so these are two counters given one label set.
+    Overlap(Labels),
+}
+
+/// One member's rows of one series, as [`counter_series`] reads them.
+struct Track {
+    epoch: Option<String>,
+    /// The index of the member the track is of.
+    member: usize,
+    /// The member's counter interval, in nanoseconds.
+    interval_ns: u64,
+    ts: Vec<u64>,
+    raw: Vec<crate::types::CounterValue>,
+    /// The track's runs without a hole ([`Track::no_hole`]): where its rows
+    /// answer by themselves.
+    runs: Vec<(u64, u64)>,
+}
+
+impl Track {
+    fn new(
+        (epoch, member, interval_ns): (Option<String>, usize, u64),
+        samples: Vec<(u64, CounterValue)>,
+    ) -> Self {
+        let mut ts: Vec<u64> = Vec::with_capacity(samples.len());
+        let mut raw = Vec::with_capacity(samples.len());
+        for (t, v) in samples {
+            if ts.last().is_some_and(|p| t <= *p) {
+                continue;
+            }
+            ts.push(t);
+            raw.push(v);
+        }
+        let mut track = Self {
+            epoch,
+            member,
+            interval_ns,
+            ts,
+            raw,
+            runs: Vec::new(),
+        };
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        for (i, &t) in track.ts.iter().enumerate() {
+            match runs.last_mut() {
+                Some(last) if track.no_hole(i - 1) => last.1 = t,
+                _ => runs.push((t, t)),
+            }
+        }
+        track.runs = runs;
+        track
+    }
+
+    /// The longest step between two rows of the track that is no hole:
+    /// twice its member's interval.
+    fn no_hole_ns(&self) -> u64 {
+        self.interval_ns.saturating_mul(2)
+    }
+
+    /// Whether the gap from row `i` to the next is no hole: at most twice
+    /// the member's interval.
+    fn no_hole(&self, i: usize) -> bool {
+        self.ts[i + 1] - self.ts[i] <= self.no_hole_ns()
+    }
+}
+
+/// One series of a counter as [`counter_series`] takes it from a process
+/// group's members: its rows, and between each two the increase so far.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CounterSeries {
+    ts: Vec<u64>,
+    /// Each row's value as stored.
+    raw: Vec<f64>,
+    /// Per row, whether the series' data runs on to the next row: the two
+    /// are no gap apart ([`counter_series`]).
+    joined: Vec<bool>,
+    /// Per row, whether the next row is a hole apart (S3) but no gap: the
+    /// values between them are interpolated.
+    hole: Vec<bool>,
+    /// The series' own increase so far at each row.
+    cum: Vec<f64>,
+}
+
+impl CounterSeries {
+    /// The index of the last row at or before `t`.
+    fn at_or_before(&self, t: u64) -> Option<usize> {
+        self.ts.partition_point(|r| *r <= t).checked_sub(1)
+    }
+
+    /// The value as stored at `t`, and whether it is interpolated: a row's
+    /// at it, else, where the data runs on from the last row before it to
+    /// the next, the last row's value, or across a hole the value
+    /// interpolated between the two (interpolated); `None` before the first
+    /// row, after the last, and in a gap.
+    pub(crate) fn raw_at(&self, t: u64) -> Option<(f64, bool)> {
+        let k = self.at_or_before(t)?;
+        if self.ts[k] == t {
+            return Some((self.raw[k], false));
+        }
+        if !self.joined[k] {
+            return None;
+        }
+        if !self.hole[k] {
+            return Some((self.raw[k], false));
+        }
+        let frac = (t - self.ts[k]) as f64 / (self.ts[k + 1] - self.ts[k]) as f64;
+        Some((self.raw[k] + (self.raw[k + 1] - self.raw[k]) * frac, true))
+    }
+
+    /// The series' own increase so far at `t`: 0 up to its first row,
+    /// interpolated between two rows the data runs on between, flat across a
+    /// gap and after the last row.
+    pub(crate) fn increase_at(&self, t: u64) -> f64 {
+        let Some(k) = self.at_or_before(t) else {
+            return 0.0;
+        };
+        match self.ts.get(k + 1) {
+            Some(&next) if self.joined[k] && self.cum[k + 1] > self.cum[k] => {
+                let frac = (t - self.ts[k]) as f64 / (next - self.ts[k]) as f64;
+                self.cum[k] + (self.cum[k + 1] - self.cum[k]) * frac
+            }
+            _ => self.cum[k],
+        }
+    }
+}
+
+/// A counter's series over the members of one process group in rank order
+/// (finest first, then the tie rule; a source that forms no group is one
+/// member), each with its own increase so far ([`CounterSeries`]).
+///
+/// Each decision is local, made from rows a bounded time apart, so a
+/// series reads the same over any window that holds those rows:
+///
+/// - Two consecutive rows of a member are **no hole** apart when they are
+///   at most twice its interval `I` apart; its runs are its rows joined
+///   that way. Between two members (a hand-over), the larger `I` counts.
+/// - The members' rows of a series are taken in rank order: each member's
+///   rows outside the runs of the members before it. So copies of one
+///   process count once, and a series runs on where one copy stops and
+///   another goes on.
+/// - Two consecutive rows taken, at `a` and `b`, are **joined** (the
+///   series' data runs on between them) when they are no hole apart, or
+///   `b − a` is at most `join_ns`. Joined rows across a hole give
+///   interpolated values. Rows not joined give no value between them and
+///   add nothing.
+///
+/// Where the data runs on, the series rises by the counter's increase
+/// between the rows (`counter_increase`, a decrease a reset) within one
+/// member. Between rows of two members, a member whose own two rows either
+/// side of the seam are no hole apart (or, failing one, at most `join_ns`
+/// apart), the first such in rank order, gives the increase across it,
+/// pro-rated to the seam; otherwise the series rises by the forward
+/// difference of the two values, at least 0, between members of one
+/// producer epoch (copies of one process, as `group_increase` adds it), by
+/// the `counter_increase` between two series of one member with no epoch
+/// (the slices of a recording a reader is given as files), and by nothing
+/// otherwise: across a producer restart, and between two sources with no
+/// epoch. Across rows not joined it rises by nothing.
+///
+/// A decision about a pair needs the members' rows within `join_ns` or
+/// twice the largest `I`, whichever is longer, of the pair, and those
+/// within twice the largest `I` of them that say whether a row is taken;
+/// [`counter_reach`] gives the sum, which a caller reads past the times it
+/// asks about.
+///
+/// Refused ([`CounterSeriesError::Overlap`]) where two series of one label
+/// set from one source with no epoch overlap in time, past sharing a row,
+/// among their rows at or before `until_ns` (the query's end: rows past it
+/// are read only to look ahead).
+pub(crate) fn counter_series(
+    members: Vec<CounterRows>,
+    join_ns: u64,
+    until_ns: u64,
+) -> Result<Vec<(Labels, CounterSeries)>, CounterSeriesError> {
+    let mut order: Vec<Labels> = Vec::new();
+    let mut tracks: HashMap<LabelKey, Vec<Track>> = HashMap::new();
+    for (k, m) in members.into_iter().enumerate() {
+        let mut add = |labels: Labels, iv: Option<u64>, samples: Vec<(u64, CounterValue)>| {
+            let track = Track::new((m.epoch.clone(), k, iv.unwrap_or(m.interval_ns)), samples);
+            if track.ts.is_empty() {
+                return;
+            }
+            let key = LabelKey(labels);
+            match tracks.get_mut(&key) {
+                Some(v) => v.push(track),
+                None => {
+                    order.push(key.0.clone());
+                    tracks.insert(key, vec![track]);
+                }
+            }
+        };
+        let samples = |s: Vec<crate::types::CounterSample>| s.into_iter().map(|x| (x.ts, x.value));
+        if m.merge {
+            // A member's streams of one label set are one series' rows,
+            // judged by the longest of their intervals.
+            type Merged = (Labels, Option<u64>, Vec<(u64, CounterValue)>);
+            let mut by: Vec<Merged> = Vec::new();
+            let mut index: HashMap<LabelKey, usize> = HashMap::new();
+            for (labels, iv, s) in m.series {
+                let key = LabelKey(labels);
+                match index.get(&key) {
+                    Some(&n) => {
+                        by[n].1 = by[n].1.max(iv);
+                        by[n].2.extend(samples(s));
+                    }
+                    None => {
+                        by.push((key.0.clone(), iv, samples(s).collect()));
+                        index.insert(key, by.len() - 1);
+                    }
+                }
+            }
+            for (labels, iv, mut rows) in by {
+                rows.sort_by_key(|r| r.0);
+                add(labels, iv, rows);
+            }
+        } else {
+            for (labels, iv, s) in m.series {
+                add(labels, iv, samples(s).collect());
+            }
+        }
+    }
+    order
+        .into_iter()
+        .map(|labels| {
+            let key = LabelKey(labels);
+            let mut tracks = tracks.remove(&key).expect("listed");
+            // A member's slices with no epoch in the order of their first
+            // rows (tracks are in member order already), so that where a
+            // later slice is given first and overlaps an earlier one only
+            // past `until_ns`, the earlier one's rows are read up to it.
+            tracks.sort_by_key(|t| (t.member, t.epoch.is_none().then(|| t.ts[0])));
+            let labels = key.0;
+            if overlapping_slices(&tracks, until_ns) {
+                return Err(CounterSeriesError::Overlap(labels));
+            }
+            Ok((labels, take_series(&tracks, join_ns)))
+        })
+        .collect()
+}
+
+/// How far past the times it asks about a caller of [`counter_series`]
+/// reads, for members whose largest interval is `max_interval_ns`: a pair
+/// of rows that is joined is at most `max(join_ns, 2 × I)` apart, so the
+/// rows either side of a time and a member's rows spanning the seam
+/// between them lie within that of it; whether a row there is taken
+/// depends on the rows of the members before it within `2 × I` of it.
+pub(crate) fn counter_reach(join_ns: u64, max_interval_ns: u64) -> u64 {
+    let no_hole = max_interval_ns.saturating_mul(2);
+    join_ns.max(no_hole).saturating_add(no_hole)
+}
+
+/// Whether two of one series' tracks of one member with no epoch (the
+/// slices of a recording, as a source read alone gives them) overlap in
+/// time beyond sharing a row, among their rows at or before `until_ns`.
+fn overlapping_slices(tracks: &[Track], until_ns: u64) -> bool {
+    let mut spans: Vec<(usize, u64, u64)> = tracks
+        .iter()
+        .filter(|t| t.epoch.is_none())
+        .filter_map(|t| {
+            let k = t.ts.partition_point(|ts| *ts <= until_ns);
+            (k > 0).then(|| (t.member, t.ts[0], t.ts[k - 1]))
+        })
+        .collect();
+    spans.sort_unstable();
+    spans
+        .windows(2)
+        .any(|w| w[0].0 == w[1].0 && w[1].1 < w[0].2)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Comparisons of two label sets in [`counter_series`]' maps, and
+    /// spans tested by [`in_spans`], on this thread: the tests that guard
+    /// against a scan count its work rather than time it.
+    static LABEL_COMPARISONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static SPANS_TESTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A label set as a key of [`counter_series`]' maps, whose comparisons a
+/// test counts.
+struct LabelKey(Labels);
+
+impl std::hash::Hash for LabelKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+impl PartialEq for LabelKey {
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(test)]
+        LABEL_COMPARISONS.with(|n| n.set(n.get() + 1));
+        self.0 == other.0
+    }
+}
+
+impl Eq for LabelKey {}
+
+/// Whether span `s` ends before `t`, which a test counts.
+fn ends_before(s: &(u64, u64), t: u64) -> bool {
+    #[cfg(test)]
+    SPANS_TESTED.with(|n| n.set(n.get() + 1));
+    s.1 < t
+}
+
+/// Whether `t` is in one of `spans` (sorted, disjoint, both ends included).
+fn in_spans(spans: &[(u64, u64)], t: u64) -> bool {
+    let k = spans.partition_point(|s| ends_before(s, t));
+    spans.get(k).is_some_and(|s| s.0 <= t)
+}
+
+/// The union of two lists of sorted, disjoint spans, sorted and disjoint.
+fn union_spans(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() || j < b.len() {
+        let next = match (a.get(i), b.get(j)) {
+            (Some(x), Some(y)) if x.0 <= y.0 => {
+                i += 1;
+                *x
+            }
+            (Some(x), None) => {
+                i += 1;
+                *x
+            }
+            (_, Some(y)) => {
+                j += 1;
+                *y
+            }
+            (None, None) => unreachable!(),
+        };
+        match out.last_mut() {
+            Some(last) if next.0 <= last.1 => last.1 = last.1.max(next.1),
+            _ => out.push(next),
+        }
+    }
+    out
+}
+
+/// [`counter_series`] for one series' tracks, in rank order.
+fn take_series(tracks: &[Track], join_ns: u64) -> CounterSeries {
+    // The rows taken, as (time, track, row), and the runs of the tracks
+    // taken so far.
+    let mut taken: Vec<(u64, usize, usize)> = Vec::new();
+    let mut covered: Vec<(u64, u64)> = Vec::new();
+    for (k, track) in tracks.iter().enumerate() {
+        let before = taken.len();
+        taken.extend(
+            track
+                .ts
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| !in_spans(&covered, **t))
+                .map(|(i, t)| (*t, k, i)),
+        );
+        if before > 0 && taken.len() > before {
+            // Only rows outside the earlier runs were taken, so no two
+            // rows share a time.
+            taken.sort_unstable_by_key(|r| r.0);
+        }
+        covered = union_spans(&covered, &track.runs);
+    }
+    let mut out = CounterSeries {
+        ts: Vec::with_capacity(taken.len()),
+        raw: Vec::with_capacity(taken.len()),
+        joined: Vec::with_capacity(taken.len()),
+        hole: Vec::with_capacity(taken.len()),
+        cum: Vec::with_capacity(taken.len()),
+    };
+    let mut sum = 0.0;
+    for (n, &(t, k, i)) in taken.iter().enumerate() {
+        if let Some(&(a, j, p)) = n.checked_sub(1).map(|m| &taken[m]) {
+            let (from, to) = (&tracks[j], &tracks[k]);
+            // Two rows of one track taken one after the other are
+            // consecutive rows of it: a row of it between them would lie in
+            // an earlier track's run, whose first row is taken, or hidden by
+            // a still earlier one, down to the first track, whose rows are
+            // all taken.
+            let (no_hole, rise) = if j == k && from.no_hole(p) {
+                (true, super::rate::counter_increase(from.raw[p], to.raw[i]))
+            } else if let Some((tr, q, no_hole)) = spanning(tracks, (a, t), join_ns) {
+                // A member whose own rows span the seam gives the increase
+                // across it, so copies that disagree add nothing there.
+                let tr = &tracks[tr];
+                let inc = super::rate::counter_increase(tr.raw[q], tr.raw[q + 1]);
+                let span = (tr.ts[q + 1] - tr.ts[q]) as f64;
+                (no_hole, inc * (t - a) as f64 / span)
+            } else {
+                let no_hole = t - a <= from.no_hole_ns().max(to.no_hole_ns());
+                let rise = match (&from.epoch, &to.epoch) {
+                    _ if j == k => super::rate::counter_increase(from.raw[p], to.raw[i]),
+                    (Some(x), Some(y)) if x == y => forward(from.raw[p], to.raw[i]),
+                    (None, None) if from.member == to.member => {
+                        super::rate::counter_increase(from.raw[p], to.raw[i])
+                    }
+                    _ => 0.0,
+                };
+                (no_hole, rise)
+            };
+            let joined = no_hole || t - a <= join_ns;
+            out.joined.push(joined);
+            out.hole.push(!no_hole);
+            if joined {
+                sum += rise;
+            }
+        }
+        out.ts.push(t);
+        out.raw.push(tracks[k].raw[i].as_f64());
+        out.cum.push(sum);
+    }
+    out.joined.push(false);
+    out.hole.push(false);
+    out
+}
+
+/// Of all the tracks, the first in rank order whose own two consecutive
+/// rows either side of a seam from `a` to `t` (the first at or before `a`,
+/// the second at or after `t`) are no hole apart, else the first whose are
+/// no more than `join_ns` apart: the track, the first of the two rows, and
+/// whether they are no hole apart.
+fn spanning(tracks: &[Track], (a, t): (u64, u64), join_ns: u64) -> Option<(usize, usize, bool)> {
+    let mut joined = None;
+    for (tr, track) in tracks.iter().enumerate() {
+        let Some(q) = track.ts.partition_point(|r| *r <= a).checked_sub(1) else {
+            continue;
+        };
+        let Some(&next) = track.ts.get(q + 1) else {
+            continue;
+        };
+        if next < t {
+            continue;
+        }
+        if track.no_hole(q) {
+            return Some((tr, q, true));
+        }
+        if joined.is_none() && next - track.ts[q] <= join_ns {
+            joined = Some((tr, q, false));
+        }
+    }
+    joined
+}
+
+/// The forward difference from `p` to `c`, at least 0: exact between two
+/// integers.
+fn forward(p: CounterValue, c: CounterValue) -> f64 {
+    match (p, c) {
+        (CounterValue::Int(p), CounterValue::Int(c)) => c.saturating_sub(p) as f64,
+        (p, c) => (c.as_f64() - p.as_f64()).max(0.0),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3111,5 +3579,320 @@ mod tests {
         for g in 1..=10 {
             assert_eq!(track.latest(g * 60 * S), Some(g * 60 * S));
         }
+    }
+
+    /// A member of `counter_series` with one series, no labels, epoch
+    /// `epoch`, interval `interval_s` seconds, and rows at the seconds
+    /// `rows` with values `value(second)`.
+    fn rows_member(
+        epoch: Option<&str>,
+        interval_s: u64,
+        rows: impl IntoIterator<Item = u64>,
+        value: impl Fn(u64) -> u64,
+    ) -> CounterRows {
+        CounterRows {
+            epoch: epoch.map(str::to_string),
+            interval_ns: interval_s * S,
+            merge: true,
+            series: vec![(Labels::default(), None, samples(rows, value))],
+        }
+    }
+
+    fn samples(
+        rows: impl IntoIterator<Item = u64>,
+        value: impl Fn(u64) -> u64,
+    ) -> Vec<crate::types::CounterSample> {
+        rows.into_iter()
+            .map(|s| crate::types::CounterSample {
+                ts: s * S,
+                value: CounterValue::Int(value(s)),
+                window: None,
+            })
+            .collect()
+    }
+
+    /// The one series of `members`, joined within `join_s` seconds.
+    fn one(members: Vec<CounterRows>, join_s: u64) -> CounterSeries {
+        let mut all = counter_series(members, join_s * S, u64::MAX).unwrap();
+        assert_eq!(all.len(), 1);
+        all.remove(0).1
+    }
+
+    /// The increase so far from second `a` to second `b`.
+    fn rise(cs: &CounterSeries, a: u64, b: u64) -> f64 {
+        cs.increase_at(b * S) - cs.increase_at(a * S)
+    }
+
+    /// Two rows are no hole apart within twice the member's interval, and
+    /// joined within `join_ns` beyond that: a value between rows 2 s apart
+    /// at a 1 s interval is the row's, held; between rows 3 s apart it is
+    /// interpolated, and flagged so; rows further apart than `join_ns` give
+    /// none and add nothing.
+    #[test]
+    fn a_hole_is_twice_the_interval_and_a_gap_is_past_the_join() {
+        let rows = [0, 2, 5, 25];
+        let cs = one(vec![rows_member(Some("e"), 1, rows, |s| s * 1000)], 10);
+        assert_eq!(cs.raw_at(S), Some((0.0, false)));
+        assert_eq!(cs.raw_at(3 * S), Some((3000.0, true)));
+        assert_eq!(cs.raw_at(10 * S), None);
+        assert_eq!(rise(&cs, 0, 5), 5000.0);
+        assert_eq!(rise(&cs, 5, 25), 0.0);
+        assert_eq!(cs.increase_at(4 * S), 4000.0);
+    }
+
+    /// The decision about two rows reads nothing else: rows 300 s apart
+    /// after 1 s rows give no value between them whatever rows come before,
+    /// so a short read and a long one agree.
+    #[test]
+    fn a_pair_of_rare_rows_is_decided_by_themselves() {
+        let long = one(
+            vec![rows_member(
+                Some("e"),
+                1,
+                (0..=600).chain([900, 1200]),
+                |s| s,
+            )],
+            65,
+        );
+        let short = one(vec![rows_member(Some("e"), 1, [900, 1200], |s| s)], 65);
+        for t in [900, 1000, 1199, 1200] {
+            assert_eq!(long.raw_at(t * S), short.raw_at(t * S), "at {t}");
+        }
+        assert_eq!(long.raw_at(1000 * S), None);
+    }
+
+    /// A finer copy's run that holds a coarser copy's run is still the
+    /// finer copy's to its end: a third copy's rows inside it are not
+    /// taken, so its values, a billion ahead, are never read.
+    #[test]
+    fn a_run_inside_a_run_keeps_the_outer_one() {
+        let cs = one(
+            vec![
+                rows_member(Some("e"), 1, 0..=600, |s| s * 1000),
+                rows_member(Some("e"), 10, (100..=200).step_by(10), |s| s * 1000),
+                rows_member(Some("e"), 60, (0..=600).step_by(60), |s| {
+                    1_000_000_000 + s * 1000
+                }),
+            ],
+            65,
+        );
+        assert_eq!(cs.ts.len(), 601);
+        for t in 0..=600 {
+            assert_eq!(cs.raw_at(t * S), Some(((t * 1000) as f64, false)), "{t}");
+        }
+    }
+
+    /// A coarser copy's row at a finer copy's first row is not taken.
+    #[test]
+    fn a_row_at_a_runs_first_row_is_inside_it() {
+        let cs = one(
+            vec![
+                rows_member(Some("e"), 1, 100..=600, |s| s * 1000),
+                rows_member(Some("e"), 60, (0..=600).step_by(50), |s| {
+                    1_000_000_000 + s * 1000
+                }),
+            ],
+            65,
+        );
+        assert!(cs.ts.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(cs.raw_at(100 * S), Some((100_000.0, false)));
+        assert_eq!(cs.ts.len(), 2 + 501);
+    }
+
+    /// Where two coarser copies' rows span a finer copy's hole, the first
+    /// in rank gives the increase across it, pro-rated to the hole: 30 of
+    /// its 34 s at 1000/s, not the second copy's 2000/s.
+    #[test]
+    fn the_first_copy_in_rank_spanning_a_hole_gives_its_increase() {
+        let cs = one(
+            vec![
+                rows_member(Some("e"), 1, (0..=600).chain(630..=700), |s| s * 1000),
+                rows_member(Some("e"), 20, [598, 632], |s| s * 1000),
+                rows_member(Some("e"), 20, [599, 631], |s| s * 2000),
+            ],
+            65,
+        );
+        assert_eq!(rise(&cs, 600, 630), 30_000.0);
+        assert_eq!(rise(&cs, 0, 700), 700_000.0);
+    }
+
+    /// Where no copy's rows span a hand-over no hole apart, the first copy
+    /// whose rows span it within `join_ns` gives the increase, so a copy
+    /// that is a billion ahead adds nothing at the hand-over.
+    #[test]
+    fn a_hand_over_takes_a_joined_copys_increase() {
+        let cs = one(
+            vec![
+                rows_member(Some("e"), 1, 0..=600, |s| s * 1000),
+                rows_member(Some("e"), 1, 630..=700, |s| 1_000_000_000 + s * 1000),
+                rows_member(Some("e"), 1, [590, 640], |s| s * 1000),
+            ],
+            65,
+        );
+        assert_eq!(rise(&cs, 600, 630), 30_000.0);
+    }
+
+    /// A member's streams of one label set are one series: a reset where
+    /// its read is split in two adds the value after it, as within one
+    /// stream.
+    #[test]
+    fn a_members_streams_of_one_label_set_are_one_series() {
+        let split = CounterRows {
+            epoch: Some("e".to_string()),
+            interval_ns: S,
+            merge: true,
+            series: vec![
+                (Labels::default(), None, samples(0..=10, |s| 100 + s)),
+                (Labels::default(), None, samples(11..=20, |s| s)),
+            ],
+        };
+        let whole = rows_member(Some("e"), 1, 0..=20, |s| if s <= 10 { 100 + s } else { s });
+        assert_eq!(rise(&one(vec![split], 65), 0, 20), 30.0);
+        assert_eq!(rise(&one(vec![whole], 65), 0, 20), 30.0);
+    }
+
+    /// A member's streams of one label set (a counter in two tables of a
+    /// recording) are judged by the longest of the streams' intervals, not
+    /// the first's nor the member's: rows 1 s apart to 10 s, then one at
+    /// 300 s from a table of 300 s rows, are no hole apart.
+    #[test]
+    fn a_members_merged_streams_take_their_longest_interval() {
+        let member = CounterRows {
+            epoch: Some("e".to_string()),
+            interval_ns: S,
+            merge: true,
+            series: vec![
+                (Labels::default(), Some(S), samples(0..=10, |s| s)),
+                (Labels::default(), Some(300 * S), samples([300], |s| s)),
+            ],
+        };
+        let cs = one(vec![member], 65);
+        assert_eq!(cs.raw_at(100 * S), Some((10.0, false)));
+        assert_eq!(rise(&cs, 10, 300), 290.0);
+    }
+
+    /// Two series of one label set from one source with no epoch are
+    /// refused where they overlap in time among the rows up to the query's
+    /// end, and read as slices where they only share a row there or overlap
+    /// only past it.
+    #[test]
+    fn overlapping_slices_are_refused() {
+        let slices = |second_from: u64| CounterRows {
+            epoch: None,
+            interval_ns: S,
+            merge: false,
+            series: vec![
+                (Labels::default(), None, samples(0..=100, |s| s)),
+                (Labels::default(), None, samples(second_from..=200, |s| s)),
+            ],
+        };
+        assert!(counter_series(vec![slices(100)], 65 * S, u64::MAX).is_ok());
+        assert!(counter_series(vec![slices(101)], 65 * S, u64::MAX).is_ok());
+        assert_eq!(
+            counter_series(vec![slices(99)], 65 * S, u64::MAX).err(),
+            Some(CounterSeriesError::Overlap(Labels::default()))
+        );
+        // The second's first row is at 99 s: up to 99 s they share a row.
+        assert!(counter_series(vec![slices(99)], 65 * S, 99 * S).is_ok());
+        assert!(counter_series(vec![slices(99)], 65 * S, 98 * S).is_ok());
+        assert!(counter_series(vec![slices(99)], 65 * S, 100 * S).is_err());
+    }
+
+    /// The read reaches the join or twice the largest interval, whichever
+    /// is longer, and twice the interval more.
+    #[test]
+    fn the_reach_is_the_longest_joined_pair_and_the_rows_that_hide_one() {
+        assert_eq!(counter_reach(65 * S, S), 67 * S);
+        assert_eq!(counter_reach(65 * S, 60 * S), 240 * S);
+    }
+
+    /// Merging a member's streams of one label set is linear in series:
+    /// with 2,000 series, each read as two streams, the label sets are
+    /// compared a few times per stream, not once per stream and series
+    /// before it, as a scan of the label sets would (about 4,000,000).
+    #[test]
+    fn a_members_streams_are_merged_linear_in_series() {
+        let n = 2_000;
+        let series = (0..n)
+            .flat_map(|k| {
+                let labels = Labels::from(&[("cpu", k.to_string().as_str())][..]);
+                [
+                    (labels.clone(), None, samples(0..=2, |s| s)),
+                    (labels, None, samples(3..=5, |s| s)),
+                ]
+            })
+            .collect();
+        let member = CounterRows {
+            epoch: Some("e".to_string()),
+            interval_ns: S,
+            merge: true,
+            series,
+        };
+        LABEL_COMPARISONS.with(|c| c.set(0));
+        let all = counter_series(vec![member], 65 * S, u64::MAX).unwrap();
+        assert_eq!(all.len(), n);
+        let compared = LABEL_COMPARISONS.with(|c| c.get());
+        assert!(compared <= 8 * n as u64, "{compared} comparisons");
+    }
+
+    /// Taking a copy's rows outside another's runs is linear in rows when
+    /// the other copy has a hole every few rows: with 40,000 rows each, a
+    /// row tests a few dozen spans (a binary search of the runs), not every
+    /// run before it, as a scan would (about 100,000,000).
+    #[test]
+    fn copies_with_many_holes_are_taken_linear_in_rows() {
+        let n = 40_000u64;
+        // Rows 2 s apart with a 4 s step after every third, so each copy's
+        // runs are three rows long.
+        let holed = |offset: u64| {
+            (0..n)
+                .filter(|k| k % 4 != 3)
+                .map(move |k| k * 2 + offset)
+                .collect::<Vec<_>>()
+        };
+        let members = vec![
+            rows_member(Some("e"), 1, holed(0), |s| s * 1000),
+            rows_member(Some("e"), 1, holed(1), |s| s * 1000),
+        ];
+        SPANS_TESTED.with(|c| c.set(0));
+        let cs = one(members, 65);
+        assert!(cs.ts.len() as u64 >= n);
+        let tested = SPANS_TESTED.with(|c| c.get());
+        assert!(tested <= 40 * n, "{tested} spans tested");
+    }
+
+    /// Between rows of two copies that no copy's rows span, the larger of
+    /// their intervals decides a hole: a copy with 1 s rows to 600 s and one
+    /// with 10 s rows from 610 s are no hole apart (within twice 10 s), so a
+    /// value between them is the row's, held, and not interpolated.
+    #[test]
+    fn a_hand_over_takes_the_larger_interval() {
+        let cs = one(
+            vec![
+                rows_member(Some("e"), 1, 0..=600, |s| s * 1000),
+                rows_member(Some("e"), 10, (610..=700).step_by(10), |s| s * 1000),
+            ],
+            65,
+        );
+        assert_eq!(cs.raw_at(605 * S), Some((600_000.0, false)));
+        assert_eq!(rise(&cs, 600, 610), 10_000.0);
+    }
+
+    /// Where a finer copy has a hole (1 s rows, none from 101 s to 109 s)
+    /// and a coarser copy's own rows span it no hole apart (5 s rows), the
+    /// coarser copy's row at 105 s is taken and the values between rows are
+    /// the rows', held, not interpolated across a hole.
+    #[test]
+    fn a_copy_whose_rows_span_a_hole_leaves_no_hole() {
+        let cs = one(
+            vec![
+                rows_member(Some("e"), 1, (0..=100).chain(110..=200), |s| s * 1000),
+                rows_member(Some("e"), 5, (0..=200).step_by(5), |s| s * 1000),
+            ],
+            65,
+        );
+        assert_eq!(cs.raw_at(102 * S), Some((100_000.0, false)));
+        assert_eq!(cs.raw_at(107 * S), Some((105_000.0, false)));
+        assert_eq!(rise(&cs, 100, 110), 10_000.0);
     }
 }

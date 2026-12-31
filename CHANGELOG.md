@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### metriken-query (unreleased)
+
+- **Added:** `rate`, `irate`, `increase` and `deriv` of a subquery, as in
+  `rate(sum(c)[5m:15s])` and `deriv(avg(g)[10m:1m])`, which were refused
+  ("function rate does not take a subquery"). Inside the subquery of
+  `rate`, `irate` or `increase`, a bare counter reads each series' own
+  increase so far, so a sum of counters does not read a host leaving or
+  restarting as a counter reset. Two rows of such a counter are read
+  across when they are at most twice the counter's interval in their own
+  recording apart, or at most the range and a step apart, late rows
+  included; rows further apart than both give no point. Two files of one
+  label set from a reader with no producer epochs whose rows up to the
+  query's end overlap in time are refused: give each its own labels with
+  `ParquetBuilder::bytes_labeled`. A range of more than 100,000 steps is
+  refused, and these functions hold every counter row they read in memory
+  at once. Such a counter may be read only through `sum`, `+` (not below
+  `sum`, `label_replace` or `label_join`: add the sums instead, as in
+  `rate((sum(a) + sum(b))[5m:15s])`), `*` or `/` by a positive number,
+  `label_replace` and `label_join`; other uses (`avg`, `max`, `-`,
+  comparisons, `and`, `on`, a function of a subquery of it other than
+  `rate`, `irate` and `increase`, …) are refused, with an error that
+  suggests `sum(rate(c[1m]))` instead.
+
 ### metriken-query 0.54.1
 
 - **Fixed:** over a process group, a read within one interval after a
