@@ -80,31 +80,46 @@
 //!   with no reset handling. Inner points further apart than `r` (in whole
 //!   steps) end a series' data there: a point is held for less than a step
 //!   past it, then none until the next. Each series' next inner point is
-//!   looked for up to `r` past the query's end, so a point does not depend
-//!   on where the query starts or ends.
+//!   looked for up to `r` past the query's end, and a counter's rows are
+//!   read `r` and 24 of its intervals past either side of what is asked,
+//!   to decide whether two rows are a gap apart (below), so a point does
+//!   not depend on where the query starts or ends.
 //!
 //!   Inside the subquery of `rate`, `irate` or `increase`, a bare counter
 //!   selector reads each series' own increase so far: 0 before its first
 //!   row, rising by the counter's increase between rows (a decrease a
 //!   reset), flat after its last. A sum of counters therefore never drops
 //!   when a host leaves, restarts or loses a series, as it would read the
-//!   raw values as a reset. Across a producer restart the increase so far
-//!   rises by nothing; copies of one process (one process group) count
-//!   once; a gap in a series' rows no longer than `r` (in whole steps) adds
-//!   the counter's increase across it, interpolated across the gap, and a
-//!   longer gap adds nothing. Where the inner expression has a point is
-//!   where it has one over the counters' raw values (of a process group,
-//!   those of the finest copy with rows around each time, so a series runs
-//!   on where one copy stops and another goes on). Such a counter may be
-//!   read only through `sum` (with `by` or `without`), `+` between two such
-//!   expressions with no matching modifier, `*` or `/` by a positive
-//!   number, `label_replace`, `label_join` and parentheses; any other use
-//!   of it (`avg`, `max`, `-`, comparisons, `and`, `on`, a `*_over_time` of
-//!   a subquery of it, …) is refused, as is `offset` or `@` on it: take
-//!   `rate` of the counter first, as in `sum(rate(c[1m]))`. An inner
-//!   expression that reads no bare counter (a gauge, `sum(rate(c[1m]))`, a
-//!   nested subquery) is read as it is. `deriv` reads a bare counter's raw
-//!   values. The points carry no band and no metric name.
+//!   raw values as a reset. Two consecutive rows are a gap apart only when
+//!   they are further apart than `r` (in whole steps) and a hole apart: more
+//!   than twice the larger of the median of the eight gaps before and of
+//!   the eight after, as the selector finds a hole. So rows a normal step
+//!   apart, late ones included, are no gap however short `r` is, and a
+//!   counter whose rows are further apart than `r` is read across them.
+//!   Between rows no gap apart the counter has points, and the increase so
+//!   far rises by its increase, interpolated; across a gap it has none and
+//!   rises by nothing. Across a producer restart it rises by nothing. Copies
+//!   of one process (one process group) count once: each copy's rows are
+//!   taken outside the runs without a hole of finer copies, a copy whose
+//!   rows span a hand-over gives the increase across it, and a hand-over no
+//!   copy spans adds the forward difference of the two copies' values (at
+//!   least 0) between copies of one producer epoch, and nothing otherwise.
+//!   Where the inner expression has a point is where it has one over the
+//!   counters' raw values, read from those rows. Such a counter may be read
+//!   only through `sum` (with `by` or `without`), `+` between two such
+//!   expressions with no matching modifier and no `sum`, `label_replace` or
+//!   `label_join` above it (whose series might not all have the points the
+//!   sum has), `*` or `/` by a positive number, `label_replace`,
+//!   `label_join` and parentheses; any other use of it (`avg`, `max`, `-`,
+//!   comparisons, `and`, `on`, a function of a subquery of it other than
+//!   `rate`, `irate` and `increase`, …) is refused, as is `offset` or `@` on
+//!   it: take `rate` of the counter first, as in `sum(rate(c[1m]))`. An
+//!   inner expression that reads no bare counter (a gauge,
+//!   `sum(rate(c[1m]))`, a nested `rate` of a subquery) is read as it is.
+//!   `deriv` reads a bare counter's raw values, on the same points. An
+//!   infinite value gives no point. A conflict between copies is reported
+//!   from the rows read up to the query's end, as for a selector. The
+//!   points carry no band and no metric name.
 //! * An unstrided histogram function (`histogram_quantile(q, h)`,
 //!   `histogram_quantiles([..], h)`, `histogram_count(h)`, `histogram_sum(h)`,
 //!   `histogram_mean(h)`, `histogram_irate(h)`, and `histogram_heatmap(h)`,

@@ -1029,8 +1029,7 @@ const RESTART_SPECS: [&str; 4] = ["1m:5s", "1m:7s", "90s:20s", "1m:25s"];
 /// Across a producer restart, at a multiple of the step and of a counter
 /// whose rate varies, a point of `rate`, `increase` or `irate` of a
 /// subquery (and of `rate` of a nested subquery) does not depend on where
-/// the query starts or ends: the part before the restart answers for less
-/// than a step past its last inner point, as at the end of any data.
+/// the query starts or ends.
 #[test]
 fn a_restart_inside_a_subquery_leaves_a_point_where_it_was() {
     let dir = tempfile::tempdir().unwrap();
@@ -1049,9 +1048,9 @@ fn a_restart_inside_a_subquery_leaves_a_point_where_it_was() {
     assert_start_and_end_independent(&reader, "rate(rate(cpu_cycles[1m])[1m:5s])", &[restart]);
 }
 
-/// An epoch whose first row comes after its `from_ts`: the inner points
-/// between them read the epoch before, so they are the old part's, not the
-/// new one's, and no reset is read where the new part starts. `rate` and
+/// An epoch whose first row comes after its `from_ts`: the counter's
+/// increase so far rises by nothing from the old epoch's last row to the
+/// new one's first, so no reset is read there. `rate` and
 /// `irate` stay within the counter's rate (at most 1.6e6/s) and `increase`
 /// within that times the range, with the first row 3 s and 12 s late,
 /// whatever the step.
@@ -1091,13 +1090,13 @@ fn a_late_first_row_after_a_restart_is_no_reset() {
 
 /// A source holding two series of the counter, one of which (`cpu="1"`)
 /// has its first row after a restart 3 s or 12 s after the other's: each
-/// series is split at its own first row in the epoch, so the inner points
-/// of `cpu="1"` between the two read the epoch before and are the old
-/// part's, and no reset is read where its new part starts. `rate` and
+/// series' increase so far rises by nothing from its last row in the old
+/// epoch to its own first row in the new one, so no reset is read there.
+/// `rate` and
 /// `irate` stay within the counter's rate (at most 1.6e6/s) and `increase`
 /// within that times the range, for both series, whatever the step.
 #[test]
-fn each_series_of_a_source_is_split_at_its_own_first_row() {
+fn a_series_with_a_late_first_row_after_a_restart_reads_no_reset() {
     let dir = tempfile::tempdir().unwrap();
     let restart = at(10, 5, 0);
     for late in [3, 12] {
@@ -1193,14 +1192,14 @@ fn a_restart_in_one_source_leaves_anothers_series_alone() {
 }
 
 /// One source restarting (host a, 10:05) and two running on (b and c),
-/// with the inner expression rewriting labels: a series of `rate`,
-/// `increase` or `irate` of a subquery is split at the restarts of the
-/// sources whose series feed it, whatever its labels. `host="h-a"`, which
-/// `label_replace` renamed from a, is split at a's restart, as `host="a"`
-/// is with a alone in the archive; and the `k="b"` of `sum by (k)` over a
-/// label `label_replace` adds is not split there, as with b and c alone.
+/// with the inner expression rewriting labels: a restart adds nothing to
+/// a series of `rate`, `increase` or `irate` of a subquery whatever its
+/// labels. `host="h-a"`, which `label_replace` renamed from a, reads a's
+/// restart as `host="a"` does with a alone in the archive; and the `k="b"`
+/// of `sum by (k)` over a label `label_replace` adds is what it is with b
+/// and c alone.
 #[test]
-fn a_restart_splits_the_series_its_source_feeds_whatever_their_labels() {
+fn a_restart_adds_nothing_to_the_series_its_source_feeds_whatever_their_labels() {
     let dir = tempfile::tempdir().unwrap();
     let restart = at(10, 5, 0);
     let a = || varying_spec("a", 0.0, &[restart], None);
@@ -1259,11 +1258,11 @@ fn joined() -> Joined {
 
 const JOINED_WINDOW: (u64, u64, f64) = (at(10, 2, 0), at(10, 9, 0), 1.0);
 
-/// A series a binary operation joins from two sources' sums is split at
-/// the restart of either (host a, 10:05): `sum(a) + sum(b)` is
+/// A restart of either source (host a, 10:05) adds nothing to a series a
+/// binary operation joins from two sources' sums: `sum(a) + sum(b)` is
 /// `sum(cpu_cycles{host=~"a|b"})`, which takes the same values.
 #[test]
-fn a_restart_splits_a_sum_of_two_sources_sums() {
+fn a_restart_adds_nothing_to_a_sum_of_two_sources_sums() {
     let j = joined();
     for spec in RESTART_SPECS {
         for f in ["rate", "increase", "irate"] {
@@ -1284,7 +1283,7 @@ fn a_restart_splits_a_sum_of_two_sources_sums() {
     }
 }
 
-/// A source whose new epoch holds no series of the counter still splits
+/// A source whose new epoch holds no series of the counter adds nothing to
 /// the series it fed before: a's `cpu_cycles{cpu="1"}` (restarting at
 /// 10:05) runs only before the restart, and b's runs on, so
 /// `sum(cpu_cycles{cpu="1"})` drops by a's count there. Whether a holds
@@ -1292,7 +1291,7 @@ fn a_restart_splits_a_sum_of_two_sources_sums() {
 /// `increase` and `irate` of the subquery give the same points, with no
 /// spike: never above 4e6 a second (b's rate is at most 1.6e6).
 #[test]
-fn a_restart_with_no_series_after_it_splits_what_it_fed() {
+fn a_restart_with_no_series_after_it_adds_nothing_to_what_it_fed() {
     let dir = tempfile::tempdir().unwrap();
     let restart = at(10, 5, 0);
     let epochs = [("e1", at(10, 0, 0)), ("e2", restart)];
@@ -1541,14 +1540,14 @@ fn peak(series: &BTreeMap<Labels, Vec<(f64, f64)>>) -> (f64, f64) {
 
 /// A restart whose new epoch's first row comes 12 s after the old epoch's
 /// last (no rows between, longer than the 5 s hold): `sum(cpu_cycles)` of
-/// hosts a and b drops where a's rows stop, and that drop is no reset. The
-/// series `sum` gives is split where a's rows stop as well as at its new
-/// epoch's first row, so `rate`, `increase` and `irate` of the subquery
+/// hosts a and b drops where a's rows stop, and that drop is no reset: a's
+/// increase so far stays flat from its last row to its new epoch's first,
+/// so `rate`, `increase` and `irate` of the subquery
 /// stay within the sum's rate (at most 3.2e6/s; `increase` that times the
 /// range), and instants and short ranges give the range's points, as they
 /// do for two shapes with a subquery nested inside.
 #[test]
-fn a_restart_with_downtime_is_split_where_the_rows_stop() {
+fn a_restart_with_downtime_reads_no_reset_where_the_rows_stop() {
     let dir = tempfile::tempdir().unwrap();
     let restart = at(10, 5, 0);
     let span = (at(10, 0, 0), at(10, 10, 0));
@@ -1743,7 +1742,7 @@ fn an_epoch_with_no_counter_row_keeps_the_points_that_read_the_one_before() {
 /// `sum(cpu_cycles)[1m:5s]` stay within the sum's rate and instants and
 /// short ranges give the range's points.
 #[test]
-fn a_source_that_leaves_is_split_where_its_rows_stop() {
+fn a_source_that_leaves_reads_no_reset() {
     let dir = tempfile::tempdir().unwrap();
     let r = at(10, 5, 0);
     let whole = (at(10, 0, 0), at(10, 10, 0));
@@ -1779,7 +1778,7 @@ fn a_source_that_leaves_is_split_where_its_rows_stop() {
 /// `increase` and `irate` of `sum(cpu_cycles)[1m:5s]` stay within the sum's
 /// rate and instants and short ranges give the range's points.
 #[test]
-fn a_source_that_joins_is_split_at_its_first_row() {
+fn a_source_that_joins_adds_nothing_at_its_first_row() {
     let dir = tempfile::tempdir().unwrap();
     let r = at(10, 5, 0);
     let whole = (at(10, 0, 0), at(10, 10, 0));
@@ -1809,15 +1808,12 @@ fn a_source_that_joins_is_split_at_its_first_row() {
     }
 }
 
-/// Two restarts of one source 210 s apart (10:03:30 and 10:07:00), further
-/// than two edge windows and a lookback (each window 1 m either side of
-/// its edge, the lookback 1 m), so each is evaluated over a window of its
-/// own: each splits the series its source feeds, so `rate`, `increase` and
-/// `irate` of `cpu_cycles[1m:5s]` (found by evaluating the source's group
-/// alone) and of `sum(cpu_cycles)[1m:5s]` (found by leaving the group out)
-/// stay within the counters' rate.
+/// Two restarts of one source 210 s apart (10:03:30 and 10:07:00): each
+/// adds nothing to the series its source feeds, so `rate`, `increase` and
+/// `irate` of `cpu_cycles[1m:5s]` and of `sum(cpu_cycles)[1m:5s]` stay
+/// within the counters' rate.
 #[test]
-fn two_restarts_far_apart_each_split_what_they_feed() {
+fn two_restarts_far_apart_each_add_nothing_to_what_they_feed() {
     let dir = tempfile::tempdir().unwrap();
     let whole = (at(10, 0, 0), at(10, 10, 0));
     let reader = archive(
@@ -2112,7 +2108,7 @@ fn a_late_series_first_row_does_not_depend_on_the_query_end() {
 /// `cpu_cycles[1m:5s]` over ranges starting from 55 s to 75 s after the
 /// restart give the 7-minute range's points.
 #[test]
-fn a_late_series_is_split_in_a_query_starting_at_the_restart() {
+fn a_late_series_after_a_restart_gives_the_same_points_in_a_query_starting_there() {
     let dir = tempfile::tempdir().unwrap();
     let restart = at(10, 5, 0);
     let late = 8;
@@ -2189,10 +2185,9 @@ fn a_late_series_is_split_in_a_query_starting_at_the_restart() {
 /// 40 sources restarting 3 s apart from 10:04: `rate`, `increase` and
 /// `irate` of `cpu_cycles[1m:5s]` and `rate` of `sum by (zone)
 /// (cpu_cycles)[1m:5s]` give the 7-minute range's points as instants every
-/// 5 s and as 30 s ranges: no bound on the work of finding what each
-/// restart feeds makes a short query split differently.
+/// 5 s and as 30 s ranges.
 #[test]
-fn many_restarts_split_the_same_whatever_the_query_length() {
+fn many_restarts_give_the_same_points_whatever_the_query_length() {
     let dir = tempfile::tempdir().unwrap();
     let whole = (at(10, 0, 0), at(10, 10, 0));
     const HOSTS: [&str; 40] = [
@@ -2242,8 +2237,7 @@ fn many_restarts_split_the_same_whatever_the_query_length() {
 /// part: inside the subquery the counter reads its own increase so far,
 /// which rises by nothing across the restart. On the restart fixture
 /// (1000/s, restarting at 10:05), at 10:05:05 `increase(cpu_cycles[1m:5s])`
-/// is 59000, as `increase(cpu_cycles[1m])` and `[1m:1s]` are. (Counting
-/// each epoch's inner points apart, an earlier design gave 55000.)
+/// is 59000, as `increase(cpu_cycles[1m])` and `[1m:1s]` are.
 #[test]
 fn increase_of_a_subquery_after_a_restart_counts_from_inner_point_to_inner_point() {
     let dir = tempfile::tempdir().unwrap();
@@ -5206,13 +5200,8 @@ fn instants_equal_the_range_just_before_a_restart_or_a_leave() {
 }
 
 /// Eight hosts restarting 2 s apart from 10:04:50, each with its rows
-/// stopped for 12 s, beside host b. The per-series path adds a sum's
-/// terms in another order than an instant query, so the inner expression
-/// evaluated with and without a restarting host can differ in the last
-/// bits in one query and not in the other; values within 1024 units in the
-/// last place are taken as one, so each stop is split at the same inner
-/// point in both and instants give the 10:02 to 10:09 range's points on
-/// either path.
+/// stopped for 12 s, beside host b: instants give the 10:02 to 10:09
+/// range's points on the batched and the per-series path.
 #[test]
 fn restarts_two_seconds_apart_give_the_ranges_points() {
     let dir = tempfile::tempdir().unwrap();

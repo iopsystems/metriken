@@ -3177,15 +3177,13 @@ fn query_span(
 ///
 /// Only the query's points from `from` to `to` (both included) are given.
 ///
-/// With `hold_end` (the series' data ends at its last inner point, or a
-/// source's rows start or stop after it), a point after the last inner point and
-/// before `hold_end` holds the value at it, the rate over
-/// `[last − range, last]`; from `hold_end` there is none. That is a step
-/// past the last inner point, or where the part after the edge takes over
-/// ([`epoch_switch`]) if that is sooner.
-/// Without `hold_end`, the last point is the series' first inner point past the
-/// grid's end; the right edge reads it and no query point is after it. This
-/// only skips computing the held value. The selector's producer's own hold
+/// With `hold_end` (the series' data ends at its last inner point), a
+/// point after the last inner point and before `hold_end`, a step past it,
+/// holds the value at it, the rate over `[last − range, last]`; from
+/// `hold_end` there is none. Without `hold_end`, the last point is the
+/// series' first inner point past the grid's end; the right edge reads it
+/// and no query point is after it. This only skips computing the held
+/// value. The selector's producer's own hold
 /// past the last sample depends on the query's end, so it is not used.
 ///
 /// A point is interpolated where an inner point its value reads is: one in
