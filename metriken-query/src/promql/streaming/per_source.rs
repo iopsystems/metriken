@@ -2221,18 +2221,19 @@ pub(crate) fn counter_series(
     until_ns: u64,
 ) -> Result<Vec<(Labels, CounterSeries)>, CounterSeriesError> {
     let mut order: Vec<Labels> = Vec::new();
-    let mut tracks: HashMap<Labels, Vec<Track>> = HashMap::new();
+    let mut tracks: HashMap<LabelKey, Vec<Track>> = HashMap::new();
     for (k, m) in members.into_iter().enumerate() {
         let mut add = |labels: Labels, iv: Option<u64>, samples: Vec<(u64, CounterValue)>| {
             let track = Track::new((m.epoch.clone(), k, iv.unwrap_or(m.interval_ns)), samples);
             if track.ts.is_empty() {
                 return;
             }
-            match tracks.get_mut(&labels) {
+            let key = LabelKey(labels);
+            match tracks.get_mut(&key) {
                 Some(v) => v.push(track),
                 None => {
-                    order.push(labels.clone());
-                    tracks.insert(labels, vec![track]);
+                    order.push(key.0.clone());
+                    tracks.insert(key, vec![track]);
                 }
             }
         };
@@ -2240,13 +2241,14 @@ pub(crate) fn counter_series(
         if m.merge {
             // A member's streams of one label set are one series' rows.
             let mut by: Vec<(Labels, Vec<(u64, CounterValue)>)> = Vec::new();
-            let mut index: HashMap<Labels, usize> = HashMap::new();
+            let mut index: HashMap<LabelKey, usize> = HashMap::new();
             for (labels, _, s) in m.series {
-                match index.get(&labels) {
+                let key = LabelKey(labels);
+                match index.get(&key) {
                     Some(&n) => by[n].1.extend(samples(s)),
                     None => {
-                        index.insert(labels.clone(), by.len());
-                        by.push((labels, samples(s).collect()));
+                        by.push((key.0.clone(), samples(s).collect()));
+                        index.insert(key, by.len() - 1);
                     }
                 }
             }
@@ -2263,7 +2265,9 @@ pub(crate) fn counter_series(
     order
         .into_iter()
         .map(|labels| {
-            let tracks = tracks.remove(&labels).expect("listed");
+            let key = LabelKey(labels);
+            let tracks = tracks.remove(&key).expect("listed");
+            let labels = key.0;
             if overlapping_slices(&tracks, until_ns) {
                 return Err(CounterSeriesError::Overlap(labels));
             }
@@ -2301,9 +2305,40 @@ fn overlapping_slices(tracks: &[Track], until_ns: u64) -> bool {
         .any(|w| w[0].0 == w[1].0 && w[1].1 < w[0].2)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Comparisons of two label sets in [`counter_series`]' maps, and
+    /// spans tested by [`in_spans`], on this thread: the tests that guard
+    /// against a scan count its work rather than time it.
+    static LABEL_COMPARISONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static SPANS_TESTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A label set as a key of [`counter_series`]' maps, whose comparisons a
+/// test counts.
+#[derive(Hash)]
+struct LabelKey(Labels);
+
+impl PartialEq for LabelKey {
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(test)]
+        LABEL_COMPARISONS.with(|n| n.set(n.get() + 1));
+        self.0 == other.0
+    }
+}
+
+impl Eq for LabelKey {}
+
+/// Whether span `s` ends before `t`, which a test counts.
+fn ends_before(s: &(u64, u64), t: u64) -> bool {
+    #[cfg(test)]
+    SPANS_TESTED.with(|n| n.set(n.get() + 1));
+    s.1 < t
+}
+
 /// Whether `t` is in one of `spans` (sorted, disjoint, both ends included).
 fn in_spans(spans: &[(u64, u64)], t: u64) -> bool {
-    let k = spans.partition_point(|s| s.1 < t);
+    let k = spans.partition_point(|s| ends_before(s, t));
     spans.get(k).is_some_and(|s| s.0 <= t)
 }
 
@@ -3737,87 +3772,58 @@ mod tests {
     }
 
     /// Merging a member's streams of one label set is linear in series:
-    /// eight times the series, each read as two streams, take well under
-    /// the sixty-four times a scan of the label sets per stream would.
+    /// with 2,000 series, each read as two streams, the label sets are
+    /// compared a few times per stream, not once per stream and series
+    /// before it, as a scan of the label sets would (about 4,000,000).
     #[test]
-    fn a_members_streams_are_merged_in_time_linear_in_series() {
-        let member = |n: usize| {
-            let series = (0..n)
-                .flat_map(|k| {
-                    let labels = Labels::from(&[("cpu", k.to_string().as_str())][..]);
-                    [
-                        (labels.clone(), None, samples(0..=2, |s| s)),
-                        (labels, None, samples(3..=5, |s| s)),
-                    ]
-                })
-                .collect();
-            CounterRows {
-                epoch: Some("e".to_string()),
-                interval_ns: S,
-                merge: true,
-                series,
-            }
+    fn a_members_streams_are_merged_linear_in_series() {
+        let n = 2_000;
+        let series = (0..n)
+            .flat_map(|k| {
+                let labels = Labels::from(&[("cpu", k.to_string().as_str())][..]);
+                [
+                    (labels.clone(), None, samples(0..=2, |s| s)),
+                    (labels, None, samples(3..=5, |s| s)),
+                ]
+            })
+            .collect();
+        let member = CounterRows {
+            epoch: Some("e".to_string()),
+            interval_ns: S,
+            merge: true,
+            series,
         };
-        let time = |n: usize| {
-            let m = member(n);
-            let started = std::time::Instant::now();
-            let all = counter_series(vec![m], 65 * S, u64::MAX).unwrap();
-            let took = started.elapsed();
-            assert_eq!(all.len(), n);
-            took
-        };
-        let (small, large) = best_of_five_interleaved(|| time(1_000), || time(8_000));
-        assert!(
-            large < small * 24,
-            "eight times the series took {large:?} against {small:?}"
-        );
+        LABEL_COMPARISONS.with(|c| c.set(0));
+        let all = counter_series(vec![member], 65 * S, u64::MAX).unwrap();
+        assert_eq!(all.len(), n);
+        let compared = LABEL_COMPARISONS.with(|c| c.get());
+        assert!(compared <= 8 * n as u64, "{compared} comparisons");
     }
 
     /// Taking a copy's rows outside another's runs is linear in rows when
-    /// the other copy has a hole every few rows: eight times the rows take
-    /// well under the sixty-four times a scan of the runs per row would.
+    /// the other copy has a hole every few rows: with 40,000 rows each, a
+    /// row tests a few dozen spans (a binary search of the runs), not every
+    /// run before it, as a scan would (about 100,000,000).
     #[test]
-    fn copies_with_many_holes_are_taken_in_time_linear_in_rows() {
-        let copies = |n: u64| {
-            // Rows every second with a 5 s hole after every fourth.
-            let holed = |offset: u64| {
-                (0..n)
-                    .filter(|k| k % 4 != 3)
-                    .map(move |k| k * 2 + offset)
-                    .collect::<Vec<_>>()
-            };
-            vec![
-                rows_member(Some("e"), 1, holed(0), |s| s * 1000),
-                rows_member(Some("e"), 1, holed(1), |s| s * 1000),
-            ]
+    fn copies_with_many_holes_are_taken_linear_in_rows() {
+        let n = 40_000u64;
+        // Rows 2 s apart with a 4 s step after every third, so each copy's
+        // runs are three rows long.
+        let holed = |offset: u64| {
+            (0..n)
+                .filter(|k| k % 4 != 3)
+                .map(move |k| k * 2 + offset)
+                .collect::<Vec<_>>()
         };
-        let time = |n: u64| {
-            let members = copies(n);
-            let started = std::time::Instant::now();
-            let cs = one(members, 65);
-            let took = started.elapsed();
-            assert!(cs.ts.len() as u64 >= n);
-            took
-        };
-        let (small, large) = best_of_five_interleaved(|| time(10_000), || time(80_000));
-        assert!(
-            large < small * 24,
-            "eight times the rows took {large:?} against {small:?}"
-        );
-    }
-
-    /// The shortest of five runs of `small` and of `large`, run in turn, so
-    /// that a busy machine slows both alike.
-    fn best_of_five_interleaved(
-        small: impl Fn() -> std::time::Duration,
-        large: impl Fn() -> std::time::Duration,
-    ) -> (std::time::Duration, std::time::Duration) {
-        let mut best = (std::time::Duration::MAX, std::time::Duration::MAX);
-        for _ in 0..5 {
-            best.0 = best.0.min(small());
-            best.1 = best.1.min(large());
-        }
-        best
+        let members = vec![
+            rows_member(Some("e"), 1, holed(0), |s| s * 1000),
+            rows_member(Some("e"), 1, holed(1), |s| s * 1000),
+        ];
+        SPANS_TESTED.with(|c| c.set(0));
+        let cs = one(members, 65);
+        assert!(cs.ts.len() as u64 >= n);
+        let tested = SPANS_TESTED.with(|c| c.get());
+        assert!(tested <= 40 * n, "{tested} spans tested");
     }
 
     /// Between rows of two copies that no copy's rows span, the larger of
