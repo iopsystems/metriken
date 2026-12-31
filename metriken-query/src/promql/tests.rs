@@ -12012,6 +12012,46 @@ fn adjusted_values_are_read_over_the_look_ahead() {
     }
 }
 
+/// `rate` and `increase` of a subquery read the inner point at the first
+/// multiple of the step at or after the query's end, which the last
+/// window's right edge interpolates to; an end on a multiple is that
+/// point, not rounded up a step by the microsecond of slack the end
+/// carries. Hosts b and c, which `label_replace` gives one label set, both
+/// have rows from 590 s: at 585 s the query runs, as `deriv` does, and at
+/// 586 s it reads the inner point at 590 s and fails.
+#[test]
+fn an_end_on_the_inner_grid_is_not_rounded_up_a_step() {
+    let mut source = Memory::new(1000);
+    for (host, from, to) in [("b", 1u64, 610u64), ("c", 590, 900)] {
+        let secs: Vec<u64> = (from..=to).collect();
+        source.add_counter(
+            "c",
+            Counter {
+                labels: make_labels(&[("host", host)]),
+                timestamps: secs.iter().map(|s| s * 1_000_000_000).collect(),
+                values: secs.iter().map(|s| s * 1000).collect(),
+                windows: None,
+            },
+        );
+    }
+    let engine = QueryEngine::new(Arc::new(source));
+    let inner = r#"label_replace(c, "host", "z", "host", ".*")"#;
+    for f in ["rate", "increase", "deriv"] {
+        let q = format!("{f}({inner}[1m:5s])");
+        engine
+            .query(&q, Some(585.0))
+            .unwrap_or_else(|e| panic!("{q} at 585: {e}"));
+        engine
+            .query_range(&q, 500.0, 585.0, 5.0)
+            .unwrap_or_else(|e| panic!("{q} to 585: {e}"));
+    }
+    for f in ["rate", "increase"] {
+        let q = format!("{f}({inner}[1m:5s])");
+        let err = engine.query(&q, Some(586.0)).expect_err(&q).to_string();
+        assert!(err.contains("same labelset"), "{q} at 586: {err}");
+    }
+}
+
 /// A counter with a row every 60 s, each a few milliseconds later than the
 /// last, in a source whose interval is 1 s: under `[1m:5s]` consecutive
 /// rows are a hole apart but within the range and one step, so they are
