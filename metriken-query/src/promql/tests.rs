@@ -11621,6 +11621,39 @@ fn a_subquery_refuses_a_sum_of_two_counters_below_a_merge() {
     }
 }
 
+/// Two series that `label_replace` gives one label set inside the
+/// subquery of `rate`, one of them with no rows near the query (`c{i="a"}`
+/// to 1020 s, `c{i="b"}` from 1100 s, both at 10 a second), are added: the
+/// one with no points there is flat in the increase so far, and the rate is
+/// b's 10 at every point. And a factor that overflows the increase so far
+/// to infinity gives no point, not NaN.
+#[test]
+fn a_subquery_adds_the_series_label_replace_merges() {
+    let mut source = Memory::new(1000);
+    for (i, from, to) in [("b", 1100u64, 1200u64), ("a", 1000, 1020)] {
+        let secs: Vec<u64> = (from..=to).collect();
+        source.add_counter(
+            "c",
+            Counter {
+                labels: make_labels(&[("i", i)]),
+                timestamps: secs.iter().map(|s| s * 1_000_000_000).collect(),
+                values: secs.iter().map(|s| 5000 + (s - from) * 10).collect(),
+                windows: None,
+            },
+        );
+    }
+    let engine = QueryEngine::new(Arc::new(source));
+    let q = "rate(label_replace(c, \"i\", \"all\", \"\", \"\")[1m:5s])";
+    let points = range_values(&engine, q, 1180.0, 1200.0, 5.0);
+    assert_eq!(points.len(), 1, "{points:?}");
+    assert_eq!(points[0].len(), 5, "{points:?}");
+    for (t, v) in &points[0] {
+        assert!((v - 10.0).abs() < 1e-9, "{q} at {t}: {v}");
+    }
+    let huge = range_values(&engine, "rate(sum(c * 1e308)[1m:5s])", 1180.0, 1200.0, 5.0);
+    assert!(huge.iter().flatten().all(|p| p.1.is_finite()), "{huge:?}");
+}
+
 /// A sum of counters inside the subquery of `rate` does not drop when one
 /// of them stops: the counter reads its own increase so far, which stays
 /// flat after its last sample. `c{i="a"}` stops at 1100 s; `rate(sum(c)

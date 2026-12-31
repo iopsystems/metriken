@@ -5922,3 +5922,43 @@ fn copies_of_a_long_recording_are_read_in_time_linear_in_rows() {
         assert!(took < Duration::from_secs(1), "{query}: {took:?}");
     }
 }
+
+/// A conflict between two copies of one process (one row of a counter with
+/// different values in each) is reported by the subqueries of `rate`,
+/// `increase`, `irate` and `deriv` over the counter as by
+/// `sum(rate(cpu_cycles[3s]))`: one notice, at the row, from the rows the
+/// raw evaluation reads up to the query's end. A query ending before the
+/// row gives none, though the subquery reads past its end.
+#[test]
+fn a_subquery_of_a_counter_reports_a_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let edited = conflict_archive(dir.path(), "edited.dendro", cycles_edited);
+    let (s, e) = (at(10, 0, 30) as f64 / 1e9, at(10, 3, 0) as f64 / 1e9);
+    let notices = |query: &str, end: f64| {
+        let r = edited
+            .query_range(query, s, end, 1.0)
+            .unwrap_or_else(|e| panic!("{query}: {e}"));
+        r.notices()
+            .iter()
+            .map(|n| match n {
+                metriken_query::Notice::Conflict { first, count, .. } => (*first, *count),
+                other => panic!("{query}: {other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    let want = notices("sum(rate(cpu_cycles[3s]))", e);
+    assert_eq!(want, vec![(at(10, 1, 30) as f64 / 1e9, 1)]);
+    for query in [
+        "rate(sum(cpu_cycles)[1m:5s])",
+        "increase(cpu_cycles[1m:5s])",
+        "irate(sum(cpu_cycles)[1m:5s])",
+        "deriv(cpu_cycles[1m:5s])",
+    ] {
+        assert_eq!(notices(query, e), want, "{query}");
+        assert_eq!(
+            notices(query, at(10, 1, 20) as f64 / 1e9),
+            vec![],
+            "{query}"
+        );
+    }
+}

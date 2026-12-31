@@ -5416,3 +5416,39 @@ mod depth_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod adjust_tests {
+    use super::adjust;
+    use crate::labels::Labels;
+
+    /// A value of the increase so far below the one before it (the
+    /// rounding of a float sum) is raised to it, so a function of the
+    /// subquery does not read it as a reset; an infinite one gives no
+    /// point; a point is interpolated where either evaluation's is.
+    #[test]
+    fn adjust_raises_a_value_below_the_one_before() {
+        let labels = Labels::default();
+        let ts = vec![0, 5, 10, 15, 20];
+        let mut series = vec![(
+            labels.clone(),
+            ts.clone(),
+            vec![0.0; 5],
+            vec![false, true, false, false, false],
+        )];
+        let mut next = vec![Some((25, 0.0, false))];
+        let below = 1e17_f64.next_down();
+        let values = vec![(
+            labels,
+            vec![0, 5, 10, 15, 20, 25],
+            vec![1e17, below, 1e17 + 16.0, f64::INFINITY, 1e17 + 32.0, 1e17],
+            vec![false, false, true, false, false, false],
+        )];
+        adjust(&mut series, &mut next, values);
+        let (_, ts, vs, fs) = &series[0];
+        assert_eq!(ts, &vec![0, 5, 10, 20]);
+        assert_eq!(vs, &vec![1e17, 1e17, 1e17 + 16.0, 1e17 + 32.0]);
+        assert_eq!(fs, &vec![false, true, true, false]);
+        assert_eq!(next[0], Some((25, 1e17 + 32.0, false)));
+    }
+}
