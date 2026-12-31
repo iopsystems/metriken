@@ -130,6 +130,22 @@ impl Conflicts {
         naming.peek().is_none() || naming.any(|(_, s)| s.keeps_set(labels))
     }
 
+    /// Keeps `rows` of counter `name`'s series `labels`, as read from
+    /// `source`, as a [`Recorded`] read keeps the rows it reads.
+    pub(crate) fn record_counter(
+        &self,
+        name: &str,
+        labels: &Labels,
+        source: &SourceName,
+        rows: impl Iterator<Item = Row>,
+    ) {
+        let mut rows = rows.peekable();
+        if rows.peek().is_some() {
+            let key = (Kind::Counter, name.to_string(), labels.inner.clone());
+            self.record(key, source, rows);
+        }
+    }
+
     fn record(&self, key: SeriesKey, source: &SourceName, rows: impl Iterator<Item = Row>) {
         let mut all = self.rows.lock().expect("not poisoned");
         let held = all.entry(key).or_default();

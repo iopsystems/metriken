@@ -3590,7 +3590,12 @@ mod tests {
     #[test]
     fn a_pair_of_rare_rows_is_decided_by_themselves() {
         let long = one(
-            vec![rows_member(Some("e"), 1, (0..=600).chain([900, 1200]), |s| s)],
+            vec![rows_member(
+                Some("e"),
+                1,
+                (0..=600).chain([900, 1200]),
+                |s| s,
+            )],
             65,
         );
         let short = one(vec![rows_member(Some("e"), 1, [900, 1200], |s| s)], 65);

@@ -81,29 +81,42 @@
 //!   steps) end a series' data there: a point is held for less than a step
 //!   past it, then none until the next. Each series' next inner point is
 //!   looked for up to `r` past the query's end, and a counter's rows are
-//!   read `r` and 24 of its intervals past either side of what is asked,
-//!   to decide whether two rows are a gap apart (below), so a point does
-//!   not depend on where the query starts or ends.
+//!   read as far past either side of what is asked as the decisions below
+//!   reach, so a point does not depend on where the query starts or ends.
+//!   A subquery nested in the inner expression is evaluated once over its
+//!   grid and that look-ahead.
 //!
 //!   Inside the subquery of `rate`, `irate` or `increase`, a bare counter
 //!   selector reads each series' own increase so far: 0 before its first
 //!   row, rising by the counter's increase between rows (a decrease a
 //!   reset), flat after its last. A sum of counters therefore never drops
 //!   when a host leaves, restarts or loses a series, as it would read the
-//!   raw values as a reset. Two consecutive rows are a gap apart only when
-//!   they are further apart than `r` (in whole steps) and a hole apart: more
-//!   than twice the larger of the median of the eight gaps before and of
-//!   the eight after, as the selector finds a hole. So rows a normal step
-//!   apart, late ones included, are no gap however short `r` is, and a
-//!   counter whose rows are further apart than `r` is read across them.
-//!   Between rows no gap apart the counter has points, and the increase so
-//!   far rises by its increase, interpolated; across a gap it has none and
-//!   rises by nothing. Across a producer restart it rises by nothing. Copies
-//!   of one process (one process group) count once: each copy's rows are
-//!   taken outside the runs without a hole of finer copies, a copy whose
-//!   rows span a hand-over gives the increase across it, and a hand-over no
-//!   copy spans adds the forward difference of the two copies' values (at
-//!   least 0) between copies of one producer epoch, and nothing otherwise.
+//!   raw values as a reset. Each decision about two consecutive rows reads
+//!   only rows near them. With `I` the counter's interval in the source that
+//!   holds the rows (for an archive, the row spacing of the table's first
+//!   segment; for a parquet file, its declared interval), two rows are no
+//!   hole apart when they are at most `2 × I` apart (between two copies,
+//!   the larger `I`), and joined when they are no hole apart or at most `r`,
+//!   rounded up to whole steps, and one more step apart (room for late
+//!   rows). Between joined rows the counter has points and the increase so
+//!   far rises by its increase, interpolated, the points across a hole
+//!   flagged as interpolated; between rows not joined it has none and rises
+//!   by nothing. Rows much further apart than both `2 × I` and `r` therefore
+//!   give no point, in a range query and an instant alike. The rows are read
+//!   `max(j, 2 × I) + 2 × I` past either side of what is asked, with `j` that
+//!   join limit and `I` the largest among a process group's copies. Across a producer restart
+//!   the increase so far rises by nothing. Copies of one process (one
+//!   process group) count once: each copy's rows are taken outside the runs
+//!   of rows no hole apart of finer copies. Across a hand-over from one copy
+//!   to another, or a hole in one copy, the first copy whose own two rows
+//!   either side are no hole apart (failing that, joined) gives the increase
+//!   across it, pro-rated; where no copy does, a hand-over adds the forward
+//!   difference of the two copies' values (at least 0) between copies of
+//!   one producer epoch, and nothing otherwise. Where a reader has no
+//!   producer epochs (a `ParquetBuilder`), files of one label set are read as
+//!   the slices of one recording, a decrease from one to the next a reset;
+//!   two such files whose rows overlap in time, past sharing a row, are
+//!   refused with an error that suggests `ParquetBuilder::bytes_labeled`.
 //!   Where the inner expression has a point is where it has one over the
 //!   counters' raw values, read from those rows. Such a counter may be read
 //!   only through `sum` (with `by` or `without`), `+` between two such
@@ -118,8 +131,9 @@
 //!   `sum(rate(c[1m]))`, a nested `rate` of a subquery) is read as it is.
 //!   `deriv` reads a bare counter's raw values, on the same points. An
 //!   infinite value gives no point. A conflict between copies is reported
-//!   from the rows read up to the query's end, as for a selector. The
-//!   points carry no band and no metric name.
+//!   from the rows read from one row interval before the subquery's first
+//!   inner point up to the query's end, as for a selector. The points carry
+//!   no band and no metric name.
 //! * An unstrided histogram function (`histogram_quantile(q, h)`,
 //!   `histogram_quantiles([..], h)`, `histogram_count(h)`, `histogram_sum(h)`,
 //!   `histogram_mean(h)`, `histogram_irate(h)`, and `histogram_heatmap(h)`,

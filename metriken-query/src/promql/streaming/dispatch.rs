@@ -2823,7 +2823,8 @@ where
     // included.
     let open_range = range_ns.saturating_sub(1);
     // Whether the explicit evaluation timestamps are in order, which lets a
-    // part of a series be evaluated over its own span ([`query_span`]).
+    // stretch of a series between gaps be evaluated over its own span
+    // ([`query_span`]).
     let sorted = ctx
         .eval_timestamps
         .as_ref()
@@ -3205,8 +3206,8 @@ fn in_stretches(stretches: &[(u64, u64)], t: u64) -> bool {
     stretches.get(k).is_some_and(|s| s.0 <= t)
 }
 
-/// The query's points from `from` to `to` (both included), so a part of a
-/// series is not evaluated over the whole query: the grid's first point at
+/// The query's points from `from` to `to` (both included), so a stretch of
+/// a series between gaps is not evaluated over the whole query: the grid's first point at
 /// or after `from` and its end or `to`, whichever is first (a start past the
 /// end where there is none), and explicit timestamps those from `from` to
 /// `to` when they are in order (`sorted`), else all of them, for the caller
@@ -3252,8 +3253,7 @@ fn query_span(
 /// holds the value at it, the rate over `[last − range, last]`; from
 /// `hold_end` there is none. Without `hold_end`, the last point is the
 /// series' first inner point past the grid's end; the right edge reads it
-/// and no query point is after it. This only skips computing the held
-/// value. The selector's producer's own hold
+/// and no query point is after it. The selector's producer's own hold
 /// past the last sample depends on the query's end, so it is not used.
 ///
 /// A point is interpolated where an inner point its value reads is: one in
@@ -4722,37 +4722,86 @@ fn refuse_counter_modifiers(sel: &parser::VectorSelector) -> Result<(), QueryErr
     Ok(())
 }
 
-/// The samples of `streams` from `lo` to `hi`, by stream, pulled in
-/// lockstep: always from the stream whose next sample is earliest. A source
-/// that reads a stream's samples segment by segment then reads each
-/// segment for all the streams while it is open, instead of every segment
-/// again for each stream once they do not fit its buffer pool.
-fn pull_in_step(
-    streams: Vec<crate::types::CounterStream<'_>>,
+/// The rows of each of `scan`'s series from `lo` to `hi` (both included),
+/// in time order, with their acquisition windows as a [`Recorded`] read
+/// keeps them; `None` where a segment cannot be read.
+///
+/// [`Recorded`]: super::conflicts::Recorded
+fn scan_counter_rows(
+    mut scan: crate::scan::CounterScan<'_>,
     (lo, hi): (u64, u64),
-) -> Vec<(crate::labels::Labels, Vec<crate::types::CounterSample>)> {
-    use std::cmp::Reverse;
-    use std::collections::BinaryHeap;
-    let mut out = Vec::with_capacity(streams.len());
-    let mut iters = Vec::with_capacity(streams.len());
-    let mut heap = BinaryHeap::with_capacity(streams.len());
-    for (k, s) in streams.into_iter().enumerate() {
-        let mut samples = s.samples.filter(move |x| (lo..=hi).contains(&x.ts));
-        if let Some(first) = samples.next() {
-            heap.push(Reverse((first.ts, k)));
-            out.push((s.labels, vec![first]));
-        } else {
-            out.push((s.labels, Vec::new()));
+) -> Option<Vec<(crate::labels::Labels, Vec<crate::types::CounterSample>)>> {
+    use crate::scan::RowSeries;
+    let mut rows: Vec<Vec<crate::types::CounterSample>> = vec![Vec::new(); scan.series.len()];
+    while let Some(chunk) = scan.next_chunk(4).ok()? {
+        for segment in &chunk.segments {
+            let columns = &segment.columns;
+            for (batch, series) in columns.batches.iter().zip(&segment.series) {
+                let Some(ts) = columns.u64s(batch, columns.ts) else {
+                    continue;
+                };
+                let duration = columns.duration.and_then(|c| columns.u64s(batch, c));
+                for (col, series) in segment.cols.iter().zip(series) {
+                    let Some(values) =
+                        crate::batch_rate::CounterColumn::of(columns, batch, col.values)
+                    else {
+                        continue;
+                    };
+                    let begin = col.begin.and_then(|c| columns.i64s(batch, c));
+                    let width = col.width.and_then(|c| columns.u64s(batch, c));
+                    let windowed = (begin.is_some() && width.is_some()) || duration.is_some();
+                    let mut push = |r: usize, s: u32| {
+                        use arrow::array::Array;
+                        if ts.is_null(r) {
+                            return;
+                        }
+                        let t = ts.value(r);
+                        if !(lo..=hi).contains(&t) {
+                            return;
+                        }
+                        let (Some(value), Some(out)) = (values.get(r), rows.get_mut(s as usize))
+                        else {
+                            return;
+                        };
+                        let window = windowed.then(|| {
+                            let begin = begin.and_then(|b| (!b.is_null(r)).then(|| b.value(r)));
+                            let get = |a: Option<&arrow::array::UInt64Array>| {
+                                a.and_then(|a| (!a.is_null(r)).then(|| a.value(r)))
+                            };
+                            metriken_storage::parquet::resolve_window(
+                                t,
+                                begin,
+                                get(width),
+                                get(duration),
+                            )
+                        });
+                        out.push(crate::types::CounterSample {
+                            ts: t,
+                            value,
+                            window,
+                        });
+                    };
+                    match series {
+                        RowSeries::One(s) => (0..batch.num_rows()).for_each(|r| push(r, *s)),
+                        RowSeries::PerRow(v) => {
+                            for (r, s) in v.iter().enumerate() {
+                                if *s != u32::MAX {
+                                    push(r, *s);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
-        iters.push(samples);
     }
-    while let Some(Reverse((_, k))) = heap.pop() {
-        if let Some(x) = iters[k].next() {
-            heap.push(Reverse((x.ts, k)));
-            out[k].1.push(x);
-        }
-    }
-    out
+    Some(
+        scan.series
+            .into_iter()
+            .zip(rows)
+            .map(|(s, r)| (s.labels, r))
+            .collect(),
+    )
 }
 
 /// A bare selector of counter `name` inside a subquery, read for
@@ -4783,19 +4832,32 @@ fn counter_sets(
         let to = ctx.end_ns.saturating_add(margin).min(hi);
         (from, to)
     };
+    // Read through the source's scan, which decodes each segment once for
+    // all the series, as the batched `rate` does; pulling one series' stream
+    // after another opens every segment again for each once they do not fit
+    // the buffer pool. A source with no scan, or a segment the scan cannot
+    // read, is read through `counters`. Every row read is kept here anyway.
     let pull = |source: &dyn DataSource, (lo, hi): (u64, u64)| {
-        let streams = match (lo <= hi)
-            .then(|| source.counter_streams(metric_name, &selection.filter, lo, hi))
-            .flatten()
-        {
-            Some(streams) => streams,
-            None => return Vec::new(),
-        };
-        let streams = streams
+        if lo > hi {
+            return Vec::new();
+        }
+        let series = source
+            .counter_scan(metric_name, &selection.filter, lo, hi)
+            .and_then(|scan| scan_counter_rows(scan, (lo, hi)))
+            .or_else(|| {
+                let counters = source.counters(metric_name, &selection.filter, lo, hi)?;
+                let series = counters.series.into_iter().map(|c| {
+                    let s = crate::types::CounterStream::from(c);
+                    let samples = s.samples.filter(|x| (lo..=hi).contains(&x.ts)).collect();
+                    (s.labels, samples)
+                });
+                Some(series.collect())
+            })
+            .unwrap_or_default();
+        series
             .into_iter()
-            .filter(|s| selection.selects(&s.labels))
-            .collect();
-        pull_in_step(streams, (lo, hi))
+            .filter(|(labels, _)| selection.selects(labels))
+            .collect::<Vec<_>>()
     };
     let alone = |source: &dyn DataSource| {
         let interval_ns = interval_ns(source);
@@ -4847,23 +4909,28 @@ fn counter_sets(
                 let interval_ns = interval_ns(m.raw.as_ref());
                 let keep_from = read.first_ns.saturating_sub(interval_ns);
                 let keep_to = ctx.query_bounds_ns.1;
-                let series = if record && lo <= hi && keep_from <= keep_to {
-                    // Up to three reads: before the rows kept, the rows
-                    // kept (through `Recorded`), and after them.
-                    let mut series =
-                        pull(m.raw.as_ref(), (lo, hi.min(keep_from.saturating_sub(1))));
-                    series.extend(pull(
-                        m.source.as_ref(),
-                        (lo.max(keep_from), hi.min(keep_to)),
-                    ));
-                    series.extend(pull(
-                        m.raw.as_ref(),
-                        (lo.max(keep_to.saturating_add(1)), hi),
-                    ));
-                    series
-                } else {
-                    pull(m.raw.as_ref(), (lo, hi))
-                };
+                let series = pull(m.raw.as_ref(), (lo, hi));
+                if record {
+                    // Kept as a read through the member's `Recorded` source
+                    // keeps them, but only those from `keep_from` to
+                    // `keep_to`: a scan through it would keep every row of
+                    // the segments it reads. (`Recorded` also leaves out
+                    // the rows before any other member's first row, which no
+                    // other member's row can conflict with.)
+                    let name = m.source_name();
+                    for (labels, samples) in &series {
+                        let rows = samples
+                            .iter()
+                            .filter(|x| (keep_from..=keep_to).contains(&x.ts))
+                            .map(|x| {
+                                let reading = super::conflicts::Reading::counter(x.value);
+                                (x.ts, x.window, reading)
+                            });
+                        groups
+                            .conflicts
+                            .record_counter(metric_name, labels, &name, rows);
+                    }
+                }
                 per_source::CounterRows {
                     epoch: m.epoch.clone(),
                     interval_ns,
