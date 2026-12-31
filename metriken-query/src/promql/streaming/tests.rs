@@ -720,3 +720,59 @@ fn predict_linear_at_a_time_past_2_63_ns_returns() {
     );
     assert_eq!(v, -147642653.02044517);
 }
+
+/// A range of 585 years or more, which does not fit in a `u64` of
+/// nanoseconds, reaches back past time 0 as a shorter one that does is, and
+/// does not wrap to about 162 days; nor does a subquery's step.
+#[test]
+fn a_range_or_step_of_585_years_or_more_does_not_wrap() {
+    let bytes = gauge_parquet(1_000_000_000, 60);
+    let at = 1.8e10;
+    for q in [
+        "max_over_time(g[570y])",
+        "max_over_time(g[585y])",
+        "max_over_time(g[600y])",
+        "max_over_time(g[585y:1y])",
+    ] {
+        assert_eq!(instant_value(bytes.clone(), q, at), 177.0, "{q}");
+    }
+    assert_eq!(
+        instant_value(bytes.clone(), "count_over_time(g[585y])", at),
+        60.0
+    );
+    // A step of 585 years puts the subquery's only time at or before `at`
+    // at 0, outside a 570-year window; wrapped, its times were 162 days
+    // apart and one held the rows' last value.
+    let reader = crate::ParquetBuilder::new().bytes(bytes).build().unwrap();
+    match reader
+        .query("max_over_time(g[570y:585y])", Some(at))
+        .unwrap()
+    {
+        QueryResult::Vector { result, .. } => assert!(result.is_empty(), "{result:?}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// An offset that moves a range's start past the last nanosecond, and its
+/// end not, is a range that starts after it ends: nothing is read, where the
+/// start was taken as time 0 and every step from there evaluated. The
+/// engine gives such a range an empty result before evaluation, so this
+/// evaluates past it.
+#[test]
+fn an_offset_moving_the_start_past_the_last_nanosecond_reads_nothing() {
+    let mut source = Memory::new(1000);
+    gauge_rows(&mut source, "g", &[], ROWS_FROM, 1.0, 60, 10);
+    let mut expr = promql_parser::parser::parse("deriv(g[580y] offset -1y)").unwrap();
+    crate::promql::name_selectors(&mut expr);
+    let result = super::dispatch::try_streaming(
+        &source,
+        None,
+        &expr,
+        1e12,
+        1.7e9,
+        1e6,
+        &crate::QueryOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(count_points(&result), 0, "{result:?}");
+}

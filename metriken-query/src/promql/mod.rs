@@ -2119,6 +2119,13 @@ impl QueryEngine {
         from_result: impl Fn(QueryResult) -> T,
         expr: impl FnOnce(&Expr) -> Result<T, QueryError>,
     ) -> Result<T, QueryError> {
+        // A range that starts after it ends holds no time to evaluate at.
+        if start > end {
+            return Ok(from_result(QueryResult::Matrix {
+                result: vec![],
+                notices: Vec::new(),
+            }));
+        }
         if (query_str.starts_with("histogram_quantiles(")
             || query_str.starts_with("histogram_percentiles("))
             && query_str.ends_with(")")

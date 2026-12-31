@@ -65,6 +65,14 @@ pub(crate) fn nanos(t: f64) -> u64 {
         .saturating_add(frac_ns)
 }
 
+/// A duration from a query (a range, a subquery's step) as nanoseconds,
+/// `u64::MAX` when it does not fit: a range of 585 years or more reaches
+/// back past time 0, as a longer one would, rather than wrapping to a short
+/// one.
+pub(crate) fn duration_nanos(d: std::time::Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,5 +178,16 @@ mod tests {
             assert_eq!(nanos(t), u64::MAX, "{t} s");
         }
         assert_eq!(nanos(18_446_744_073.709), 18_446_744_073_709_000_000);
+    }
+
+    #[test]
+    fn duration_nanos_saturates() {
+        use std::time::Duration;
+        assert_eq!(duration_nanos(Duration::from_secs(60)), 60 * NS_PER_S);
+        assert_eq!(duration_nanos(Duration::from_nanos(u64::MAX)), u64::MAX);
+        // 585 years, which `as u64` wraps to about 162 days.
+        let d = Duration::from_secs(585 * 31_557_600);
+        assert_eq!(duration_nanos(d), u64::MAX);
+        assert_eq!(duration_nanos(Duration::MAX), u64::MAX);
     }
 }
