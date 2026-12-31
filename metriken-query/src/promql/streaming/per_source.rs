@@ -2241,7 +2241,8 @@ pub(crate) fn counter_series(
         if m.merge {
             // A member's streams of one label set are one series' rows,
             // judged by the longest of their intervals.
-            let mut by: Vec<(Labels, Option<u64>, Vec<(u64, CounterValue)>)> = Vec::new();
+            type Merged = (Labels, Option<u64>, Vec<(u64, CounterValue)>);
+            let mut by: Vec<Merged> = Vec::new();
             let mut index: HashMap<LabelKey, usize> = HashMap::new();
             for (labels, iv, s) in m.series {
                 let key = LabelKey(labels);

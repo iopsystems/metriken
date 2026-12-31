@@ -6272,7 +6272,7 @@ fn a_counter_in_two_tables_of_a_copied_host_is_judged_by_each_tables_interval() 
         if n <= 400 || n >= 900 {
             counters.push(("cpu_cycles/sampler=x", v));
         }
-        if n % 300 == 0 {
+        if n.is_multiple_of(300) {
             counters.push(("cpu_cycles/sampler=y", v));
         }
         Read {
@@ -6287,7 +6287,7 @@ fn a_counter_in_two_tables_of_a_copied_host_is_judged_by_each_tables_interval() 
             .into_iter()
             .filter(|t| {
                 let n = (t - s(0)) / S;
-                n <= 400 || n >= 900 || n % 300 == 0
+                n <= 400 || n >= 900 || n.is_multiple_of(300)
             })
             .collect();
         spec(&[("host", "a")], &[("e", s(0))], stamps, read)
