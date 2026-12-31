@@ -203,23 +203,25 @@ pub(crate) fn increase(
                     (raw_p - lraw).max(0.0)
                 })
             };
-            // The series' last row, and whether a member whose last row it
-            // is holds it past it at the range's end.
+            // The series' last row, held past it at the range's end when
+            // some member is held past its own last row there, as that
+            // member's `rate` is.
             let last_row = tracks
                 .iter()
                 .flatten()
                 .filter_map(|track| track.rows.last().map(|r| r.0))
                 .max();
-            let hold = last_row.filter(|&last| {
+            let hold = last_row.filter(|_| {
                 tracks.iter().flatten().any(|track| {
-                    track.rows.last().is_some_and(|r| r.0 == last)
-                        && held_past(
+                    track.rows.last().is_some_and(|r| {
+                        held_past(
                             track.before_restart,
                             track.rows.len(),
-                            last,
+                            r.0,
                             end_ns,
                             track.typical,
                         )
+                    })
                 })
             });
             let mut points = Vec::new();
