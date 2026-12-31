@@ -204,11 +204,12 @@ pub(crate) fn range_start<T>(
 /// at least two reaches before a window's start, so such a window was read
 /// from the epoch's start and `first_ts` is the series' first sample in the
 /// epoch, whatever the query's range. The epoch's start is its member's
-/// first row (in a recorded archive, the new process's first row), so
-/// downtime before it does not count; a series that first appears later in
-/// the epoch than two reaches after its start keeps its window, and a point
-/// in the first step after that series' first sample depends on the step,
-/// as at any series' first sample.
+/// `lo`, the epoch's recorded `from_ts`, which the recorder and the msgpack
+/// converter write as the new process's first row, so downtime before it
+/// does not count; a series that first appears later in the epoch than two
+/// reaches after its start keeps its window, and a point in the first step
+/// after that series' first sample depends on the step, as at any series'
+/// first sample.
 pub(crate) fn epoch_start(
     epoch: EpochEdges,
     first_ts: Option<u64>,

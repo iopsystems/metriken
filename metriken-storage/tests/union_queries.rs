@@ -1763,8 +1763,11 @@ fn an_instant_rate_by_a_restart_has_the_series_a_range_has() {
                         );
                     }
                 }
-                // Ranges that start or end at every other instant: each
-                // fault they catch shows over more than one second.
+                // Ranges that start or end at every other instant, the even
+                // seconds from the restart: a fault they catch shows over
+                // more than one second, except with rows every second 370
+                // ms past it, where the hold's fault shows at 10:05:00
+                // only, an even second.
                 if !((t - (restart - 20 * S)) / S).is_multiple_of(2) {
                     continue;
                 }
@@ -1784,51 +1787,145 @@ fn an_instant_rate_by_a_restart_has_the_series_a_range_has() {
 }
 
 /// After a restart at 10:05, host a's rows every 5 s (370 ms past the
-/// second) stop from 10:05:31 to 10:06:30, two reaches after the new
-/// epoch's start or later. A range `irate` that starts in the epoch's first
-/// two minutes, before, inside or after that hole, gives each point it has
-/// the value the range from 10:02 gives there: a window is moved to the
-/// series' first row in the epoch only when that row is near the epoch's
-/// start, not to the first row after the hole. Inside the hole a short
-/// range can lack a point the long one has, as at any series' first row,
-/// so only the points it has are compared.
+/// second) stop from 10:05:31 to 10:06:30, two reaches (two intervals each,
+/// 20 s) after the new epoch's start or later, or from 10:05:01 to
+/// 10:05:24, so that the first row after the hole, 10:05:25.37, is 25 s
+/// after the epoch's start: more than two reaches, less than three. A range
+/// `irate` over one minute or 5 s that starts in the epoch's first two
+/// minutes (the first minute for the early hole), before, inside or after
+/// the hole, has points, and gives each point it has the value the range
+/// from 10:02 gives there: a window is moved to the series' first row in
+/// the epoch only when that row is near the epoch's start, not to the first
+/// row after the hole. A range that starts inside a hole, or up to the
+/// first point after it (10:06:31 or 10:05:26), can lack that point, which
+/// the long one has, because it does not read the row before the hole; so
+/// only the points it has are compared.
 #[test]
 fn an_irate_after_a_hole_early_in_a_new_epoch_has_the_long_ranges_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let restart = at(10, 5, 0);
+    let close = |g: f64, w: f64| (g - w).abs() <= 1e-6 * w.abs().max(1.0);
+    let end = restart + 130 * S;
+    for (hole, starts) in [((31, 90), 120), ((1, 24), 60)] {
+        let a = Restart {
+            at: restart,
+            down: 0,
+            from_first_row: true,
+            hole: Some((restart + hole.0 * S, restart + hole.1 * S)),
+        };
+        let reader = archive(
+            dir.path(),
+            &format!("hole-{}-{}", hole.0, hole.1),
+            &[spaced_spec("a", 0.0, (5, 370), Some(a))],
+        );
+        for query in ["irate(cpu_cycles[1m])", "irate(cpu_cycles[5s])"] {
+            let full = by_labels(&reader, query, (at(10, 2, 0), end, 1.0), Path_::Batched);
+            let [(_, want)] = &full.into_iter().collect::<Vec<_>>()[..] else {
+                panic!("{query}: not one series");
+            };
+            for from in (restart..restart + starts * S).step_by(S as usize) {
+                for path in [Path_::Batched, Path_::PerSeries] {
+                    let what = format!(
+                        "{query} with a hole from +{} s to +{} s, from +{} s ({path:?})",
+                        hole.0,
+                        hole.1,
+                        (from - restart) / S
+                    );
+                    let got = by_labels(&reader, query, (from, end, 1.0), path);
+                    let [(_, got)] = &got.into_iter().collect::<Vec<_>>()[..] else {
+                        panic!("{what}: not one series");
+                    };
+                    assert!(!got.is_empty(), "{what}: no points");
+                    for g in got {
+                        let w = want.iter().find(|w| w.0 == g.0);
+                        assert!(
+                            w.is_some_and(|w| close(g.1, w.1)),
+                            "{what} at +{} s: {} against {w:?}",
+                            (ns(g.0) - restart) / S,
+                            g.1
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Two hosts with rows every 5 s (370 ms past the second) to 10:09:55.37,
+/// host a restarting at 10:05 with its new epoch from its first row, and
+/// host b not: from 1 to 4 s after the last row, an instant `rate` or
+/// `irate` has a value for both hosts. A's last epoch follows the
+/// restart and no epoch follows it, so its series is held past its last
+/// row at the recording's end, as b's is.
+#[test]
+fn an_instant_rate_after_the_last_row_keeps_the_restarted_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = Restart {
+        at: at(10, 5, 0),
+        down: 0,
+        from_first_row: true,
+        hole: None,
+    };
+    let reader = archive(
+        dir.path(),
+        "end",
+        &[
+            spaced_spec("a", 0.0, (5, 370), Some(a)),
+            spaced_spec("b", 1.3, (5, 370), None),
+        ],
+    );
+    let last = at(10, 9, 55) + 370 * MS;
+    for query in ["rate(cpu_cycles[1m])", "irate(cpu_cycles[1m])"] {
+        for k in 1..=4 {
+            let got = instant_by_labels(&reader, query, last + k * S);
+            let hosts: Vec<&str> = got.keys().map(|l| l["host"].as_str()).collect();
+            assert_eq!(hosts, ["a", "b"], "{query} {k} s after the last row");
+        }
+    }
+}
+
+/// Two hosts with rows every 5 s from 10:00:00.37, host a restarting at
+/// 10:05 with its new epoch from its first row, and host b not: a range
+/// `irate` at a 1 s step from 10:00 has no point at 10:00:01 for either host,
+/// whose one-step window starts before its first row and so has nothing to
+/// read at its start; but it has one for host a at 10:05:01, where the
+/// window is moved to the first row of the epoch that follows the restart.
+/// A window is moved only in an epoch that follows another.
+#[test]
+fn an_irate_in_a_sources_first_epoch_keeps_its_window() {
     let dir = tempfile::tempdir().unwrap();
     let restart = at(10, 5, 0);
     let a = Restart {
         at: restart,
         down: 0,
         from_first_row: true,
-        hole: Some((restart + 31 * S, restart + 90 * S)),
+        hole: None,
     };
     let reader = archive(
         dir.path(),
-        "hole",
-        &[spaced_spec("a", 0.0, (5, 370), Some(a))],
+        "first-step",
+        &[
+            spaced_spec("a", 0.0, (5, 370), Some(a)),
+            spaced_spec("b", 1.3, (5, 370), None),
+        ],
     );
     let query = "irate(cpu_cycles[1m])";
-    let end = restart + 130 * S;
-    let full = by_labels(&reader, query, (at(10, 2, 0), end, 1.0), Path_::Batched);
-    let [(_, want)] = &full.into_iter().collect::<Vec<_>>()[..] else {
-        panic!("{query}: not one series");
-    };
-    let close = |g: f64, w: f64| (g - w).abs() <= 1e-6 * w.abs().max(1.0);
-    for from in (restart..restart + 120 * S).step_by(S as usize) {
-        for path in [Path_::Batched, Path_::PerSeries] {
-            for (_, got) in by_labels(&reader, query, (from, end, 1.0), path) {
-                for g in got {
-                    let w = want.iter().find(|w| w.0 == g.0);
-                    assert!(
-                        w.is_some_and(|w| close(g.1, w.1)),
-                        "{query} from +{} s ({path:?}) at +{} s: {} against {w:?}",
-                        (from - restart) / S,
-                        (ns(g.0) - restart) / S,
-                        g.1
-                    );
-                }
-            }
+    for path in [Path_::Batched, Path_::PerSeries] {
+        let got = by_labels(&reader, query, (at(10, 0, 0), at(10, 6, 0), 1.0), path);
+        let hosts: Vec<&str> = got.keys().map(|l| l["host"].as_str()).collect();
+        assert_eq!(hosts, ["a", "b"], "{query} ({path:?})");
+        for (labels, points) in &got {
+            let first = points.first().map(|p| ns(p.0));
+            assert!(
+                first.is_some_and(|t| t > at(10, 0, 1)),
+                "{query} {labels:?} ({path:?}): first point at {first:?}"
+            );
         }
+        let a = &got.iter().find(|(l, _)| l["host"] == "a").unwrap().1;
+        assert!(
+            a.iter().any(|p| ns(p.0) == restart + S),
+            "{query} host a ({path:?}): no point at 10:05:01"
+        );
     }
 }
 
