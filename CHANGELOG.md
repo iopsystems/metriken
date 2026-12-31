@@ -22,10 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   query's end overlap in time are refused: give each its own labels with
   `ParquetBuilder::bytes_labeled`. A range of more than 100,000 steps is
   refused, and these functions hold every counter row they read in memory
-  at once. Such a counter
-  may be read only through `sum`, `+` (not below `sum`, `label_replace` or
-  `label_join`: add the sums instead, as in `rate((sum(a) + sum(b))[5m:15s])`),
-  `*` or `/` by a positive number, `label_replace` and `label_join`; other
+  at once. Such a counter may be read only through `sum`, `+` (not below
+  `sum`, `label_replace` or `label_join`: add the sums instead, as in
+  `rate((sum(a) + sum(b))[5m:15s])`), `*` or `/` by a positive number,
+  `label_replace` and `label_join`; other
   uses (`avg`, `max`, `-`, comparisons, `and`, `on`, a function of a
   subquery of it other than `rate`, `irate` and `increase`, …) are refused,
   with an error that suggests `sum(rate(c[1m]))` instead.

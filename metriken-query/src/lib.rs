@@ -72,7 +72,9 @@
 //!   series is refused, as is a function of a subquery other than these and
 //!   the four below. The look-ahead of an enclosing `rate`, `irate`,
 //!   `increase` or `deriv` of a subquery (below) does not count toward
-//!   them.
+//!   them; where a subquery would evaluate more than twice as many points
+//!   with it (near time 0, a whole range of the enclosing subquery), the
+//!   enclosing one is evaluated without its look-ahead.
 //! * `rate`, `irate`, `increase` and `deriv` of a subquery take its inner
 //!   points as a counter's samples. `rate` and `increase` read them as over
 //!   a selector: interpolated to the window `[t − r, t]`, a decrease a
@@ -89,7 +91,11 @@
 //!   grid and that look-ahead, unless that fails: then the grid alone is
 //!   evaluated once more, with no look-ahead at any level below and no next
 //!   inner point, and an error there is the query's. A look past the
-//!   query's end never fails a query. A range of more than 100,000 steps
+//!   query's end never fails a query; for `rate` and `increase`, the inner
+//!   point at the first multiple of `s` at or after the query's end, which
+//!   the last window's right edge interpolates to, is not such a look but
+//!   part of the grid, so an error there (where `label_replace` gives two
+//!   series one label set from that point on) fails the query. A range of more than 100,000 steps
 //!   is refused wherever the query is, since the look-ahead may evaluate a
 //!   whole range.
 //!
