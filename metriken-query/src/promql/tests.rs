@@ -11538,6 +11538,8 @@ fn a_subquery_reads_a_counter_only_through_sums() {
             at(&q).unwrap_or_else(|e| panic!("{q}: {e}"));
         }
         for (inner, what) in [
+            ("deriv(c[1m:20s])", "deriv of a subquery"),
+            ("deriv(sum(c)[1m:20s])", "deriv of a subquery"),
             ("avg(c)", "avg"),
             ("count(c)", "count"),
             ("min(c)", "min"),
@@ -11560,8 +11562,6 @@ fn a_subquery_reads_a_counter_only_through_sums() {
             ("c + ignoring(i) c", "+ with on or ignoring"),
             ("c * on(i) group_left c", "* with on or ignoring"),
             ("max_over_time(c[1m:5s])", "max_over_time of a subquery"),
-            ("deriv(c[1m:20s])", "deriv of a subquery"),
-            ("deriv(sum(c)[1m:20s])", "deriv of a subquery"),
             ("abs(c)", "abs"),
             ("timestamp(c)", "timestamp"),
         ] {
