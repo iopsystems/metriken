@@ -6241,3 +6241,60 @@ fn a_subquery_over_disagreeing_copies_adds_nothing_where_one_stops() {
         }
     }
 }
+
+/// Host a writes a row every second and none from 400 s to 900 s; host b a
+/// row every 300 s; both count 1000 a second. Each series' holes are
+/// judged by its own recording's interval, not the longest of the
+/// reader's: in a's outage `rate(sum(c)[1m:5s])` is b's 1000 and
+/// `increase` 60,000, a has no series of its own there, and a reads the
+/// same beside b as alone. With and without producer epochs.
+#[test]
+fn each_hosts_holes_are_judged_by_its_own_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = |n: u64| at(10, 0, 0) + n * S;
+    for epochs in [true, false] {
+        let e: &[(&'static str, u64)] = if epochs { &[("e", BASE)] } else { &[] };
+        let a = || {
+            let mut fine = rows(s(1), s(400), S);
+            fine.extend(rows(s(900), s(1500), S));
+            spec(&[("host", "a")], e, fine, cycles)
+        };
+        let b = spec(&[("host", "b")], e, rows(s(0), s(1500), 300 * S), cycles);
+        let name = if epochs { "epochs" } else { "none" };
+        let both = archive(dir.path(), &format!("both-{name}"), &[a(), b]);
+        let alone = archive(dir.path(), &format!("alone-{name}"), &[a()]);
+        let outage = (s(465), s(895), 5.0);
+        for (query, want) in [
+            ("rate(sum(cpu_cycles)[1m:5s])", 1000.0),
+            ("increase(sum(cpu_cycles)[1m:5s])", 60_000.0),
+        ] {
+            let got = one_series(&both, query, outage);
+            assert_eq!(got.points.len(), 87, "epochs {epochs}: {query}");
+            for &(t, v) in &got.points {
+                assert!(
+                    (v - want).abs() < 1e-6,
+                    "epochs {epochs}: {query} at {}s: {v}",
+                    (ns(t) - s(0)) / S
+                );
+            }
+        }
+        let per_host = by_labels(&both, "rate(cpu_cycles[1m:5s])", outage, Path_::Batched);
+        assert!(
+            per_host
+                .keys()
+                .all(|l| l.get("host").is_none_or(|h| h != "a")),
+            "epochs {epochs}: a series of host a in its outage: {per_host:?}"
+        );
+        let whole = (s(0), s(1500), 5.0);
+        for query in [
+            "rate(cpu_cycles{host=\"a\"}[1m:5s])",
+            "deriv(cpu_cycles{host=\"a\"}[30s:5s])",
+        ] {
+            assert_eq!(
+                by_labels(&both, query, whole, Path_::Batched),
+                by_labels(&alone, query, whole, Path_::Batched),
+                "epochs {epochs}: {query}"
+            );
+        }
+    }
+}

@@ -2040,7 +2040,7 @@ pub(crate) struct CounterRows {
     pub epoch: Option<String>,
     pub interval_ns: u64,
     pub merge: bool,
-    pub series: Vec<(Labels, Vec<crate::types::CounterSample>)>,
+    pub series: Vec<(Labels, Option<u64>, Vec<crate::types::CounterSample>)>,
 }
 
 /// Why [`counter_series`] refuses a set of members.
@@ -2220,8 +2220,8 @@ pub(crate) fn counter_series(
     let mut order: Vec<Labels> = Vec::new();
     let mut tracks: HashMap<Labels, Vec<Track>> = HashMap::new();
     for (k, m) in members.into_iter().enumerate() {
-        let mut add = |labels: Labels, samples: Vec<(u64, CounterValue)>| {
-            let track = Track::new((m.epoch.clone(), k, m.interval_ns), samples);
+        let mut add = |labels: Labels, iv: Option<u64>, samples: Vec<(u64, CounterValue)>| {
+            let track = Track::new((m.epoch.clone(), k, iv.unwrap_or(m.interval_ns)), samples);
             if track.ts.is_empty() {
                 return;
             }
@@ -2238,7 +2238,7 @@ pub(crate) fn counter_series(
             // A member's streams of one label set are one series' rows.
             let mut by: Vec<(Labels, Vec<(u64, CounterValue)>)> = Vec::new();
             let mut index: HashMap<Labels, usize> = HashMap::new();
-            for (labels, s) in m.series {
+            for (labels, _, s) in m.series {
                 match index.get(&labels) {
                     Some(&n) => by[n].1.extend(samples(s)),
                     None => {
@@ -2249,11 +2249,11 @@ pub(crate) fn counter_series(
             }
             for (labels, mut rows) in by {
                 rows.sort_by_key(|r| r.0);
-                add(labels, rows);
+                add(labels, None, rows);
             }
         } else {
-            for (labels, s) in m.series {
-                add(labels, samples(s).collect());
+            for (labels, iv, s) in m.series {
+                add(labels, iv, samples(s).collect());
             }
         }
     }
@@ -3538,7 +3538,7 @@ mod tests {
             epoch: epoch.map(str::to_string),
             interval_ns: interval_s * S,
             merge: true,
-            series: vec![(Labels::default(), samples(rows, value))],
+            series: vec![(Labels::default(), None, samples(rows, value))],
         }
     }
 
@@ -3686,8 +3686,8 @@ mod tests {
             interval_ns: S,
             merge: true,
             series: vec![
-                (Labels::default(), samples(0..=10, |s| 100 + s)),
-                (Labels::default(), samples(11..=20, |s| s)),
+                (Labels::default(), None, samples(0..=10, |s| 100 + s)),
+                (Labels::default(), None, samples(11..=20, |s| s)),
             ],
         };
         let whole = rows_member(Some("e"), 1, 0..=20, |s| if s <= 10 { 100 + s } else { s });
@@ -3705,8 +3705,8 @@ mod tests {
             interval_ns: S,
             merge: false,
             series: vec![
-                (Labels::default(), samples(0..=100, |s| s)),
-                (Labels::default(), samples(second_from..=200, |s| s)),
+                (Labels::default(), None, samples(0..=100, |s| s)),
+                (Labels::default(), None, samples(second_from..=200, |s| s)),
             ],
         };
         assert!(counter_series(vec![slices(100)], 65 * S).is_ok());
@@ -3735,8 +3735,8 @@ mod tests {
                 .flat_map(|k| {
                     let labels = Labels::from(&[("cpu", k.to_string().as_str())][..]);
                     [
-                        (labels.clone(), samples(0..=2, |s| s)),
-                        (labels, samples(3..=5, |s| s)),
+                        (labels.clone(), None, samples(0..=2, |s| s)),
+                        (labels, None, samples(3..=5, |s| s)),
                     ]
                 })
                 .collect();

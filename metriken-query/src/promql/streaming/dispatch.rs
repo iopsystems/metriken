@@ -4730,7 +4730,13 @@ fn refuse_counter_modifiers(sel: &parser::VectorSelector) -> Result<(), QueryErr
 fn scan_counter_rows(
     mut scan: crate::scan::CounterScan<'_>,
     (lo, hi): (u64, u64),
-) -> Option<Vec<(crate::labels::Labels, Vec<crate::types::CounterSample>)>> {
+) -> Option<
+    Vec<(
+        crate::labels::Labels,
+        Option<f64>,
+        Vec<crate::types::CounterSample>,
+    )>,
+> {
     use crate::scan::RowSeries;
     let mut rows: Vec<Vec<crate::types::CounterSample>> = vec![Vec::new(); scan.series.len()];
     while let Some(chunk) = scan.next_chunk(4).ok()? {
@@ -4799,7 +4805,7 @@ fn scan_counter_rows(
         scan.series
             .into_iter()
             .zip(rows)
-            .map(|(s, r)| (s.labels, r))
+            .map(|(s, r)| (s.labels, s.interval, r))
             .collect(),
     )
 }
@@ -4845,18 +4851,18 @@ fn counter_sets(
             .counter_scan(metric_name, &selection.filter, lo, hi)
             .and_then(|scan| scan_counter_rows(scan, (lo, hi)))
             .or_else(|| {
-                let counters = source.counters(metric_name, &selection.filter, lo, hi)?;
-                let series = counters.series.into_iter().map(|c| {
-                    let s = crate::types::CounterStream::from(c);
+                let streams = source.counter_streams(metric_name, &selection.filter, lo, hi)?;
+                let series = streams.into_iter().map(|s| {
                     let samples = s.samples.filter(|x| (lo..=hi).contains(&x.ts)).collect();
-                    (s.labels, samples)
+                    (s.labels, s.interval, samples)
                 });
                 Some(series.collect())
             })
             .unwrap_or_default();
         series
             .into_iter()
-            .filter(|(labels, _)| selection.selects(labels))
+            .filter(|(labels, _, _)| selection.selects(labels))
+            .map(|(l, iv, r)| (l, iv.map(|i: f64| (i.max(0.0) * 1e9) as u64), r))
             .collect::<Vec<_>>()
     };
     let alone = |source: &dyn DataSource| {
@@ -4918,7 +4924,7 @@ fn counter_sets(
                     // the rows before any other member's first row, which no
                     // other member's row can conflict with.)
                     let name = m.source_name();
-                    for (labels, samples) in &series {
+                    for (labels, _, samples) in &series {
                         let rows = samples
                             .iter()
                             .filter(|x| (keep_from..=keep_to).contains(&x.ts))

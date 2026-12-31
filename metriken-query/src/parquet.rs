@@ -943,12 +943,17 @@ mod tests {
     /// Build a single-row-group parquet from explicit `(Field, ArrayRef)`
     /// pairs, in column order, with a fixed 1s sampling interval.
     fn build_table(field_specs: Vec<(Field, ArrayRef)>) -> Vec<u8> {
+        build_table_every(field_specs, 1000)
+    }
+
+    /// [`build_table`] with a declared interval of `interval_ms`.
+    fn build_table_every(field_specs: Vec<(Field, ArrayRef)>, interval_ms: u64) -> Vec<u8> {
         let fields: Vec<Field> = field_specs.iter().map(|(f, _)| f.clone()).collect();
         let arrays: Vec<ArrayRef> = field_specs.into_iter().map(|(_, a)| a).collect();
         let schema = Arc::new(Schema::new(fields));
         let kv = vec![KeyValue {
             key: "sampling_interval_ms".to_string(),
-            value: Some("1000".to_string()),
+            value: Some(interval_ms.to_string()),
         }];
         let props = WriterProperties::builder()
             .set_compression(Compression::UNCOMPRESSED)
@@ -1235,6 +1240,12 @@ mod tests {
     /// `reset` on.
     fn counter_table(from: u64, to: u64, every: u64, base: u64, reset: Option<u64>) -> Vec<u8> {
         let secs: Vec<u64> = (from..=to).step_by(every as usize).collect();
+        counter_table_at(&secs, 1, base, reset)
+    }
+
+    /// [`counter_table`] with rows at `secs`, declaring an interval of
+    /// `interval` seconds.
+    fn counter_table_at(secs: &[u64], interval: u64, base: u64, reset: Option<u64>) -> Vec<u8> {
         let ts: Vec<u64> = secs.iter().map(|s| s * 1_000_000_000).collect();
         let vals: Vec<u64> = secs
             .iter()
@@ -1243,16 +1254,19 @@ mod tests {
                 _ => base + s * 1000 + (s % 7) * 100,
             })
             .collect();
-        build_table(vec![
-            (
-                Field::new("timestamp", DataType::UInt64, false),
-                Arc::new(UInt64Array::from(ts)) as ArrayRef,
-            ),
-            (
-                counter_field("c"),
-                Arc::new(UInt64Array::from(vals)) as ArrayRef,
-            ),
-        ])
+        build_table_every(
+            vec![
+                (
+                    Field::new("timestamp", DataType::UInt64, false),
+                    Arc::new(UInt64Array::from(ts)) as ArrayRef,
+                ),
+                (
+                    counter_field("c"),
+                    Arc::new(UInt64Array::from(vals)) as ArrayRef,
+                ),
+            ],
+            interval * 1000,
+        )
     }
 
     /// Each series of `query` over 120 s to 500 s at 1 s, by labels.
@@ -1387,6 +1401,52 @@ mod tests {
             for (t, v) in &points[0].1 {
                 assert!(*v > 980.0 && *v < 1020.0, "from {start2}: {v} at {t}");
             }
+        }
+    }
+
+    /// Host a's file has a row every second and none from 401 s to 499 s;
+    /// host b's a row every 60 s, declared so. Each series' holes are judged
+    /// by its own file's interval, not the longest of the reader's: host a
+    /// reads the same beside b as alone, with no point in its outage.
+    #[test]
+    fn a_files_holes_are_judged_by_its_own_interval() {
+        let h = |n: &'static str| Labels::from(&[("host", n)][..]);
+        let fine = || {
+            let secs: Vec<u64> = (1..=400).chain(500..=900).collect();
+            counter_table_at(&secs, 1, 1 << 40, None)
+        };
+        let coarse: Vec<u64> = (60..=900).step_by(60).collect();
+        let alone = ParquetBuilder::new()
+            .bytes_labeled(fine(), h("a"))
+            .build()
+            .unwrap();
+        let both = ParquetBuilder::new()
+            .bytes_labeled(fine(), h("a"))
+            .bytes_labeled(counter_table_at(&coarse, 60, 1 << 41, None), h("b"))
+            .build()
+            .unwrap();
+        let points = |reader: &ParquetReader, query: &str, (from, to): (f64, f64)| {
+            let QueryResult::Matrix { result, .. } = reader
+                .query_range(query, from, to, 5.0)
+                .unwrap_or_else(|e| panic!("{query}: {e}"))
+            else {
+                panic!("{query}: not a matrix");
+            };
+            result
+                .into_iter()
+                .map(|s| (format!("{:?}", s.metric), s.values))
+                .collect::<Vec<_>>()
+        };
+        for query in [
+            "rate(c{host=\"a\"}[10s:5s])",
+            "irate(c{host=\"a\"}[10s:5s])",
+            "increase(c{host=\"a\"}[10s:5s])",
+            "deriv(c{host=\"a\"}[30s:5s])",
+        ] {
+            assert!(points(&both, query, (420.0, 490.0)).is_empty(), "{query}");
+            let got = points(&both, query, (100.0, 900.0));
+            assert!(!got.is_empty(), "{query}");
+            assert_eq!(got, points(&alone, query, (100.0, 900.0)), "{query}");
         }
     }
 }
