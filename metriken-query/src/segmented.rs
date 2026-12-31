@@ -4291,4 +4291,60 @@ pub(crate) mod tests {
             }
         }
     }
+
+    /// Two recordings that give one counter series of one label set each,
+    /// read by the batched scan: one ends at 1300 s, the other counts from
+    /// 1e12 and runs on. A rate over them is each series' own, as with the
+    /// recordings labelled apart, in either order: the one that has ended
+    /// does not interpolate to the other's first row after the range.
+    #[test]
+    fn a_scan_of_two_recordings_of_one_label_set_keeps_their_next_rows_apart() {
+        use metriken_storage::labeled::LabeledSource;
+        use metriken_storage::recordings::RecordingsSource;
+        const S: u64 = 1_000_000_000;
+        let open = |to: u64, base: u64, slope: u64, host: Option<&str>| -> Arc<dyn DataSource> {
+            let rows: Vec<(u64, u64)> = (1000..=to).map(|t| (t * S, base + t * slope)).collect();
+            let pool = BufferPool::new(16 << 20);
+            let reader =
+                SegmentedParquetReader::open_bytes_with_pool(vec![segment("c", &[], &rows)], pool)
+                    .unwrap();
+            let source = Arc::clone(&reader.source) as Arc<dyn DataSource>;
+            match host {
+                Some(h) => Arc::new(LabeledSource::new(source, Labels::from(&[("host", h)][..]))),
+                None => source,
+            }
+        };
+        let points = |engine: &QueryEngine, query: &str| {
+            let result = engine.query_range(query, 1290.0, 1400.0, 1.0).unwrap();
+            let QueryResult::Matrix { result, .. } = result else {
+                panic!("{query}: {result:?}");
+            };
+            let mut by: std::collections::BTreeMap<u64, Vec<f64>> = Default::default();
+            for series in result {
+                for (t, v) in series.values {
+                    by.entry(t as u64).or_default().push(v);
+                }
+            }
+            for values in by.values_mut() {
+                values.sort_by(f64::total_cmp);
+            }
+            by
+        };
+        for swap in [false, true] {
+            let engine = |labelled: bool| {
+                let a = open(1300, 1_000_000, 100, labelled.then_some("a"));
+                let b = open(1600, 1_000_000_000_000, 300, labelled.then_some("b"));
+                let children = if swap { vec![b, a] } else { vec![a, b] };
+                QueryEngine::new(Arc::new(RecordingsSource::new(children)))
+            };
+            let (duplicate, distinct) = (engine(false), engine(true));
+            for query in ["rate(c[1m])", "irate(c[1m])"] {
+                assert_eq!(
+                    points(&duplicate, query),
+                    points(&distinct, query),
+                    "{query}, swap={swap}"
+                );
+            }
+        }
+    }
 }

@@ -29,6 +29,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   comparisons, `and`, `on`, a function of a subquery of it other than
   `rate`, `irate` and `increase`, …) are refused, with an error that
   suggests `sum(rate(c[1m]))` instead.
+- **Fixed:** of two series with the same labels (two unlabelled files of a
+  `ParquetBuilder`, or two recordings of one label set), the one that has
+  ended no longer takes the other's next sample. In metriken-query 0.50.2
+  through 0.54.1, `rate`, `irate` and `increase` of it after its last row
+  (and `*_over_time` of those) were interpolated towards the other series'
+  values, by billions per second where the two counted from far apart,
+  depending on the order of the files. Series that share a label set now
+  get no sample after the range's end, as a series with no later row does.
 
 ### metriken-query 0.54.1
 

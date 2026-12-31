@@ -371,6 +371,29 @@ fn next_samples(
     found
 }
 
+/// The label sets of `series` that occur once, which is what
+/// [`next_samples`] is asked for. Its samples are keyed by labels, so of two
+/// series with one label set (two unlabelled files of a
+/// `MultiParquetSource`) the first listed would take whichever's sample came
+/// first, and a series that has ended would interpolate to the other's next
+/// sample. Such a series gets no next sample, as one with no row after the
+/// range's end does. Distinct label sets cost nothing more than the set.
+fn once<'l>(
+    series: impl Iterator<Item = &'l crate::labels::Labels>,
+) -> std::collections::HashSet<&'l crate::labels::Labels> {
+    let mut want = std::collections::HashSet::new();
+    let mut repeated = Vec::new();
+    for labels in series {
+        if !want.insert(labels) {
+            repeated.push(labels);
+        }
+    }
+    for labels in repeated {
+        want.remove(labels);
+    }
+    want
+}
+
 /// The bounds [`next_samples`] reads between: rows after the first and at
 /// or before the second. `None` when no row can be there, which is the case
 /// for a range that ends at or after the source's last row.
@@ -395,7 +418,7 @@ fn next_for_scan(
     if next_bounds(source, span, after_ns).is_none() {
         return vec![None; scan.series.len()];
     }
-    let want = scan.series.iter().map(|s| &s.labels).collect();
+    let want = once(scan.series.iter().map(|s| &s.labels));
     let mut next = next_samples(source, name, filter, span, after_ns, &want);
     scan.series
         .iter()
@@ -3683,7 +3706,7 @@ where
             // a raw read ends at the range's end.
             if ctx.rate_mode == RateMode::Grid {
                 let (from, span) = ctx.next_from();
-                let want = streams.iter().map(|s| &s.labels).collect();
+                let want = once(streams.iter().map(|s| &s.labels));
                 let mut next = next_samples(from, metric_name, filter, span, ctx.end_ns, &want);
                 for stream in &mut streams {
                     if let Some(after) = next.remove(&stream.labels) {
@@ -5723,7 +5746,7 @@ fn group_increase_rows(
         None => Vec::new(),
     };
     let labels: Vec<crate::labels::Labels> = series.iter().map(|(l, _)| l.clone()).collect();
-    let want: std::collections::HashSet<&crate::labels::Labels> = labels.iter().collect();
+    let want = once(labels.iter());
     let mut next = next_samples(
         m.source.as_ref(),
         name,
