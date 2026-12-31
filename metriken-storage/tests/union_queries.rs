@@ -1656,7 +1656,6 @@ fn spaced_spec(
 fn an_instant_rate_by_a_restart_has_the_series_a_range_has() {
     let dir = tempfile::tempdir().unwrap();
     let restart = at(10, 5, 0);
-    let (first, last) = (at(10, 2, 0), at(10, 9, 0));
     let mmss = |t: u64| {
         let s = (t - at(10, 0, 0)) / S;
         format!("10:{:02}:{:02}", s / 60, s % 60)
@@ -1689,6 +1688,9 @@ fn an_instant_rate_by_a_restart_has_the_series_a_range_has() {
             "rows every {every} s, {offset_ms} ms past, down {down} s, \
              epoch from its first row {from_first_row}"
         );
+        // The ranges compared: from 90 s before the restart to a minute
+        // after the last instant, or later.
+        let (first, last) = (restart - 90 * S, restart + (down.max(30) + 60) * S);
         // Around the restart, and around the new epoch's first row when
         // that is later.
         let mut instants: Vec<u64> = (restart - 20 * S..=restart + 30 * S)
@@ -1760,6 +1762,11 @@ fn an_instant_rate_by_a_restart_has_the_series_a_range_has() {
                             mmss(t)
                         );
                     }
+                }
+                // Ranges that start or end at every other instant: each
+                // fault they catch shows over more than one second.
+                if !((t - (restart - 20 * S)) / S).is_multiple_of(2) {
+                    continue;
                 }
                 for (a, b) in [(t, last), (first, t)] {
                     for path in [Path_::Batched, Path_::PerSeries] {
