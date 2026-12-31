@@ -845,10 +845,11 @@ fn a_restart_is_a_counter_reset_without_a_spike() {
 }
 
 /// `rate` and `irate` of a subquery of a counter whose producer restarts
-/// read each epoch's inner points apart, as the selector reads each epoch
-/// as a member of its own: on the restart fixture, at the multiples of the
-/// subquery's step, `rate(cpu_cycles[1m:5s])` and `irate(cpu_cycles[1m:5s])`
-/// are `rate(cpu_cycles[1m])`, with no spike from the rebase; every point
+/// read one increase so far across the restart, which rises by nothing
+/// there: on the restart fixture, at the multiples of the subquery's step,
+/// `rate(cpu_cycles[1m:5s])` and `irate(cpu_cycles[1m:5s])` are
+/// `rate(cpu_cycles[1m])`, or up to 1/60 less while the window spans the
+/// restart, with no spike from the rebase; every point
 /// of those and of `increase(cpu_cycles[1m:5s])` is within 1e6 (the rebase
 /// as an increase would be 5e9). At the restart, where the selector has no
 /// point, the subquery's `rate` has one: the counter's increase so far
@@ -1572,8 +1573,8 @@ fn a_restart_with_downtime_reads_no_reset_where_the_rows_stop() {
         let points = &full[&Labels::new()];
         assert!(points.iter().any(|p| ns(p.0) == restart + 5 * S), "{query}");
     }
-    // A subquery nested in the inner expression finds its own edges within
-    // each evaluation, and gives the same points whatever its span.
+    // A subquery nested in the inner expression looks ahead within each
+    // evaluation, and gives the same points whatever its span.
     for query in [
         "rate(sum(rate(cpu_cycles[30s:5s]))[1m:5s])",
         "irate(max_over_time(rate(cpu_cycles[1m])[30s:5s])[1m:5s])",
@@ -1666,13 +1667,12 @@ fn a_late_first_row_past_the_query_end_does_not_move_a_point() {
     }
 }
 
-/// An epoch that holds no counter row has no edge of its own: a source
+/// An epoch that holds no counter row changes nothing: a source
 /// whose epoch e2 (10:05:00 to 10:05:05, gauge rows only) sits between e1
 /// and e3 gives the same points of `rate`, `increase` and `irate` of
 /// `cpu_cycles[1m:7s]` and of `sum(cpu_cycles)[1m:5s]` as the same rows
 /// with e2's span in e1. The inner point at 10:05:03 (a multiple of 7 s)
-/// reads e1's last row, which e3's first row follows within the hold, so it
-/// stays with e1's points.
+/// reads e1's last row, which e3's first row follows within the hold.
 #[test]
 fn an_epoch_with_no_counter_row_keeps_the_points_that_read_the_one_before() {
     let dir = tempfile::tempdir().unwrap();
@@ -1913,9 +1913,9 @@ fn a_gap_inside_an_epoch_and_a_copys_end_are_no_stop() {
 /// 150 s (the hold 150 s), host a's from 10:00:00 and host b's from
 /// 10:00:30, so that the hosts' last rows differ, `rate`, `increase` and
 /// `irate` of `cpu_cycles[1m:5s]` and `sum(cpu_cycles)[1m:5s]` give the
-/// 7-minute range's points as instants every 5 s and as 30 s ranges,
-/// though a short query reads rows only up to twice the range past its
-/// end.
+/// 7-minute range's points as instants every 5 s and as 30 s ranges: a
+/// short query reads rows up to the range and a step, or twice the
+/// counter's interval if longer, plus twice the interval, past its ends.
 #[test]
 fn rows_further_apart_than_the_range_are_no_stop() {
     let dir = tempfile::tempdir().unwrap();
@@ -2021,12 +2021,10 @@ fn assert_points_close(got: &[(f64, f64)], want: &[(f64, f64)], what: &str) {
 
 /// Hosts a, b and c with rows off the step grid (every 7 s from 10:00, and
 /// every second at 370 ms past it); a restarts at 10:05:00 and c at
-/// 10:06:30, each with its rows stopped for 12 s, and b never restarts. A
-/// restart is found to feed a series by evaluating the inner expression
-/// with and without its source over one span, so host b's series of `rate`
-/// and `irate` of `sum by (host) (...)[1m:5s]` is the same as over the
-/// same archive with no restart, and each instant from 10:04 to 10:08:20
-/// gives the 10:02 to 10:09 range's point.
+/// 10:06:30, each with its rows stopped for 12 s, and b never restarts.
+/// Host b's series of `rate` and `irate` of `sum by (host) (...)[1m:5s]`
+/// is the same as over the same archive with no restart, and each instant
+/// from 10:04 to 10:08:20 gives the 10:02 to 10:09 range's point.
 #[test]
 fn a_restart_leaves_another_hosts_series_alone_with_rows_off_the_grid() {
     let dir = tempfile::tempdir().unwrap();
@@ -2256,11 +2254,10 @@ fn increase_of_a_subquery_after_a_restart_counts_from_inner_point_to_inner_point
     }
 }
 
-/// `increase` of a subquery across a restart sums each epoch's part's own
+/// `increase` of a subquery across a restart sums each epoch's own
 /// increase within the window, as `increase` of the selector sums each
 /// epoch's: with an inner point at each row (`[1m:1s]`), of a counter
-/// whose rate varies, the two agree at every second but the restart's,
-/// where the subquery has none.
+/// whose rate varies, the two agree at every second.
 #[test]
 fn increase_of_a_subquery_across_a_restart_sums_each_epochs_part() {
     let dir = tempfile::tempdir().unwrap();
@@ -2275,13 +2272,8 @@ fn increase_of_a_subquery_across_a_restart_sums_each_epochs_part() {
     let subquery = one_series(&reader, "increase(cpu_cycles[1m:1s])", window);
     let mut compared = 0;
     for &(t, want) in &selector.points {
-        let got = subquery.points.iter().find(|p| p.0 == t).map(|p| p.1);
-        // At the restart itself the subquery has no point: the part before
-        // it stops a step past its last inner point, and the part after
-        // answers from its second.
-        let Some(got) = got else {
-            assert_eq!(ns(t), restart, "no point at {}", (ns(t) - BASE) / S);
-            continue;
+        let Some(got) = subquery.points.iter().find(|p| p.0 == t).map(|p| p.1) else {
+            panic!("no point at {}", (ns(t) - BASE) / S);
         };
         assert!(
             (got - want).abs() <= 1e-9 * want.abs(),
