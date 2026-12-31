@@ -32,11 +32,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Fixed:** a query that ends at or past about 1.8446744074e10 s (the
   year 2554, where nanoseconds in a `u64` end), such as one given a time
   in milliseconds where seconds are expected, now returns. A range query
-  of a gauge function (`max_over_time(g[580y])`, `deriv`, `idelta`, …)
-  whose steps passed that time, and an instant or range query of a
-  function of such a subquery (`irate(c[580y:580y])`,
-  `max_over_time(rate(c[1m])[580y:580y])`), ran without end. In
-  metriken-query 0.24.0 through 0.54.1.
+  of a gauge (`g`, `sum(g)`, `deriv(g[5m])`, `idelta(g[5m])`) whose steps
+  passed that time, and an instant query of such a function whose window
+  held rows (`deriv(g[580y])` at 1e12), ran without end, in
+  metriken-query 0.24.0 through 0.54.1; the same for the other
+  `*_over_time` functions and a `*_over_time` function of a subquery
+  (`max_over_time(rate(c[1m])[580y:580y])`) in 0.51.0 through 0.54.1, and
+  for `predict_linear` in 0.54.0 through 0.54.1. `predict_linear` over a
+  window that reaches back more than 292 years from a time past
+  9.2233720369e9 s (`predict_linear(g[580y], 60)` at 9.3e9 s, rows at
+  1.7e9 s) no longer panics in a debug build; a release build gives the
+  value it gave before.
 
 ### metriken-query 0.54.1
 
