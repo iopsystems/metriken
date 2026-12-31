@@ -3725,6 +3725,48 @@ mod tests {
         assert_eq!(counter_reach(65 * S, 60 * S), 240 * S);
     }
 
+    /// Merging a member's streams of one label set is linear in series:
+    /// four times the series, each read as two streams, take well under
+    /// sixteen times as long.
+    #[test]
+    fn a_members_streams_are_merged_in_time_linear_in_series() {
+        let member = |n: usize| {
+            let series = (0..n)
+                .flat_map(|k| {
+                    let labels = Labels::from(&[("cpu", k.to_string().as_str())][..]);
+                    [
+                        (labels.clone(), samples(0..=2, |s| s)),
+                        (labels, samples(3..=5, |s| s)),
+                    ]
+                })
+                .collect();
+            CounterRows {
+                epoch: Some("e".to_string()),
+                interval_ns: S,
+                merge: true,
+                series,
+            }
+        };
+        let best = |n: usize| {
+            (0..3)
+                .map(|_| {
+                    let m = member(n);
+                    let started = std::time::Instant::now();
+                    let all = counter_series(vec![m], 65 * S).unwrap();
+                    let took = started.elapsed();
+                    assert_eq!(all.len(), n);
+                    took
+                })
+                .min()
+                .unwrap()
+        };
+        let (small, large) = (best(2_000), best(8_000));
+        assert!(
+            large < small * 10,
+            "four times the series took {large:?} against {small:?}"
+        );
+    }
+
     /// Taking a copy's rows outside another's runs is linear in rows when
     /// the other copy has a hole every few rows: the work of four times the
     /// rows is well under sixteen times that of one.
