@@ -3842,4 +3842,22 @@ mod tests {
         assert_eq!(cs.raw_at(605 * S), Some((600_000.0, false)));
         assert_eq!(rise(&cs, 600, 610), 10_000.0);
     }
+
+    /// Where a finer copy has a hole (1 s rows, none from 101 s to 109 s)
+    /// and a coarser copy's own rows span it no hole apart (5 s rows), the
+    /// coarser copy's row at 105 s is taken and the values between rows are
+    /// the rows', held, not interpolated across a hole.
+    #[test]
+    fn a_copy_whose_rows_span_a_hole_leaves_no_hole() {
+        let cs = one(
+            vec![
+                rows_member(Some("e"), 1, (0..=100).chain(110..=200), |s| s * 1000),
+                rows_member(Some("e"), 5, (0..=200).step_by(5), |s| s * 1000),
+            ],
+            65,
+        );
+        assert_eq!(cs.raw_at(102 * S), Some((100_000.0, false)));
+        assert_eq!(cs.raw_at(107 * S), Some((105_000.0, false)));
+        assert_eq!(rise(&cs, 100, 110), 10_000.0);
+    }
 }

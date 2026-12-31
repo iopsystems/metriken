@@ -11842,3 +11842,95 @@ fn an_outer_look_ahead_does_not_count_toward_a_nested_subquerys_cap() {
     result.unwrap_or_else(|e| panic!("{q}: {e}"));
     assert_eq!(count, 2, "{q}");
 }
+
+/// A counter with a row every 60 s, each a few milliseconds later than the
+/// last, in a source whose interval is 1 s: under `[1m:5s]` consecutive
+/// rows are a hole apart but within the range and one step, so they are
+/// joined, and `rate` reads the counter's 10 a second at every point,
+/// where without the step they would give no point.
+#[test]
+fn rows_a_little_further_apart_than_the_range_are_joined() {
+    let mut source = Memory::new(1000);
+    let ts: Vec<u64> = (0..=20u64)
+        .map(|k| (1000 + 60 * k) * 1_000_000_000 + k * 3_000_000)
+        .collect();
+    source.add_counter(
+        "c",
+        Counter {
+            labels: Labels::default(),
+            timestamps: ts.clone(),
+            values: ts.iter().map(|t| t / 100_000_000).collect(),
+            windows: None,
+        },
+    );
+    let engine = QueryEngine::new(Arc::new(source));
+    for q in ["rate(c[1m:5s])", "rate(sum(c)[1m:5s])"] {
+        let points = range_values(&engine, q, 1200.0, 2000.0, 20.0);
+        assert_eq!(points.len(), 1, "{q}");
+        assert_eq!(points[0].len(), 41, "{q}");
+        for (t, v) in &points[0] {
+            // Within the rounding of the values to whole tenths of a second.
+            assert!((v - 10.0).abs() < 1e-3, "{q} at {t}: {v}");
+        }
+    }
+}
+
+/// A series whose first inner point is past the query's end, within the
+/// look-ahead (`x="b"` from 1210 s, the query ending at 1200 s), is not one
+/// of the query's: it has no point there, and no series of its own.
+#[test]
+fn a_series_that_starts_past_the_end_is_not_in_the_result() {
+    let mut source = Memory::new(1000);
+    for (x, from) in [("a", 1000u64), ("b", 1210)] {
+        let secs: Vec<u64> = (from..=1400).collect();
+        source.add_counter(
+            "c",
+            Counter {
+                labels: make_labels(&[("x", x)]),
+                timestamps: secs.iter().map(|s| s * 1_000_000_000).collect(),
+                values: secs.iter().map(|s| s * 10).collect(),
+                windows: None,
+            },
+        );
+    }
+    let engine = QueryEngine::new(Arc::new(source));
+    for q in [
+        "rate(c[1m:5s])",
+        "increase(c[1m:5s])",
+        "irate(c[1m:5s])",
+        "deriv(c[1m:5s])",
+        "rate(rate(c[10s])[1m:5s])",
+        r#"label_replace(rate(c[1m:5s]), "x", "a", "x", ".*")"#,
+    ] {
+        let got = range_by_x(&engine, q, 1100.0, 1200.0, 1.0);
+        assert_eq!(got.keys().collect::<Vec<_>>(), vec!["a"], "{q}");
+        let QueryResult::Vector { result, .. } = engine.query(q, Some(1200.0)).unwrap() else {
+            panic!("{q}: not a vector");
+        };
+        assert_eq!(result.len(), 1, "{q}");
+    }
+    // With only `b`, no series is there before the query's end.
+    let mut source = Memory::new(1000);
+    let secs: Vec<u64> = (1210..=1400).collect();
+    source.add_counter(
+        "c",
+        Counter {
+            labels: make_labels(&[("x", "b")]),
+            timestamps: secs.iter().map(|s| s * 1_000_000_000).collect(),
+            values: secs.iter().map(|s| s * 10).collect(),
+            windows: None,
+        },
+    );
+    let engine = QueryEngine::new(Arc::new(source));
+    for q in [
+        "absent(rate(c[1m:5s]))",
+        "count(rate(c[1m:5s])) or vector(0)",
+    ] {
+        let got = range_by_x(&engine, q, 1100.0, 1200.0, 1.0);
+        let want = if q.starts_with("absent") { 1.0 } else { 0.0 };
+        assert_eq!(got.len(), 1, "{q}: {got:?}");
+        let points = got.values().next().unwrap();
+        assert_eq!(points.len(), 101, "{q}");
+        assert!(points.iter().all(|p| p.1 == want), "{q}: {points:?}");
+    }
+}

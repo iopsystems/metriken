@@ -3172,12 +3172,9 @@ fn evaluate_with_lookahead(
     let (mut series, mut next) = (Vec::with_capacity(all.len()), Vec::new());
     for (labels, mut ts, mut vs, mut fs) in all {
         let k = ts.partition_point(|t| *t <= after_ns);
+        // A series with points only past `after_ns` is kept with none: it
+        // gives no point.
         let ahead = ts.get(k).map(|t| (*t, vs[k], fs[k]));
-        if k == 0 && ahead.is_some() {
-            // A series with points only past `after_ns` is not one of
-            // the points up to it.
-            continue;
-        }
         ts.truncate(k);
         vs.truncate(k);
         fs.truncate(k);

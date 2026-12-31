@@ -6118,7 +6118,7 @@ fn three_copies_that_disagree_read_the_true_rate_in_every_window() {
 /// kept from a row interval before the subquery's first inner point, so a
 /// query of `[30s:5s]` starting 40 s after the row gives none, as the
 /// selector's `rate` over 30 s does, and one starting 30 s after it gives
-/// the notice.
+/// the notice. Rows whose windows differ give none.
 #[test]
 fn a_subquery_of_a_counter_reports_a_conflict() {
     let dir = tempfile::tempdir().unwrap();
@@ -6159,6 +6159,19 @@ fn a_subquery_of_a_counter_reports_a_conflict() {
     ] {
         assert_eq!(notices_from(query, after(40), e), vec![], "{query}");
         assert_eq!(notices_from(query, after(30), e), want, "{query}");
+    }
+    // Rows at one time with different acquisition windows are two reads,
+    // not a conflict, as for the selector.
+    let rewindowed = conflict_archive(dir.path(), "rewindowed.dendro", cycles_rewindowed);
+    for query in [
+        "sum(rate(cpu_cycles[3s]))",
+        "rate(sum(cpu_cycles)[1m:5s])",
+        "deriv(cpu_cycles[1m:5s])",
+    ] {
+        let got = rewindowed
+            .query_range(query, s, e, 1.0)
+            .unwrap_or_else(|e| panic!("{query}: {e}"));
+        assert!(got.notices().is_empty(), "{query}: {:?}", got.notices());
     }
 }
 
