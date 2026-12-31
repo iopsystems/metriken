@@ -2259,7 +2259,7 @@ fn increase_of_a_subquery_after_a_restart_counts_from_inner_point_to_inner_point
 /// epoch's: with an inner point at each row (`[1m:1s]`), of a counter
 /// whose rate varies, the two agree at every second.
 #[test]
-fn increase_of_a_subquery_across_a_restart_sums_each_epochs_part() {
+fn increase_of_a_subquery_across_a_restart_agrees_with_the_selector() {
     let dir = tempfile::tempdir().unwrap();
     let restart = at(10, 5, 0);
     let reader = archive(
@@ -5888,12 +5888,13 @@ fn a_coarser_copy_answers_inside_a_finer_ones_hole() {
     assert!((s.points[0].1 - 1000.0).abs() < 1e-6, "{:?}", s.points);
 }
 
-/// Two copies of one process with rows each second for 3 hours: reading
-/// `rate(sum(cpu_cycles)[1m:5s])` and `deriv` of the subquery over them
-/// takes each copy's rows outside the other's runs by a search, in well
-/// under a second, where a scan of every run per row took seconds here.
+/// Two copies of one process with rows each second for 3 hours, half a
+/// second apart: `rate(sum(cpu_cycles)[1m:5s])` and `deriv` of the
+/// subquery count them once, 1000 a second at every point. (That taking a
+/// copy's rows is linear in rows is `per_source`'s
+/// `copies_with_many_holes_are_taken_in_time_linear_in_rows`.)
 #[test]
-fn copies_of_a_long_recording_are_read_in_time_linear_in_rows() {
+fn copies_of_a_long_recording_count_once() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("long.dendro");
     let end = at(13, 0, 0);
@@ -5921,13 +5922,151 @@ fn copies_of_a_long_recording_are_read_in_time_linear_in_rows() {
         "rate(sum(cpu_cycles)[1m:5s])",
         "deriv(sum(cpu_cycles)[1m:5s])",
     ] {
-        let started = std::time::Instant::now();
-        let r = reader
-            .query_range(query, at(10, 1, 0) as f64 / 1e9, end as f64 / 1e9, 60.0)
-            .unwrap();
-        let took = started.elapsed();
-        assert!(matches!(r, QueryResult::Matrix { .. }), "{query}");
-        assert!(took < Duration::from_secs(1), "{query}: {took:?}");
+        let s = one_series(&reader, query, (at(10, 1, 0), end, 60.0));
+        assert_eq!(s.points.len(), 180, "{query}");
+        for p in &s.points {
+            assert!((p.1 - 1000.0).abs() < 1e-6, "{query}: {p:?}");
+        }
+    }
+}
+
+/// Every point of `query` over 10:02 to 10:09 on `reader` is `want`, to
+/// within 1e-9 of it, there is at least one, and the points do not depend
+/// on the range's start or end, nor differ from instants, around `hot`.
+fn assert_window_independent_at(reader: &ArchiveReader, query: &str, want: f64, hot: &[u64]) {
+    let s = one_series(reader, query, (at(10, 2, 0), at(10, 9, 0), 1.0));
+    assert!(!s.points.is_empty(), "{query}: no points");
+    for &(t, v) in &s.points {
+        assert!(
+            (v - want).abs() <= 1e-9 * want,
+            "{query} at +{}s: {v}, want {want}",
+            (ns(t) - at(10, 0, 0)) / S
+        );
+    }
+    assert_start_and_end_independent(reader, query, hot);
+}
+
+/// A counter whose rows go from each second to each minute at 10:05, or
+/// from each minute to each second: each decision about two rows reads only
+/// rows a bounded time from them, so `rate`, `increase` and `irate` of the
+/// subquery give the same points as ranges of any start and end and as
+/// instants, and every point is the counter's 1000 a second. Rows a minute
+/// apart are further apart than `[30s:5s]` joins (35 s) and twice the
+/// counter's interval (about 1 s), so that subquery has no points among
+/// them.
+#[test]
+fn a_change_of_row_interval_gives_the_same_points_in_every_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mid, end) = (at(10, 5, 0), at(10, 12, 0));
+    let cat = |a: Vec<u64>, b: Vec<u64>| -> Vec<u64> { a.into_iter().chain(b).collect() };
+    let cases = [
+        (
+            "fine_then_coarse",
+            cat(rows(at(10, 0, 0), mid, S), rows(mid + MIN, end, MIN)),
+        ),
+        (
+            "coarse_then_fine",
+            cat(rows(at(10, 0, 0), mid, MIN), rows(mid + S, end, S)),
+        ),
+    ];
+    for (name, rw) in cases {
+        let reader = archive(
+            dir.path(),
+            name,
+            &[counting("a", &[("e", at(10, 0, 0))], rw, |ns| ns / MS)],
+        );
+        let hot = [mid, mid + MIN];
+        for (query, want) in [
+            ("rate(sum(cpu_cycles)[30s:5s])", 1000.0),
+            ("rate(sum(cpu_cycles)[1m:5s])", 1000.0),
+            ("increase(cpu_cycles[2m:10s])", 120_000.0),
+            ("irate(sum(cpu_cycles)[1m:5s])", 1000.0),
+        ] {
+            assert_window_independent_at(&reader, query, want, &hot);
+        }
+    }
+}
+
+/// A series with a row each 120 s in a table with a row each second (the
+/// counter's interval): under `[30s:5s]` its rows are neither within twice
+/// the interval nor within the join (35 s) of each other, so it adds
+/// nothing and the sum is the other series' 10 a second; under `[3m:15s]`
+/// they are joined and the sum is 1010. Either way the points do not depend
+/// on the window.
+#[test]
+fn a_series_rarer_than_its_tables_rows_gives_the_same_points_in_every_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let read = |ts: u64| {
+        let s = (ts - BASE) / S;
+        let mut counters = vec![("cpu_cycles/cpu=0", 1_000_000 + s * 10)];
+        if s % 120 == 0 {
+            counters.push(("cpu_cycles/cpu=1", 1_000_000 + s * 1000));
+        }
+        Read {
+            counters,
+            gauges: Vec::new(),
+            histograms: Vec::new(),
+            window: MS,
+        }
+    };
+    let reader = archive(
+        dir.path(),
+        "sparse",
+        &[spec(
+            &[("host", "a")],
+            &[("e", at(10, 0, 0))],
+            rows(at(10, 0, 0), at(10, 14, 0), S),
+            read,
+        )],
+    );
+    let hot = [at(10, 4, 0), at(10, 6, 0)];
+    assert_window_independent_at(&reader, "rate(sum(cpu_cycles)[30s:5s])", 10.0, &hot);
+    assert_window_independent_at(&reader, "rate(sum(cpu_cycles)[3m:15s])", 1010.0, &hot);
+}
+
+/// Three copies of one process: the first with rows each second to 10:05,
+/// the second with a row at 10:00 and rows each second from 10:05:10, the
+/// third with a row each minute, 5 s before it. One copy at a time reads a
+/// billion ahead of the others. The hand-over from the first to the second
+/// lies inside the third's rows, which give the increase across it, so
+/// `rate(sum(cpu_cycles)[1m:5s])` is 1000 at every point, ranges and
+/// instants alike, whichever copy is ahead.
+#[test]
+fn three_copies_that_disagree_read_the_true_rate_in_every_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let (seam, end) = (at(10, 5, 0), at(10, 12, 0));
+    for ahead in 0..3usize {
+        let count = move |copy: usize| {
+            let offset = if copy == ahead { 1_000_000_000 } else { 0 };
+            move |ns: u64| ns / MS + offset
+        };
+        let epoch = [("e", at(10, 0, 0))];
+        let third: Vec<u64> = std::iter::once(at(10, 0, 0))
+            .chain(rows(at(10, 1, 0), end, MIN).into_iter().map(|t| t - 5 * S))
+            .collect();
+        let reader = archive(
+            dir.path(),
+            &format!("three{ahead}"),
+            &[
+                counting("a", &epoch, rows(at(10, 0, 0), seam, S), count(0)),
+                counting(
+                    "a",
+                    &epoch,
+                    std::iter::once(at(10, 0, 0))
+                        .chain(rows(seam + 10 * S, end, S))
+                        .collect(),
+                    count(1),
+                ),
+                counting("a", &epoch, third, count(2)),
+            ],
+        );
+        assert_eq!(reader.read_groups().len(), 1);
+        for (query, want) in [
+            ("rate(sum(cpu_cycles)[1m:5s])", 1000.0),
+            ("increase(sum(cpu_cycles)[1m:5s])", 60_000.0),
+        ] {
+            assert_window_independent_at(&reader, query, want, &[seam + 5 * S]);
+        }
     }
 }
 
