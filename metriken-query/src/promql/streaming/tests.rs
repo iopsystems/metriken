@@ -968,7 +968,7 @@ fn a_range_of_585_years_reads_back_past_time_0_from_every_source() {
         }
     };
     let segmented = crate::SegmentedParquetReader::open_bytes_with_pool(
-        vec![rows_parquet(FROM, DAY, 0, 60).into()],
+        vec![rows_parquet(FROM, DAY, 0, 60)],
         BufferPool::new(16 << 20),
     )
     .unwrap();
