@@ -2752,9 +2752,9 @@ fn refused_sum_of_pair(outer: &str) -> QueryError {
 /// Under `rate`, `irate` and `increase`, an `expr` that reads a bare counter
 /// ([`classify`]) is evaluated a second time with each counter read as its
 /// increase so far ([`CounterValues::Adjusted`]), over the grid and as far
-/// as the series' next inner points past it (over the grid alone where
-/// that fails), and each inner point takes its value from there, so a sum
-/// of counters never drops when one stops or restarts.
+/// as the series' next inner points past it, and each inner point takes
+/// its value from there, so a sum of counters never drops when one stops
+/// or restarts.
 /// A function of those values reads only their differences, so where their
 /// zero lies does not matter. A value below the inner point before it (a
 /// float's rounding) is raised to it.
@@ -4901,32 +4901,49 @@ fn scan_counter_rows(
 /// every segment again for each series once they do not fit the buffer
 /// pool. Both list a label set's series in the same order (a composed
 /// source's children in turn), so the k-th series of a label set takes the
-/// k-th stream's interval; where the counts differ (`counters` leaves out a
-/// series with no row in the read), each takes the longest of its label
-/// set's.
+/// k-th stream's interval.
+///
+/// `counters` leaves out a series with no row in `[lo, hi]`; the streams do
+/// not. Where a label set's counts differ (two composed archives of one
+/// label set, the read reaching rows of only one), its streams with no row
+/// in `[lo, hi]` are dropped first, so each series is judged by its own
+/// archive's interval, as in a longer read. Only there is a stream pulled,
+/// and only to its first row in the read: one that has rows stops there,
+/// one that has none fetches only segments that touch the read. Both read the same rows, so the counts then agree; if
+/// they still do not (a source whose two listings disagree), each series of
+/// that label set takes the longest interval of the streams left.
 fn stream_intervals(
     streams: Option<Vec<crate::types::CounterStream<'_>>>,
     series: &[crate::types::CounterStream<'_>],
+    (lo, hi): (u64, u64),
 ) -> Vec<Option<f64>> {
     use std::collections::HashMap;
-    let mut by: HashMap<crate::labels::Labels, Vec<Option<f64>>> = HashMap::new();
+    let mut by: HashMap<crate::labels::Labels, Vec<crate::types::CounterStream<'_>>> =
+        HashMap::new();
     for s in streams.into_iter().flatten() {
-        by.entry(s.labels).or_default().push(s.interval);
+        by.entry(s.labels.clone()).or_default().push(s);
     }
     let mut count: HashMap<&crate::labels::Labels, usize> = HashMap::new();
     for s in series {
         *count.entry(&s.labels).or_default() += 1;
     }
+    for (labels, streams) in &mut by {
+        if count.get(labels).is_some_and(|n| *n != streams.len()) {
+            // `counters` leaves out a series with no row in the read; drop
+            // its stream, found by having no row there.
+            streams.retain_mut(|s| s.samples.any(|x| (lo..=hi).contains(&x.ts)));
+        }
+    }
     let mut taken: HashMap<&crate::labels::Labels, usize> = HashMap::new();
     series
         .iter()
         .map(|s| {
-            let intervals = by.get(&s.labels)?;
+            let streams = by.get(&s.labels)?;
             let k = taken.entry(&s.labels).or_default();
             *k += 1;
-            match intervals.len() == count[&s.labels] {
-                true => intervals[*k - 1],
-                false => intervals.iter().flatten().copied().reduce(f64::max),
+            match streams.len() == count[&s.labels] {
+                true => streams[*k - 1].interval,
+                false => streams.iter().filter_map(|s| s.interval).reduce(f64::max),
             }
         })
         .collect()
@@ -4980,7 +4997,7 @@ fn counter_sets(
                     .map(crate::types::CounterStream::from)
                     .collect();
                 let streams = source.counter_streams(metric_name, &selection.filter, lo, hi);
-                let intervals = stream_intervals(streams, &series);
+                let intervals = stream_intervals(streams, &series, (lo, hi));
                 let series = series.into_iter().zip(intervals).map(|(s, interval)| {
                     let samples = s.samples.filter(|x| (lo..=hi).contains(&x.ts)).collect();
                     (s.labels, interval, samples)
@@ -5784,5 +5801,79 @@ mod adjust_tests {
         assert_eq!(vs, &vec![1e17, 1e17, 1e17 + 16.0, 1e17 + 32.0]);
         assert_eq!(fs, &vec![false, true, true, false]);
         assert_eq!(next[0], Some((25, 1e17 + 32.0, false)));
+    }
+}
+
+#[cfg(test)]
+mod interval_tests {
+    use super::stream_intervals;
+    use crate::labels::Labels;
+    use crate::types::{CounterSample, CounterStream, CounterValue};
+
+    /// A stream of `labels` with `interval` and rows at `ts`.
+    fn stream(labels: &Labels, interval: f64, ts: &[u64]) -> CounterStream<'static> {
+        let samples: Vec<CounterSample> = ts
+            .iter()
+            .map(|&ts| CounterSample {
+                ts,
+                value: CounterValue::Int(ts),
+                window: None,
+            })
+            .collect();
+        CounterStream {
+            labels: labels.clone(),
+            windowed: false,
+            float: false,
+            interval: Some(interval),
+            samples: Box::new(samples.into_iter()),
+        }
+    }
+
+    /// Equal counts match by order. Where `counters` leaves out a series
+    /// with no row in the read, the streams with no row in `[lo, hi]` (none,
+    /// or only outside it) are dropped, so the series takes its own
+    /// stream's interval whichever order the streams come in. Where the
+    /// counts still differ, each series takes the longest interval left.
+    #[test]
+    fn a_series_takes_its_own_streams_interval() {
+        let x = Labels::from([("arm", "x")]);
+        let z = Labels::from([("arm", "z")]);
+        let read = (100, 200);
+        let series = |sets: &[(&Labels, &[u64])]| -> Vec<CounterStream<'static>> {
+            sets.iter().map(|(l, ts)| stream(l, 0.0, ts)).collect()
+        };
+
+        // Two of x read, in the streams' order, beside z.
+        let got = stream_intervals(
+            Some(vec![
+                stream(&x, 1.0, &[150]),
+                stream(&z, 5.0, &[150]),
+                stream(&x, 30.0, &[180]),
+            ]),
+            &series(&[(&x, &[150]), (&z, &[150]), (&x, &[180])]),
+            read,
+        );
+        assert_eq!(got, vec![Some(1.0), Some(5.0), Some(30.0)]);
+
+        // One of x read: the other stream has no row, or rows only outside
+        // the read, in either order.
+        for other in [&[][..], &[50, 250][..]] {
+            for reversed in [false, true] {
+                let mut streams = vec![stream(&x, 1.0, &[150]), stream(&x, 30.0, other)];
+                if reversed {
+                    streams.reverse();
+                }
+                let got = stream_intervals(Some(streams), &series(&[(&x, &[150])]), read);
+                assert_eq!(got, vec![Some(1.0)], "other {other:?}, reversed {reversed}");
+            }
+        }
+
+        // Listings that still disagree: the longest left.
+        let got = stream_intervals(
+            Some(vec![stream(&x, 1.0, &[150]), stream(&x, 30.0, &[160])]),
+            &series(&[(&x, &[150])]),
+            read,
+        );
+        assert_eq!(got, vec![Some(30.0)]);
     }
 }
