@@ -3524,4 +3524,237 @@ mod tests {
             assert_eq!(track.latest(g * 60 * S), Some(g * 60 * S));
         }
     }
+
+    /// A member of `counter_series` with one series, no labels, epoch
+    /// `epoch`, interval `interval_s` seconds, and rows at the seconds
+    /// `rows` with values `value(second)`.
+    fn rows_member(
+        epoch: Option<&str>,
+        interval_s: u64,
+        rows: impl IntoIterator<Item = u64>,
+        value: impl Fn(u64) -> u64,
+    ) -> CounterRows {
+        CounterRows {
+            epoch: epoch.map(str::to_string),
+            interval_ns: interval_s * S,
+            merge: true,
+            series: vec![(Labels::default(), samples(rows, value))],
+        }
+    }
+
+    fn samples(
+        rows: impl IntoIterator<Item = u64>,
+        value: impl Fn(u64) -> u64,
+    ) -> Vec<crate::types::CounterSample> {
+        rows.into_iter()
+            .map(|s| crate::types::CounterSample {
+                ts: s * S,
+                value: CounterValue::Int(value(s)),
+                window: None,
+            })
+            .collect()
+    }
+
+    /// The one series of `members`, joined within `join_s` seconds.
+    fn one(members: Vec<CounterRows>, join_s: u64) -> CounterSeries {
+        let mut all = counter_series(members, join_s * S).unwrap();
+        assert_eq!(all.len(), 1);
+        all.remove(0).1
+    }
+
+    /// The increase so far from second `a` to second `b`.
+    fn rise(cs: &CounterSeries, a: u64, b: u64) -> f64 {
+        cs.increase_at(b * S) - cs.increase_at(a * S)
+    }
+
+    /// Two rows are no hole apart within twice the member's interval, and
+    /// joined within `join_ns` beyond that: a value between rows 2 s apart
+    /// at a 1 s interval is the row's, held; between rows 3 s apart it is
+    /// interpolated, and flagged so; rows further apart than `join_ns` give
+    /// none and add nothing.
+    #[test]
+    fn a_hole_is_twice_the_interval_and_a_gap_is_past_the_join() {
+        let rows = [0, 2, 5, 25];
+        let cs = one(vec![rows_member(Some("e"), 1, rows, |s| s * 1000)], 10);
+        assert_eq!(cs.raw_at(S), Some((0.0, false)));
+        assert_eq!(cs.raw_at(3 * S), Some((3000.0, true)));
+        assert_eq!(cs.raw_at(10 * S), None);
+        assert_eq!(rise(&cs, 0, 5), 5000.0);
+        assert_eq!(rise(&cs, 5, 25), 0.0);
+        assert_eq!(cs.increase_at(4 * S), 4000.0);
+    }
+
+    /// The decision about two rows reads nothing else: rows 300 s apart
+    /// after 1 s rows give no value between them whatever rows come before,
+    /// so a short read and a long one agree.
+    #[test]
+    fn a_pair_of_rare_rows_is_decided_by_themselves() {
+        let long = one(
+            vec![rows_member(Some("e"), 1, (0..=600).chain([900, 1200]), |s| s)],
+            65,
+        );
+        let short = one(vec![rows_member(Some("e"), 1, [900, 1200], |s| s)], 65);
+        for t in [900, 1000, 1199, 1200] {
+            assert_eq!(long.raw_at(t * S), short.raw_at(t * S), "at {t}");
+        }
+        assert_eq!(long.raw_at(1000 * S), None);
+    }
+
+    /// A finer copy's run that holds a coarser copy's run is still the
+    /// finer copy's to its end: a third copy's rows inside it are not
+    /// taken, so its values, a billion ahead, are never read.
+    #[test]
+    fn a_run_inside_a_run_keeps_the_outer_one() {
+        let cs = one(
+            vec![
+                rows_member(Some("e"), 1, 0..=600, |s| s * 1000),
+                rows_member(Some("e"), 10, (100..=200).step_by(10), |s| s * 1000),
+                rows_member(Some("e"), 60, (0..=600).step_by(60), |s| {
+                    1_000_000_000 + s * 1000
+                }),
+            ],
+            65,
+        );
+        assert_eq!(cs.ts.len(), 601);
+        for t in 0..=600 {
+            assert_eq!(cs.raw_at(t * S), Some(((t * 1000) as f64, false)), "{t}");
+        }
+    }
+
+    /// A coarser copy's row at a finer copy's first row is not taken.
+    #[test]
+    fn a_row_at_a_runs_first_row_is_inside_it() {
+        let cs = one(
+            vec![
+                rows_member(Some("e"), 1, 100..=600, |s| s * 1000),
+                rows_member(Some("e"), 60, (0..=600).step_by(50), |s| {
+                    1_000_000_000 + s * 1000
+                }),
+            ],
+            65,
+        );
+        assert!(cs.ts.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(cs.raw_at(100 * S), Some((100_000.0, false)));
+        assert_eq!(cs.ts.len(), 2 + 501);
+    }
+
+    /// Where two coarser copies' rows span a finer copy's hole, the first
+    /// in rank gives the increase across it, pro-rated to the hole: 30 of
+    /// its 34 s at 1000/s, not the second copy's 2000/s.
+    #[test]
+    fn the_first_copy_in_rank_spanning_a_hole_gives_its_increase() {
+        let cs = one(
+            vec![
+                rows_member(Some("e"), 1, (0..=600).chain(630..=700), |s| s * 1000),
+                rows_member(Some("e"), 20, [598, 632], |s| s * 1000),
+                rows_member(Some("e"), 20, [599, 631], |s| s * 2000),
+            ],
+            65,
+        );
+        assert_eq!(rise(&cs, 600, 630), 30_000.0);
+        assert_eq!(rise(&cs, 0, 700), 700_000.0);
+    }
+
+    /// Where no copy's rows span a hand-over no hole apart, the first copy
+    /// whose rows span it within `join_ns` gives the increase, so a copy
+    /// that is a billion ahead adds nothing at the hand-over.
+    #[test]
+    fn a_hand_over_takes_a_joined_copys_increase() {
+        let cs = one(
+            vec![
+                rows_member(Some("e"), 1, 0..=600, |s| s * 1000),
+                rows_member(Some("e"), 1, 630..=700, |s| 1_000_000_000 + s * 1000),
+                rows_member(Some("e"), 1, [590, 640], |s| s * 1000),
+            ],
+            65,
+        );
+        assert_eq!(rise(&cs, 600, 630), 30_000.0);
+    }
+
+    /// A member's streams of one label set are one series: a reset where
+    /// its read is split in two adds the value after it, as within one
+    /// stream.
+    #[test]
+    fn a_members_streams_of_one_label_set_are_one_series() {
+        let split = CounterRows {
+            epoch: Some("e".to_string()),
+            interval_ns: S,
+            merge: true,
+            series: vec![
+                (Labels::default(), samples(0..=10, |s| 100 + s)),
+                (Labels::default(), samples(11..=20, |s| s)),
+            ],
+        };
+        let whole = rows_member(Some("e"), 1, 0..=20, |s| if s <= 10 { 100 + s } else { s });
+        assert_eq!(rise(&one(vec![split], 65), 0, 20), 30.0);
+        assert_eq!(rise(&one(vec![whole], 65), 0, 20), 30.0);
+    }
+
+    /// Two series of one label set from one source with no epoch are
+    /// refused where they overlap in time, and read as slices where they
+    /// only share a row.
+    #[test]
+    fn overlapping_slices_are_refused() {
+        let slices = |second_from: u64| CounterRows {
+            epoch: None,
+            interval_ns: S,
+            merge: false,
+            series: vec![
+                (Labels::default(), samples(0..=100, |s| s)),
+                (Labels::default(), samples(second_from..=200, |s| s)),
+            ],
+        };
+        assert!(counter_series(vec![slices(100)], 65 * S).is_ok());
+        assert!(counter_series(vec![slices(101)], 65 * S).is_ok());
+        assert_eq!(
+            counter_series(vec![slices(99)], 65 * S).err(),
+            Some(CounterSeriesError::Overlap(Labels::default()))
+        );
+    }
+
+    /// The read reaches the join or twice the largest interval, whichever
+    /// is longer, and twice the interval more.
+    #[test]
+    fn the_reach_is_the_longest_joined_pair_and_the_rows_that_hide_one() {
+        assert_eq!(counter_reach(65 * S, S), 67 * S);
+        assert_eq!(counter_reach(65 * S, 60 * S), 240 * S);
+    }
+
+    /// Taking a copy's rows outside another's runs is linear in rows when
+    /// the other copy has a hole every few rows: the work of four times the
+    /// rows is well under sixteen times that of one.
+    #[test]
+    fn copies_with_many_holes_are_taken_in_time_linear_in_rows() {
+        let copies = |n: u64| {
+            // Rows every second with a 5 s hole after every fourth.
+            let holed = |offset: u64| {
+                (0..n)
+                    .filter(|k| k % 4 != 3)
+                    .map(move |k| k * 2 + offset)
+                    .collect::<Vec<_>>()
+            };
+            vec![
+                rows_member(Some("e"), 1, holed(0), |s| s * 1000),
+                rows_member(Some("e"), 1, holed(1), |s| s * 1000),
+            ]
+        };
+        let best = |n: u64| {
+            (0..3)
+                .map(|_| {
+                    let members = copies(n);
+                    let started = std::time::Instant::now();
+                    let cs = one(members, 65);
+                    let took = started.elapsed();
+                    assert!(cs.ts.len() as u64 >= n);
+                    took
+                })
+                .min()
+                .unwrap()
+        };
+        let (small, large) = (best(20_000), best(80_000));
+        assert!(
+            large < small * 10,
+            "four times the rows took {large:?} against {small:?}"
+        );
+    }
 }

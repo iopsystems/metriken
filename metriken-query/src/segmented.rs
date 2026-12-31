@@ -2449,6 +2449,44 @@ pub(crate) mod tests {
         assert_eq!(r.cached_segments().0, 3);
     }
 
+    /// A counter selector inside a subquery reads its series in lockstep,
+    /// so each segment is fetched for all of them while it is open: with a
+    /// pool that holds about two segments, 40 series over 12 segments fetch
+    /// each segment a few times per evaluation, not once per series.
+    #[test]
+    fn a_subquery_reads_each_segment_once_for_all_series() {
+        let s = 1_000_000_000u64;
+        let names: Vec<String> = (0..40).map(|i| format!("s{i}")).collect();
+        let segments: Vec<Vec<u8>> = (0..12u64)
+            .map(|k| {
+                let ts: Vec<u64> = (0..30).map(|r| (k * 30 + r + 1) * s).collect();
+                let series: Vec<(&str, Vec<u64>)> = names
+                    .iter()
+                    .map(|n| (n.as_str(), ts.iter().map(|t| t / 1_000_000).collect()))
+                    .collect();
+                segment_labeled("c", "id", &ts, &series)
+            })
+            .collect();
+        let one =
+            MultiParquetSource::open_bytes_with_pool(segments[0].clone(), BufferPool::new(1 << 20))
+                .unwrap()
+                .resident_estimate();
+        let store = CountingStore::new(segments);
+        let r = SegmentedParquetReader::open_with_pool(
+            store.clone(),
+            BufferPool::new(2 * one + one / 2),
+        )
+        .unwrap();
+        store.fetched();
+        let result = r
+            .query_range("rate(sum(c)[1m:15s])", 60.0, 360.0, 60.0)
+            .unwrap();
+        assert!(matches!(result, QueryResult::Matrix { .. }));
+        let fetched = store.fetched().len();
+        // Two evaluations (raw and adjusted), each over every segment.
+        assert!(fetched <= 4 * 12, "fetched {fetched} segments");
+    }
+
     /// Opened segments are kept within the pool's budget, least recently
     /// used evicted first; a segment larger than the whole budget is not
     /// kept.
