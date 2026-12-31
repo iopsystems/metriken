@@ -545,9 +545,13 @@ impl Iterator for GaugeDeriv {
             // to nothing, and a large counter loses the slope the same way.
             let y0 = self.values[lo];
             for i in lo..hi {
-                // `t - ts` as an unsigned difference: no sample is after
-                // `t`, and a time past `i64::MAX` overflows a signed one.
-                let x = -((t - self.timestamps[i]) as f64) / 1e9;
+                // `ts - t` wrapping, read as signed, which is what a release
+                // build of the signed subtraction gave: that panicked in a
+                // debug build for a time past `i64::MAX` ns. Where `t - ts`
+                // passes 2^63 ns (a range over 292 years) `x` is 2^64 ns too
+                // large; when every sample in the window is that far back
+                // each `x` moves by the same amount and the slope stays.
+                let x = self.timestamps[i].wrapping_sub(t) as i64 as f64 / 1e9;
                 let y = self.values[i] - y0;
                 sum_x += x;
                 sum_y += y;
@@ -729,8 +733,10 @@ fn least_squares(ts: &[u64], vs: &[f64], t: u64) -> (f64, f64) {
     let (mut sum_x, mut sum_y, mut sum_xy, mut sum_x2) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
     // `x` in seconds from `t` and `y` from the first value, as `GaugeDeriv`
     // takes them, so neither the epoch nor a large counter cancels the fit.
+    // `ts - t` wraps and is read as signed, as there, which is what a release
+    // build of the signed subtraction gave (a debug build panicked).
     for (&ts, &v) in ts.iter().zip(vs) {
-        let x = (ts as i64 - t as i64) as f64 / 1e9;
+        let x = ts.wrapping_sub(t) as i64 as f64 / 1e9;
         let y = v - y0;
         sum_x += x;
         sum_y += y;
@@ -863,5 +869,17 @@ mod tests {
             pts.iter().map(|p| p.t).collect::<Vec<_>>(),
             vec![1_000_000_000, 2_000_000_000, 3_000_000_000]
         );
+    }
+
+    /// A grid that reaches the last nanosecond gives each step up to it, the
+    /// last included, then ends: the end there is `u64::MAX`, which a cursor
+    /// that saturated would never pass.
+    #[test]
+    fn a_grid_ending_at_the_last_nanosecond_ends() {
+        let mut place = Placement::new(false, u64::MAX - 5, 2);
+        let times: Vec<u64> = std::iter::from_fn(|| place.next(&[], u64::MAX))
+            .take(10)
+            .collect();
+        assert_eq!(times, vec![u64::MAX - 5, u64::MAX - 3, u64::MAX - 1]);
     }
 }

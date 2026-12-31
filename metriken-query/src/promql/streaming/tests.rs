@@ -538,13 +538,19 @@ pub(crate) enum Ask {
 /// A query that ends past that (at 1e12 s, a time in milliseconds passed as
 /// seconds) has its end saturated to the last nanosecond, and a step cursor
 /// that saturated there too never passed the end. `run` runs a query of
-/// gauge `g` and counter `c`, each read from about 1000 s; this asserts
-/// each query returns, at and past the last nanosecond. A refusal (a
-/// subquery of too many points) is a return; a panic is not.
+/// gauge `g` and counter `c`, each a minute of rows from 1.7e9 s (inside a
+/// 580-year window that ends at the last nanosecond, so an instant query
+/// reads them); this asserts each query returns, at and past the last
+/// nanosecond. A refusal (a subquery of too many points) is a return; a
+/// panic is not.
 ///
 /// Every query runs on its own thread, and this waits a bounded time for
 /// all of them, so a query that never returns fails the test rather than
 /// hanging the run.
+/// Where the rows of [`assert_queries_ending_past_the_last_nanosecond_return`]
+/// start, in seconds.
+pub(crate) const ROWS_FROM: f64 = 1.7e9;
+
 pub(crate) fn assert_queries_ending_past_the_last_nanosecond_return(
     run: impl Fn(&'static str, Ask) + Send + Sync + 'static,
 ) {
@@ -552,10 +558,13 @@ pub(crate) fn assert_queries_ending_past_the_last_nanosecond_return(
     let (tx, rx) = std::sync::mpsc::channel();
     let mut pending = std::collections::BTreeSet::new();
     for q in [
+        "g",
+        "sum(g)",
         "max_over_time(g[580y])",
         "deriv(g[580y])",
         "deriv(g[1m])",
         "idelta(g[580y])",
+        "predict_linear(g[580y], 60)",
         "rate(c[1m])",
         "rate(c[580y])",
         "max_over_time(rate(c[1m])[1m:5s])",
@@ -568,7 +577,7 @@ pub(crate) fn assert_queries_ending_past_the_last_nanosecond_return(
             for ask in [
                 Ask::At(at),
                 Ask::Over(at - 600.0, at, 60.0),
-                Ask::Over(1000.0, at, at / 100.0),
+                Ask::Over(ROWS_FROM, at, (at - ROWS_FROM) / 100.0),
             ] {
                 let what = match ask {
                     Ask::At(at) => format!("{q} at {at}"),
@@ -607,8 +616,10 @@ pub(crate) fn assert_queries_ending_past_the_last_nanosecond_return(
 #[test]
 fn a_query_ending_past_the_last_nanosecond_returns() {
     let mut source = Memory::new(1000);
-    gauge_rows(&mut source, "g", &[], 1000.0, 1.0, 60, 10);
-    let timestamps: Vec<u64> = (0..60u64).map(|k| (1000 + k) * 1_000_000_000).collect();
+    gauge_rows(&mut source, "g", &[], ROWS_FROM, 1.0, 60, 10);
+    let timestamps: Vec<u64> = (0..60u64)
+        .map(|k| (ROWS_FROM as u64 + k) * 1_000_000_000)
+        .collect();
     source.add_counter(
         "c",
         Counter {
@@ -625,4 +636,85 @@ fn a_query_ending_past_the_last_nanosecond_returns() {
             Ask::Over(start, end, step) => engine.query_range(q, start, end, step),
         };
     });
+}
+
+/// A parquet file of gauge `g`, `n` rows a second from `from` s, the k-th
+/// row `3k`.
+fn gauge_parquet(from: u64, n: u64) -> Vec<u8> {
+    use std::collections::HashMap;
+
+    use arrow::array::{ArrayRef, Int64Array, UInt64Array};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
+    use parquet::arrow::ArrowWriter;
+
+    let g = Field::new("g", DataType::Int64, true).with_metadata(HashMap::from([
+        ("metric".to_string(), "g".to_string()),
+        ("metric_type".to_string(), "gauge".to_string()),
+    ]));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("timestamp", DataType::UInt64, false),
+        g,
+    ]));
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(UInt64Array::from(
+            (0..n)
+                .map(|k| (from + k) * 1_000_000_000)
+                .collect::<Vec<_>>(),
+        )),
+        Arc::new(Int64Array::from(
+            (0..n as i64).map(|k| 3 * k).collect::<Vec<_>>(),
+        )),
+    ];
+    let mut buf = Vec::new();
+    let mut w = ArrowWriter::try_new(&mut buf, schema.clone(), None).unwrap();
+    w.write(&RecordBatch::try_new(schema, columns).unwrap())
+        .unwrap();
+    w.close().unwrap();
+    buf
+}
+
+fn instant_value(bytes: Vec<u8>, q: &str, at: f64) -> f64 {
+    let reader = crate::ParquetBuilder::new().bytes(bytes).build().unwrap();
+    match reader.query(q, Some(at)).unwrap() {
+        QueryResult::Vector { result, .. } => {
+            assert_eq!(result.len(), 1, "{q} at {at}: {result:?}");
+            result[0].value.1
+        }
+        other => panic!("{q} at {at}: {other:?}"),
+    }
+}
+
+/// `deriv` over a window whose samples are more than 2^63 ns before the
+/// evaluation time gives the value it gave before (each `x` is 2^64 ns too
+/// large, by the same amount, so the slope stays near 3), not the one an
+/// unsigned difference gives (about 0.012).
+#[test]
+fn deriv_over_more_than_292_years_keeps_its_value() {
+    let bytes = gauge_parquet(30_000_000, 60);
+    let slope = instant_value(bytes.clone(), "deriv(g[584y])", 1.8446744073e10);
+    assert_eq!(slope, 2.9841354729994287);
+    assert_eq!(instant_value(bytes, "deriv(g[1m])", 30_000_059.0), 3.0);
+}
+
+/// `predict_linear` over a window that reaches back past 292 years gives a
+/// value rather than panicking on a signed subtraction that overflows (a
+/// debug build); where every sample is more than 2^63 ns back, the value is
+/// the one it gave before.
+#[test]
+fn predict_linear_over_more_than_292_years_returns() {
+    // Rows 7.6e9 s before the time: the signed subtraction overflowed.
+    let v = instant_value(
+        gauge_parquet(1_700_000_000, 60),
+        "predict_linear(g[580y], 60)",
+        9.3e9,
+    );
+    assert!(!v.is_nan(), "{v}");
+    // Rows 9.27e9 s before the time, past 2^63 ns: the value before.
+    let v = instant_value(
+        gauge_parquet(30_000_000, 60),
+        "predict_linear(g[580y], 60)",
+        9.3e9,
+    );
+    assert_eq!(v, -147642653.02044517);
 }
