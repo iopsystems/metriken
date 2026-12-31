@@ -6038,7 +6038,7 @@ fn a_series_rarer_than_its_tables_rows_gives_the_same_points_in_every_window() {
     let read = |ts: u64| {
         let s = (ts - BASE) / S;
         let mut counters = vec![("cpu_cycles/cpu=0", 1_000_000 + s * 10)];
-        if s % 120 == 0 {
+        if s.is_multiple_of(120) {
             counters.push(("cpu_cycles/cpu=1", 1_000_000 + s * 1000));
         }
         Read {
