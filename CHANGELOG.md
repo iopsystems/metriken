@@ -29,11 +29,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   comparisons, `and`, `on`, a function of a subquery of it other than
   `rate`, `irate` and `increase`, …) are refused, with an error that
   suggests `sum(rate(c[1m]))` instead.
-- **Fixed:** near a producer's restart, an instant `rate`, `irate` or
-  `increase` of a selector could have a value for a series that a range
-  query over the same time had none for, so a sum such as
-  `sum(rate(c[1m]))` there was too high (by about 1.8 times for two
-  similar hosts, one of them restarting). Before the restart, the series
+- **Fixed:** near a producer's restart, an instant `rate` or `irate` of a
+  selector could have a value for a series that a range query over the
+  same time had none for, so a sum such as `sum(rate(c[1m]))` there was
+  too high (about 1.8 times the range's value for two similar hosts, one
+  of them restarting). Before the restart, the series
   was held past its last row up to the restart, as at the end of a
   recording; it no longer is, in an instant or a range that ends before
   the restart. After the restart, `irate`'s one-step window (an instant's
