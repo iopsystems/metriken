@@ -321,11 +321,11 @@ pub use union::UnionMetricsSource;
 /// epoch starts at that sample, as a `rate`'s does, when that sample is no
 /// more than four of its interval after the epoch's start; so there an
 /// instant (whose step is the source's interval) has a point where a range
-/// over a shorter step has one. The epoch starts at its first row (in a
-/// recorded archive, the restarted process's first row), so how long the
-/// producer was down does not matter. For a series whose first sample comes
-/// later in the epoch, as at any series' first sample, whether the first
-/// step after that sample has a point depends on the step.
+/// over a shorter step has one. The epoch starts at its recorded `from_ts`,
+/// which is the restarted process's first row, so how long the producer was
+/// down does not matter. For a series whose first sample comes later in the
+/// epoch, as at any series' first sample, whether the first step after that
+/// sample has a point depends on the step.
 /// `increase(x[r])` is the increase across the same window as
 /// `rate(x[r])`, interpolated at both ends: the rate times the window's
 /// length, which is `r` except where the window is shorter (the series
