@@ -1328,6 +1328,104 @@ mod series_tests {
         assert_eq!(m.len(), 1);
     }
 
+    /// A range that starts after it ends is empty: no panic on slicing a
+    /// series from its start's row back to its end's, no point at the
+    /// start for a gauge histogram, and no read from time 0 for an offset
+    /// that moves the start past the last nanosecond.
+    #[test]
+    fn a_range_that_starts_after_it_ends_is_empty() {
+        let store = crate::MemoryStore::builder()
+            .sampling_interval_ms(1000)
+            .build();
+        let ts: Vec<u64> = (0..60).map(|i| 1_700_000_000 * S + i * S).collect();
+        store
+            .insert_gauge_series("g", [("k", "1")], ts.clone(), (0..60).collect(), None)
+            .unwrap();
+        store
+            .insert_counter_series("c", [("k", "1")], ts.clone(), (0..60).collect(), None)
+            .unwrap();
+        let config = ::histogram::Config::new(0, 16).unwrap();
+        let snapshot = metriken_storage::HistogramSnapshot {
+            index: vec![1],
+            count: vec![5],
+        };
+        store
+            .insert_gauge_histogram_series("gh", [("k", "1")], config, ts, vec![snapshot; 60])
+            .unwrap();
+        let (start, end) = (1_700_000_060.0, 1_700_000_001.0);
+        for q in [
+            "g",
+            "sum(g)",
+            "rate(c[1m])",
+            "rate(c[1s])",
+            "irate(c[5s])",
+            "max_over_time(g[1m])",
+            "max_over_time(g[5s])",
+            "deriv(g[5s])",
+            "histogram_quantile(0.5, gh)",
+            "histogram_count(gh)",
+        ] {
+            assert!(
+                matrix(store.query_range(q, start, end, 1.0)).is_empty(),
+                "{q}"
+            );
+            let display = store
+                .query_range_display(q, start, end, 1.0, &crate::DisplayOptions::default())
+                .expect(q);
+            assert!(
+                matches!(&display, crate::DisplayResult::Series { result, .. } if result.is_empty()),
+                "{q}: {display:?}"
+            );
+        }
+        // A negative offset moves the start past the last nanosecond.
+        let q = "deriv(g[580y] offset -1y)";
+        assert!(matrix(store.query_range(q, 1e12, 1.7e9, 1e6)).is_empty());
+    }
+
+    /// The check for a range that starts after it ends compares the bounds
+    /// evaluated: the end is widened by 1 µs, as `f64` seconds are off by up
+    /// to that, so a start less than that past the end keeps its point. A
+    /// NaN end is time 0, before any start past it. Two bounds that
+    /// saturate to one nanosecond (both past the last one, or both before
+    /// time 0) are not reversed, and are evaluated as before the check.
+    #[test]
+    fn a_range_is_reversed_by_the_times_evaluated() {
+        let store = crate::MemoryStore::builder()
+            .sampling_interval_ms(1000)
+            .build();
+        let ts: Vec<u64> = (0..60).map(|i| 1_700_000_000 * S + i * S).collect();
+        store
+            .insert_gauge_series("g", [("k", "1")], ts.clone(), (0..60).collect(), None)
+            .unwrap();
+        let config = ::histogram::Config::new(0, 16).unwrap();
+        let snapshot = metriken_storage::HistogramSnapshot {
+            index: vec![1],
+            count: vec![5],
+        };
+        store
+            .insert_gauge_histogram_series("gh", [("k", "1")], config, ts, vec![snapshot; 60])
+            .unwrap();
+        let points = |q: &str, start: f64, end: f64| -> Vec<(f64, f64)> {
+            matrix(store.query_range(q, start, end, 1.0))
+                .into_iter()
+                .flat_map(|m| m.values)
+                .collect()
+        };
+        assert_eq!(
+            points("g", 1_700_000_030.000_000_5, 1_700_000_030.0),
+            [(1_700_000_030.000_000_5, 30.0)]
+        );
+        assert!(points("g", 1_700_000_030.000_002, 1_700_000_030.0).is_empty());
+        for q in ["g", "histogram_count(gh)", "histogram_quantile(0.5, gh)"] {
+            assert!(points(q, 1_700_000_030.0, f64::NAN).is_empty(), "{q}");
+        }
+        assert_eq!(
+            points("time()", 2e12, 1e12),
+            [(u64::MAX as f64 / 1e9, u64::MAX as f64 / 1e9)]
+        );
+        assert_eq!(points("time()", -1.0, -5.0), [(0.0, 0.0)]);
+    }
+
     /// A histogram series inserted whole is queryable like an ingested one.
     #[test]
     fn a_histogram_series_inserted_whole_is_queryable() {

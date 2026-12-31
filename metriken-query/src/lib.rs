@@ -421,6 +421,11 @@ pub struct QueryOptions {
     /// When set, an `irate`'s window is the gap to the preceding timestamp,
     /// so the uniform grid is the case where those gaps are all equal; a
     /// `rate`'s window is its `[range]`.
+    ///
+    /// Give the timestamps in increasing order. Out of order, a gauge (`g`,
+    /// `sum(g)`), `time()` and `max_over_time` keep the order given; `rate`
+    /// gives no point at a timestamp before one given earlier; a gauge
+    /// histogram function sorts them and evaluates each once.
     pub eval_timestamps: Option<std::sync::Arc<[u64]>>,
     /// Compute `rate`/`irate`/`increase` from one sample stream per series rather than
     /// in one pass over a segmented reader's columns. For samples in
@@ -557,6 +562,12 @@ pub trait MetricsSource: Send + Sync {
     /// Execute a PromQL range query with explicit [`QueryOptions`] (e.g. a
     /// non-default [`RateMode`]). This is the method concrete sources implement;
     /// the non-`_opts` and display variants delegate to it.
+    ///
+    /// A range whose start is more than 1 µs after its end gives an empty
+    /// matrix, with the bounds taken as the times evaluated (one before 0
+    /// as 0, one past about 1.8446744074e10 s as that time); an archive
+    /// still reports a query that does not parse or names no metric it
+    /// holds.
     fn query_range_opts(
         &self,
         expr: &str,

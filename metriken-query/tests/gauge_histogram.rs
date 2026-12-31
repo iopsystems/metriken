@@ -427,3 +427,25 @@ fn a_gauge_histogram_beside_other_kinds_is_in_every_listing() {
     ]);
     assert_eq!(listings(&union), want);
 }
+
+/// Explicit evaluation timestamps out of order, or repeated, are evaluated
+/// in order and once each: the read walks each series' rows forward, and a
+/// time before the last one subtracted past zero (a panic in a debug build;
+/// in a release build, no value there).
+#[test]
+fn explicit_timestamps_out_of_order_are_evaluated_in_order() {
+    let store = store();
+    let points: std::sync::Arc<[u64]> = vec![T0 + 5 * S, T0 + 3 * S, T0 + 3 * S, T0 + 8 * S].into();
+    let opts = metriken_query::QueryOptions::default().with_eval_timestamps(Some(points));
+    for q in ["histogram_count(free)", "histogram_quantile(0.5, free)"] {
+        let r = store
+            .query_range_opts(q, 1000.0, 1010.0, 1.0, &opts)
+            .unwrap();
+        let QueryResult::Matrix { result, .. } = r else {
+            panic!("{q}: {r:?}");
+        };
+        assert_eq!(result.len(), 1, "{q}: {result:?}");
+        let times: Vec<f64> = result[0].values.iter().map(|p| p.0).collect();
+        assert_eq!(times, [1003.0, 1005.0, 1008.0], "{q}");
+    }
+}

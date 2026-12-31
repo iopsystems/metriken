@@ -2025,6 +2025,13 @@ impl QueryEngine {
     /// empty matrix rather than a heatmap. A name the source holds only as
     /// another kind is [`QueryError::Unsupported`]. [`QueryError::MetricNotFound`]
     /// means the source holds no metric of that name.
+    ///
+    /// A range whose start is more than 1 µs after its end is an empty
+    /// matrix whatever the query: it is not parsed or evaluated, so neither
+    /// error is reported for it. The bounds are compared as the times
+    /// evaluated: one before 0 counts as 0, and one past about
+    /// 1.8446744074e10 s (the last nanosecond in a `u64`) as that time, so
+    /// `time()` from 2e12 to 1e12, or from -1 to -5, is one point.
     pub fn query_range_opts(
         &self,
         query_str: &str,
@@ -2119,6 +2126,16 @@ impl QueryEngine {
         from_result: impl Fn(QueryResult) -> T,
         expr: impl FnOnce(&Expr) -> Result<T, QueryError>,
     ) -> Result<T, QueryError> {
+        // A range that starts after it ends holds no time to evaluate at.
+        // The bounds compared are those evaluated: the end widened by
+        // [`RANGE_SLACK_NS`], so a start up to that far past the end keeps
+        // its point, and a NaN end (time 0) is before any start past it.
+        if range_start_ns(start) > range_end_ns(end) {
+            return Ok(from_result(QueryResult::Matrix {
+                result: vec![],
+                notices: Vec::new(),
+            }));
+        }
         if (query_str.starts_with("histogram_quantiles(")
             || query_str.starts_with("histogram_percentiles("))
             && query_str.ends_with(")")

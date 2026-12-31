@@ -720,3 +720,370 @@ fn predict_linear_at_a_time_past_2_63_ns_returns() {
     );
     assert_eq!(v, -147642653.02044517);
 }
+
+/// A range of 585 years or more, which does not fit in a `u64` of
+/// nanoseconds, reaches back past time 0 as a shorter one that does is, and
+/// does not wrap to about 21 days; nor does a subquery's step.
+#[test]
+fn a_range_or_step_of_585_years_or_more_does_not_wrap() {
+    let bytes = gauge_parquet(1_000_000_000, 60);
+    let at = 1.8e10;
+    for q in [
+        "max_over_time(g[570y])",
+        "max_over_time(g[585y])",
+        "max_over_time(g[600y])",
+        "max_over_time(g[585y:1y])",
+    ] {
+        assert_eq!(instant_value(bytes.clone(), q, at), 177.0, "{q}");
+    }
+    assert_eq!(
+        instant_value(bytes.clone(), "count_over_time(g[585y])", at),
+        60.0
+    );
+    // A step of 585 years puts the subquery's only time at or before `at`
+    // at 0, outside a 570-year window; wrapped, its times were 21 days
+    // apart and one held the rows' last value.
+    let reader = crate::ParquetBuilder::new().bytes(bytes).build().unwrap();
+    match reader
+        .query("max_over_time(g[570y:585y])", Some(at))
+        .unwrap()
+    {
+        QueryResult::Vector { result, .. } => assert!(result.is_empty(), "{result:?}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// An offset that moves a range's start past the last nanosecond, and its
+/// end not, is a range that starts after it ends: nothing is read, where the
+/// start was taken as time 0 and every step from there evaluated. The
+/// engine gives such a range an empty result before evaluation, so this
+/// evaluates past it.
+#[test]
+fn an_offset_moving_the_start_past_the_last_nanosecond_reads_nothing() {
+    let mut source = Memory::new(1000);
+    gauge_rows(&mut source, "g", &[], ROWS_FROM, 1.0, 60, 10);
+    let mut expr = promql_parser::parser::parse("deriv(g[580y] offset -1y)").unwrap();
+    crate::promql::name_selectors(&mut expr);
+    let result = super::dispatch::try_streaming(
+        &source,
+        None,
+        &expr,
+        1e12,
+        1.7e9,
+        1e6,
+        &crate::QueryOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(count_points(&result), 0, "{result:?}");
+}
+
+/// A source of gauge `g` (the k-th row `3k`) and counter `c` (the k-th row
+/// `10k²`, so a rate over part of its rows is not a rate over all of them),
+/// `n` rows `every` seconds apart from `from` s.
+fn gauge_and_counter(from: u64, every: u64, n: u64) -> QueryEngine {
+    let timestamps: Vec<u64> = (0..n).map(|k| (from + k * every) * 1_000_000_000).collect();
+    let mut source = Memory::new(every * 1000);
+    source.add_gauge(
+        "g",
+        Gauge {
+            labels: Labels::default(),
+            values: (0..n as i64).map(|k| 3 * k).collect::<Vec<_>>().into(),
+            timestamps: timestamps.clone(),
+            windows: None,
+        },
+    );
+    source.add_counter(
+        "c",
+        Counter {
+            labels: Labels::default(),
+            values: (0..n).map(|k| 10 * k * k).collect(),
+            timestamps,
+            windows: None,
+        },
+    );
+    QueryEngine::new(Arc::new(source))
+}
+
+/// An instant query's one value, or `None` for an empty vector.
+fn instant(engine: &QueryEngine, q: &str, at: f64) -> Option<f64> {
+    match engine.query(q, Some(at)).unwrap() {
+        QueryResult::Vector { result, .. } => {
+            assert!(result.len() <= 1, "{q} at {at}: {result:?}");
+            result.first().map(|s| s.value.1)
+        }
+        other => panic!("{q} at {at}: {other:?}"),
+    }
+}
+
+/// Each function reads a range of 585 years, which does not fit in a `u64`
+/// of nanoseconds, as one of 570 years: both reach back past time 0. Wrapped,
+/// 585 years is about 21 days, which holds none of these rows (`g`) or only
+/// the last 21 days of them (`c`), so each group of call sites that converts
+/// a range (the gauge functions, `absent_over_time`, the counter functions
+/// and the subqueries of each kind) is read here.
+#[test]
+fn every_function_over_585_years_reads_back_past_time_0() {
+    let bytes = gauge_parquet(1_000_000_000, 60);
+    let at = 1.8e10;
+    for f in ["delta", "deriv", "changes", "idelta", "resets"] {
+        let q = |r: &str| format!("{f}(g[{r}])");
+        assert_eq!(
+            instant_value(bytes.clone(), &q("585y"), at),
+            instant_value(bytes.clone(), &q("570y"), at),
+            "{f}"
+        );
+    }
+    assert_eq!(
+        instant_value(bytes.clone(), "predict_linear(g[585y], 60)", at),
+        instant_value(bytes.clone(), "predict_linear(g[570y], 60)", at),
+    );
+    let reader = crate::ParquetBuilder::new().bytes(bytes).build().unwrap();
+    match reader.query("absent_over_time(g[585y])", Some(at)).unwrap() {
+        QueryResult::Vector { result, .. } => assert!(result.is_empty(), "{result:?}"),
+        other => panic!("{other:?}"),
+    }
+
+    // A row a day for 60 days, read at the last one.
+    let day = 86_400;
+    let engine = gauge_and_counter(1_000_000_000, day, 60);
+    let at = (1_000_000_000 + 59 * day) as f64;
+    for (long, short) in [
+        ("rate(c[585y])", "rate(c[570y])"),
+        ("increase(c[585y])", "increase(c[570y])"),
+        ("rate(c[585y:10d])", "rate(c[570y:10d])"),
+        ("increase(c[585y:10d])", "increase(c[570y:10d])"),
+        ("deriv(g[585y:10d])", "deriv(g[570y:10d])"),
+        ("max_over_time(g[585y:10d])", "max_over_time(g[570y:10d])"),
+    ] {
+        let want = instant(&engine, short, at);
+        assert!(want.is_some(), "{short}");
+        assert_eq!(instant(&engine, long, at), want, "{long}");
+    }
+}
+
+/// A subquery of 585 years with the query's step of 1 ns has more points
+/// per series than the cap, and is refused. The cap counted at least
+/// `range / step + 1` points, which overflowed for a range saturated to the
+/// last nanosecond: a panic in a debug build, and in a release build no
+/// cap, so the query held memory without bound.
+#[test]
+fn a_subquery_of_585_years_at_a_step_of_1_ns_is_refused() {
+    let engine = gauge_and_counter(1_700_000_000, 1, 60);
+    for q in [
+        "rate(c[585y:])",
+        "increase(c[585y:])",
+        "irate(c[585y:])",
+        "deriv(g[585y:])",
+        "max_over_time(g[585y:])",
+    ] {
+        for (start, end) in [(1_700_000_000.0, 1_700_000_000.000_001), (0.0, 0.0)] {
+            let r = engine.query_range(q, start, end, 1e-9);
+            // `max_over_time`'s subquery at 0..0 has one point, before the
+            // first time it reads.
+            let empty = q.starts_with("max_over_time") && start == 0.0;
+            assert!(
+                match r {
+                    Err(crate::QueryError::Unsupported(_)) => !empty,
+                    Ok(QueryResult::Matrix { ref result, .. }) => empty && result.is_empty(),
+                    _ => false,
+                },
+                "{q} over {start}..{end}: {r:?}"
+            );
+        }
+    }
+}
+
+/// A parquet file of gauge `g` (the k-th row `3k`) and counter `c` (the
+/// k-th row `10k²`), a row every `every` s for `n` rows from row `first`
+/// after `from` s.
+#[cfg(feature = "archive")]
+fn rows_parquet(from: u64, every: u64, first: u64, n: u64) -> Vec<u8> {
+    use std::collections::HashMap;
+
+    use arrow::array::{ArrayRef, Int64Array, UInt64Array};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
+    use parquet::arrow::ArrowWriter;
+
+    let field = |name: &str, kind: &str, ty| {
+        Field::new(name, ty, true).with_metadata(HashMap::from([
+            ("metric".to_string(), name.to_string()),
+            ("metric_type".to_string(), kind.to_string()),
+        ]))
+    };
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("timestamp", DataType::UInt64, false),
+        field("g", "gauge", DataType::Int64),
+        field("c", "counter", DataType::UInt64),
+    ]));
+    let days = first..first + n;
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(UInt64Array::from(
+            days.clone()
+                .map(|k| (from + k * every) * 1_000_000_000)
+                .collect::<Vec<_>>(),
+        )),
+        Arc::new(Int64Array::from(
+            days.clone().map(|k| 3 * k as i64).collect::<Vec<_>>(),
+        )),
+        Arc::new(UInt64Array::from(
+            days.map(|k| 10 * k * k).collect::<Vec<_>>(),
+        )),
+    ];
+    let mut buf = Vec::new();
+    let mut w = ArrowWriter::try_new(&mut buf, schema.clone(), None).unwrap();
+    w.write(&RecordBatch::try_new(schema, columns).unwrap())
+        .unwrap();
+    w.close().unwrap();
+    buf
+}
+
+/// A range of 585 years reads as one of 570 years through a segmented
+/// reader's batched rate scan, an archive, and an archive's group of two
+/// recordings of one process (whose `increase` sums its members' parts of
+/// the window); and `absent_over_time` in raw mode, whose window is the
+/// range, finds the rows. Wrapped, 585 years is about 21 days, which holds
+/// the last 21 of these 60 daily rows.
+#[cfg(feature = "archive")]
+#[test]
+fn a_range_of_585_years_reads_back_past_time_0_from_every_source() {
+    use std::collections::BTreeMap;
+
+    use metriken_storage::{ArchiveReader, BufferPool, InMemorySource};
+
+    use crate::MetricsSource;
+
+    const FROM: u64 = 1_000_000_000;
+    const DAY: u64 = 86_400;
+    let recording = |every: u64, first: u64, n: u64| {
+        let labels = BTreeMap::from([("source".to_string(), "a".to_string())]);
+        let mut metadata = labels.clone();
+        metadata.insert("producer_epoch".to_string(), "e1".to_string());
+        InMemorySource {
+            name: "a".to_string(),
+            labels,
+            metadata,
+            complete: true,
+            tables: vec![("t".to_string(), vec![rows_parquet(FROM, every, first, n)])],
+        }
+    };
+    let segmented = crate::SegmentedParquetReader::open_bytes_with_pool(
+        vec![rows_parquet(FROM, DAY, 0, 60)],
+        BufferPool::new(16 << 20),
+    )
+    .unwrap();
+    let archive =
+        ArchiveReader::from_in_memory(vec![recording(DAY, 0, 60)], None, BufferPool::new(16 << 20))
+            .unwrap();
+    let group = ArchiveReader::from_in_memory(
+        vec![recording(DAY, 0, 40), recording(DAY, 30, 30)],
+        None,
+        BufferPool::new(16 << 20),
+    )
+    .unwrap();
+    let at = (FROM + 59 * DAY) as f64;
+    let points = |source: &dyn MetricsSource, q: &str, opts: &crate::QueryOptions| match source
+        .query_range_opts(q, at, at, 60.0, opts)
+    {
+        Ok(QueryResult::Matrix { result, .. }) => result
+            .into_iter()
+            .flat_map(|m| m.values)
+            .collect::<Vec<_>>(),
+        other => panic!("{q}: {other:?}"),
+    };
+    let grid = crate::QueryOptions::default();
+    let raw = crate::QueryOptions::with_rate_mode(crate::RateMode::Raw);
+    let sources: [(&str, &dyn MetricsSource); 3] = [
+        ("segmented", &segmented),
+        ("archive", &archive),
+        ("group", &group),
+    ];
+    for (name, source) in sources {
+        for f in ["rate", "increase"] {
+            for opts in [&grid, &raw] {
+                let want = points(source, &format!("{f}(c[570y])"), opts);
+                assert!(!want.is_empty(), "{name}: {f}");
+                let got = points(source, &format!("{f}(c[585y])"), opts);
+                assert_eq!(got, want, "{name}: {f}");
+            }
+        }
+        for opts in [&grid, &raw] {
+            let got = points(source, "absent_over_time(g[585y])", opts);
+            assert!(got.is_empty(), "{name}: {got:?}");
+        }
+    }
+
+    // A month past the last row, a raw window of 585 years still holds
+    // rows; wrapped to 21 days it held none, and the metric was absent.
+    let later = at + 30.0 * DAY as f64;
+    for (name, source) in sources {
+        let r = source.query_range_opts("absent_over_time(g[585y])", later, later, 60.0, &raw);
+        assert!(
+            matches!(&r, Ok(QueryResult::Matrix { result, .. }) if result.is_empty()),
+            "{name}: {r:?}"
+        );
+    }
+}
+
+/// Over a group of two recordings of one process, 60 days of daily rows
+/// and the last 10 days hourly, a point reads its members' windows, so a
+/// range of 585 years reads as one of 570 years there too. Wrapped to 21
+/// days, it held only part of the daily member's rows.
+#[cfg(feature = "archive")]
+#[test]
+fn a_range_of_585_years_reads_back_past_time_0_over_a_group_of_two_intervals() {
+    use std::collections::BTreeMap;
+
+    use metriken_storage::{ArchiveReader, BufferPool, InMemorySource};
+
+    use crate::MetricsSource;
+
+    const FROM: u64 = 1_000_000_000;
+    const DAY: u64 = 86_400;
+    const HOUR: u64 = 3_600;
+    let recording = |every: u64, first: u64, n: u64| {
+        let labels = BTreeMap::from([("source".to_string(), "a".to_string())]);
+        let mut metadata = labels.clone();
+        metadata.insert("producer_epoch".to_string(), "e1".to_string());
+        InMemorySource {
+            name: "a".to_string(),
+            labels,
+            metadata,
+            complete: true,
+            tables: vec![("t".to_string(), vec![rows_parquet(FROM, every, first, n)])],
+        }
+    };
+    let group = ArchiveReader::from_in_memory(
+        vec![recording(DAY, 0, 61), recording(HOUR, 50 * 24, 241)],
+        None,
+        BufferPool::new(16 << 20),
+    )
+    .unwrap();
+    let at = (FROM + 60 * DAY) as f64;
+    let points =
+        |q: &str, opts: &crate::QueryOptions| match group.query_range_opts(q, at, at, 60.0, opts) {
+            Ok(QueryResult::Matrix { result, .. }) => result
+                .into_iter()
+                .flat_map(|m| m.values)
+                .collect::<Vec<_>>(),
+            other => panic!("{q}: {other:?}"),
+        };
+    let grid = crate::QueryOptions::default();
+    let raw = crate::QueryOptions::with_rate_mode(crate::RateMode::Raw);
+    for f in [
+        "rate(c",
+        "increase(c",
+        "max_over_time(g",
+        "min_over_time(g",
+        "count_over_time(g",
+        "deriv(g",
+        "delta(g",
+    ] {
+        for opts in [&grid, &raw] {
+            let want = points(&format!("{f}[570y])"), opts);
+            assert!(!want.is_empty(), "{f}");
+            let got = points(&format!("{f}[585y])"), opts);
+            assert_eq!(got, want, "{f} {opts:?}");
+        }
+    }
+}
