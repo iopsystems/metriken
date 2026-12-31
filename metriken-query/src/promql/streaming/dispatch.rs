@@ -718,7 +718,7 @@ fn scan_rates(
     }
     let range = matches!(call.func.name, "rate" | "increase");
     let range_ns = match call.args.args.first().map(|a| &**a) {
-        Some(Expr::MatrixSelector(sel)) => sel.range.as_nanos() as u64,
+        Some(Expr::MatrixSelector(sel)) => crate::time::duration_nanos(sel.range),
         _ => return None,
     };
     // What a part's read starts at: as `grid_request` computes it over that
@@ -906,7 +906,7 @@ fn grid_request<'c, 'g>(
         return None;
     }
     let filter = selection.filter;
-    let range_ns = sel.range.as_nanos() as u64;
+    let range_ns = crate::time::duration_nanos(sel.range);
     // `rate` and `increase` are over their `[range]`; `irate` over one step.
     let range = matches!(call.func.name, "rate" | "increase");
     let (lookback, span_ns) = if range {
@@ -2443,10 +2443,10 @@ where
         ));
     }
     let agg = over_time_agg(call)?;
-    let range_ns = sq.range.as_nanos() as u64;
+    let range_ns = crate::time::duration_nanos(sq.range);
     let step_ns = sq
         .step
-        .map(|d| d.as_nanos() as u64)
+        .map(crate::time::duration_nanos)
         .filter(|s| *s > 0)
         .unwrap_or(if ctx.step_ns > 0 {
             ctx.step_ns
@@ -2454,17 +2454,22 @@ where
             1_000_000_000
         });
     // The first multiple of the step after the first window's start.
-    let inner_start = (ctx.start_ns.saturating_sub(range_ns) / step_ns + 1).saturating_mul(step_ns);
+    let inner_start = (ctx.start_ns.saturating_sub(range_ns) / step_ns)
+        .saturating_add(1)
+        .saturating_mul(step_ns);
     // An enclosing subquery's look-ahead does not count.
     let cap_end = ctx.end_ns.saturating_sub(ctx.ahead_ns);
-    let per_series = cap_end.saturating_sub(inner_start) / step_ns + 1;
+    let per_series = (cap_end.saturating_sub(inner_start) / step_ns).saturating_add(1);
     if per_series > MAX_SUBQUERY_POINTS {
         return Err(QueryError::Unsupported(format!(
             "this subquery evaluates {per_series} points per series, more than \
              {MAX_SUBQUERY_POINTS}; use a larger subquery step or a shorter range"
         )));
     }
-    refuse_long_look_ahead(ctx, ctx.end_ns.saturating_sub(inner_start) / step_ns + 1)?;
+    refuse_long_look_ahead(
+        ctx,
+        (ctx.end_ns.saturating_sub(inner_start) / step_ns).saturating_add(1),
+    )?;
     if let Some(name) = histogram_call_besides_quantile(&sq.expr) {
         return Err(QueryError::Unsupported(format!(
             "{name} is not evaluated inside a subquery; histogram_quantile is"
@@ -2815,10 +2820,10 @@ where
         "deriv" => InnerKind::Raw,
         _ => classify(ctx.source, &sq.expr, name)?,
     };
-    let range_ns = sq.range.as_nanos() as u64;
+    let range_ns = crate::time::duration_nanos(sq.range);
     let step_ns = sq
         .step
-        .map(|d| d.as_nanos() as u64)
+        .map(crate::time::duration_nanos)
         .filter(|s| *s > 0)
         .unwrap_or(if ctx.step_ns > 0 {
             ctx.step_ns
@@ -2835,7 +2840,7 @@ where
     let inner_start = if counter_rate {
         first_window.saturating_sub(step_ns) / step_ns
     } else {
-        first_window / step_ns + 1
+        (first_window / step_ns).saturating_add(1)
     }
     .saturating_mul(step_ns);
     // The last multiple of the step at or before the query's end; for
@@ -2865,15 +2870,19 @@ where
     // subquery's own look-ahead may evaluate past its grid wherever the
     // query starts (an instant at time 0 has a grid of one point).
     let cap_end = inner_end_of(end_ns.saturating_sub(ctx.ahead_ns));
-    let per_series =
-        (cap_end.saturating_sub(inner_start) / step_ns + 1).max(range_ns / step_ns + 1);
+    let per_series = (cap_end.saturating_sub(inner_start) / step_ns)
+        .saturating_add(1)
+        .max((range_ns / step_ns).saturating_add(1));
     if per_series > MAX_SUBQUERY_POINTS {
         return Err(QueryError::Unsupported(format!(
             "this subquery evaluates {per_series} points per series, more than \
              {MAX_SUBQUERY_POINTS}; use a larger subquery step or a shorter range"
         )));
     }
-    refuse_long_look_ahead(ctx, inner_end.saturating_sub(inner_start) / step_ns + 1)?;
+    refuse_long_look_ahead(
+        ctx,
+        (inner_end.saturating_sub(inner_start) / step_ns).saturating_add(1),
+    )?;
     if let Some(name) = histogram_call_besides_quantile(&sq.expr) {
         return Err(QueryError::Unsupported(format!(
             "{name} is not evaluated inside a subquery; histogram_quantile is"
@@ -3636,7 +3645,7 @@ where
         .ok_or_else(|| QueryError::ParseError("Matrix selector missing name".to_string()))?;
     let selection = Selection::new(Some(metric_name), &sel.vs.matchers);
     let filter = &selection.filter;
-    let range_ns = sel.range.as_nanos() as u64;
+    let range_ns = crate::time::duration_nanos(sel.range);
     // A windowed function's point at `t` reads `[t - range, t]`. Raw reads
     // as `raw_read_back` says.
     let data_start = match ctx.rate_mode {
@@ -4018,7 +4027,7 @@ where
         .as_deref()
         .ok_or_else(|| QueryError::ParseError("Matrix selector missing name".to_string()))?;
     let selection = Selection::new(Some(metric_name), &sel.vs.matchers);
-    let range_ns = sel.range.as_nanos() as u64;
+    let range_ns = crate::time::duration_nanos(sel.range);
     // A point at `t` reads `[t - range, t]`; raw reads as `raw_read_back`
     // says.
     let data_start = match ctx.rate_mode {
@@ -4074,7 +4083,7 @@ where
             "absent_over_time takes one matrix selector, as in absent_over_time(x[5m])".to_string(),
         ));
     };
-    let range_ns = sel.range.as_nanos() as u64;
+    let range_ns = crate::time::duration_nanos(sel.range);
     let sources: Vec<&dyn DataSource> = match ctx.groups {
         None => vec![ctx.source],
         Some(groups) => groups
@@ -5328,7 +5337,15 @@ where
             let Some(end) = back(ctx.end_ns) else {
                 return Ok(shifted_empty(leaf));
             };
-            moved.start_ns = back(ctx.start_ns).unwrap_or(0);
+            // A start moved before time 0 reads from 0; one moved past the
+            // last nanosecond is after the end, which holds no time.
+            moved.start_ns = match i128::from(ctx.start_ns) - shift.offset_ns {
+                t if t < 0 => 0,
+                t => match ns(t) {
+                    Some(t) if t <= end => t,
+                    _ => return Ok(shifted_empty(leaf)),
+                },
+            };
             moved.end_ns = end;
             moved.eval_timestamps = ctx
                 .eval_timestamps
@@ -5428,7 +5445,7 @@ impl<'e> Leaf<'e> {
         match self {
             Leaf::Call(call) => {
                 let range = match range_arg(call) {
-                    Some(Expr::MatrixSelector(sel)) => sel.range.as_nanos() as u64,
+                    Some(Expr::MatrixSelector(sel)) => crate::time::duration_nanos(sel.range),
                     _ => 0,
                 };
                 match (call.func.name, raw) {
@@ -5694,7 +5711,7 @@ fn group_increase_range(ctx: &Ctx<'_>, leaf: Leaf<'_>) -> Option<u64> {
         return None;
     }
     match call.args.args.first().map(|a| &**a) {
-        Some(Expr::MatrixSelector(sel)) => Some(sel.range.as_nanos() as u64),
+        Some(Expr::MatrixSelector(sel)) => Some(crate::time::duration_nanos(sel.range)),
         _ => None,
     }
 }
