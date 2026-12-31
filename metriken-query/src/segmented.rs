@@ -2508,6 +2508,68 @@ pub(crate) mod tests {
         }
     }
 
+    /// Two archives of the same 40 label sets composed under one label set,
+    /// the read reaching rows of only the first: `counters` lists 40 series
+    /// and the streams 80, so each label set's stream with no row in the
+    /// read is dropped before the intervals are matched. That pulls each
+    /// stream only to its first row in the read: with a pool that holds
+    /// about two segments, the first archive's 12 segments are fetched a
+    /// few times per evaluation, not once per series, and the second's,
+    /// which the read does not touch, never.
+    #[test]
+    fn composed_archives_of_one_label_set_read_each_segment_a_few_times() {
+        let s = 1_000_000_000u64;
+        let names: Vec<String> = (0..40).map(|i| format!("s{i}")).collect();
+        let archive = |from: u64| -> Vec<Vec<u8>> {
+            (0..12u64)
+                .map(|k| {
+                    let ts: Vec<u64> = (0..30).map(|r| (from + k * 30 + r + 1) * s).collect();
+                    let series: Vec<(&str, Vec<u64>)> = names
+                        .iter()
+                        .map(|n| (n.as_str(), ts.iter().map(|t| t / 1_000_000).collect()))
+                        .collect();
+                    segment_labeled("c", "id", &ts, &series)
+                })
+                .collect()
+        };
+        let (first, second) = (archive(0), archive(10_000));
+        let one =
+            MultiParquetSource::open_bytes_with_pool(first[0].clone(), BufferPool::new(1 << 20))
+                .unwrap()
+                .resident_estimate();
+        let open = |segments: Vec<Vec<u8>>| {
+            let store = CountingStore::new(segments);
+            let r = SegmentedParquetReader::open_with_pool(
+                store.clone(),
+                BufferPool::new(2 * one + one / 2),
+            )
+            .unwrap();
+            (store, r)
+        };
+        let ((a_store, a), (b_store, b)) = (open(first), open(second));
+        let composed = ParquetReader::builder()
+            .source_labeled(&a, [("job", "a")])
+            .source_labeled(&b, [("job", "a")])
+            .build()
+            .unwrap();
+        a_store.fetched();
+        b_store.fetched();
+        let result = composed
+            .query_range("rate(sum(c)[1m:15s])", 60.0, 360.0, 60.0)
+            .unwrap();
+        let QueryResult::Matrix { result, .. } = result else {
+            panic!("not a matrix");
+        };
+        assert_eq!(result.len(), 1);
+        for (_, v) in &result[0].values {
+            assert!((v - 40_000.0).abs() < 1e-6, "{:?}", result[0].values);
+        }
+        let fetched = a_store.fetched().len();
+        // Two evaluations (raw and adjusted), each over every segment.
+        assert!(fetched <= 4 * 12, "fetched {fetched} segments of the first");
+        assert_eq!(b_store.fetched(), Vec::<usize>::new());
+    }
+
     /// Opened segments are kept within the pool's budget, least recently
     /// used evicted first; a segment larger than the whole budget is not
     /// kept.

@@ -1539,14 +1539,15 @@ fn peak(series: &BTreeMap<Labels, Vec<(f64, f64)>>) -> (f64, f64) {
         .fold((0.0, f64::MIN), |a, p| if p.1 > a.1 { p } else { a })
 }
 
-/// A restart whose new epoch's first row comes 12 s after the old epoch's
-/// last (no rows between, longer than the 5 s hold): `sum(cpu_cycles)` of
-/// hosts a and b drops where a's rows stop, and that drop is no reset: a's
-/// increase so far stays flat from its last row to its new epoch's first,
-/// so `rate`, `increase` and `irate` of the subquery
-/// stay within the sum's rate (at most 3.2e6/s; `increase` that times the
-/// range), and instants and short ranges give the range's points, as they
-/// do for two shapes with a subquery nested inside.
+/// A restart whose new epoch's first row comes 13 s after the old epoch's
+/// last (no rows between: more than twice the counter's 1 s interval, so a
+/// hole, though within the join limit of the range in whole steps plus one
+/// step, 65 s): `sum(cpu_cycles)` of hosts a and b drops where a's rows
+/// stop, and that drop is no reset: a's increase so far stays flat from its
+/// last row to its new epoch's first, so `rate`, `increase` and `irate` of
+/// the subquery stay within the sum's rate (at most 3.2e6/s; `increase`
+/// that times the range), and instants and short ranges give the range's
+/// points, as they do for two shapes with a subquery nested inside.
 #[test]
 fn a_restart_with_downtime_reads_no_reset_where_the_rows_stop() {
     let dir = tempfile::tempdir().unwrap();
@@ -1584,8 +1585,9 @@ fn a_restart_with_downtime_reads_no_reset_where_the_rows_stop() {
 }
 
 /// A restart whose new epoch's first row follows the old epoch's last
-/// within the hold (rows stop at 10:04:59 and resume at 10:05:03, the hold
-/// 5 s): up to 10:04:55, `rate` and `increase` of
+/// within the join limit (rows stop at 10:04:59 and resume at 10:05:03,
+/// more than twice the counter's 1 s interval but less than the range in
+/// whole steps plus one step, 65 s): up to 10:04:55, `rate` and `increase` of
 /// `cpu_cycles{host="a"}[1m:5s]` and `sum(cpu_cycles)[1m:5s]` at the
 /// multiples of 5 s give what they give over the same rows with no
 /// restart. At 10:05:00 they give less, by no more than a's increase over
@@ -1593,7 +1595,7 @@ fn a_restart_with_downtime_reads_no_reset_where_the_rows_stop() {
 /// increase across it, interpolated, a quarter of it by 10:05:00; across
 /// the restart a's increase so far rises by nothing.
 #[test]
-fn a_first_row_within_the_hold_leaves_the_point_before_it_in_the_old_epoch() {
+fn a_first_row_within_the_join_limit_leaves_the_point_before_it_in_the_old_epoch() {
     let dir = tempfile::tempdir().unwrap();
     let r = at(10, 5, 0);
     let whole = (at(10, 0, 0), at(10, 10, 0));
@@ -1672,7 +1674,9 @@ fn a_late_first_row_past_the_query_end_does_not_move_a_point() {
 /// and e3 gives the same points of `rate`, `increase` and `irate` of
 /// `cpu_cycles[1m:7s]` and of `sum(cpu_cycles)[1m:5s]` as the same rows
 /// with e2's span in e1. The inner point at 10:05:03 (a multiple of 7 s)
-/// reads e1's last row, which e3's first row follows within the hold.
+/// reads e1's last row, which e3's first row follows 6 s later, within the
+/// join limit (the range in whole steps plus one step: 70 s at `[1m:7s]`,
+/// 65 s at `[1m:5s]`).
 #[test]
 fn an_epoch_with_no_counter_row_keeps_the_points_that_read_the_one_before() {
     let dir = tempfile::tempdir().unwrap();
@@ -1908,9 +1912,10 @@ fn a_gap_inside_an_epoch_and_a_copys_end_are_no_stop() {
     }
 }
 
-/// A row of an epoch followed by the next within the hold is no stop, when
-/// the rows are further apart than a step and the range: with rows every
-/// 150 s (the hold 150 s), host a's from 10:00:00 and host b's from
+/// A row of an epoch followed by the next within twice the counter's
+/// interval is no stop, when the rows are further apart than a step and
+/// the range: with rows every 150 s (the counter's interval, so rows up to
+/// 300 s apart are no hole), host a's from 10:00:00 and host b's from
 /// 10:00:30, so that the hosts' last rows differ, `rate`, `increase` and
 /// `irate` of `cpu_cycles[1m:5s]` and `sum(cpu_cycles)[1m:5s]` give the
 /// 7-minute range's points as instants every 5 s and as 30 s ranges: a
@@ -6360,6 +6365,104 @@ fn each_hosts_holes_are_judged_by_its_own_interval() {
                 by_labels(&both, query, whole, Path_::Batched),
                 by_labels(&alone, query, whole, Path_::Batched),
                 "epochs {epochs}: {query}"
+            );
+        }
+    }
+}
+
+/// Host x's counter in two archives composed under one label set with
+/// `ParquetBuilder::source_labeled`: rows every second to 400 s with none
+/// from 200 s to 250 s, then rows every 30 s from 500 s. Host z has rows
+/// every second throughout; both count 1000 a second. The gap in x's first
+/// archive is a hole by its own 1 s interval, not by the second archive's
+/// 30 s, whether or not the read reaches the second's rows: `rate`,
+/// `increase` and `deriv` of `sum(cpu_cycles)[30s:5s]` and `rate` of x's
+/// own series give the same points in a query from 180 s to 300 s as in
+/// longer ones, with the archives given in either order. At 230 s, in x's
+/// gap, the sum's rate is z's 1000 and its increase 30,000.
+#[test]
+fn composed_archives_of_one_label_set_are_each_judged_by_their_own_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = |n: u64| at(10, 0, 0) + n * S;
+    let mut first = rows(s(0), s(200), S);
+    first.extend(rows(s(250), s(400), S));
+    let open_one = |name: &str, spec: Spec| {
+        let path = dir.path().join(format!("{name}.dendro"));
+        write_sealed(&path, &[spec], 100);
+        open(&path)
+    };
+    let x1 = open_one("x1", spec(&[("host", "x")], &[("e1", s(0))], first, cycles));
+    let x2 = open_one(
+        "x2",
+        spec(
+            &[("host", "x")],
+            &[("e2", s(500))],
+            rows(s(500), s(1800), 30 * S),
+            cycles,
+        ),
+    );
+    let z = open_one(
+        "z",
+        spec(
+            &[("host", "z")],
+            &[("e3", s(0))],
+            rows(s(0), s(1800), S),
+            cycles,
+        ),
+    );
+    let query = |reader: &metriken_query::ParquetReader, q: &str, end: u64| {
+        let result = reader
+            .query_range(q, s(180) as f64 / 1e9, s(end) as f64 / 1e9, 10.0)
+            .unwrap_or_else(|e| panic!("{q} to {end}s: {e}"));
+        let mut points: BTreeMap<(Labels, u64), f64> = BTreeMap::new();
+        for series in from_matrix(result) {
+            for (t, v) in series.points {
+                let n = (ns(t) - s(0)) / S;
+                if n <= 300 {
+                    points.insert((series.labels.clone(), n), v);
+                }
+            }
+        }
+        points
+    };
+    for reversed in [false, true] {
+        let mut xs = [&x1, &x2];
+        if reversed {
+            xs.reverse();
+        }
+        let mut builder = metriken_query::ParquetBuilder::new();
+        for (reader, arm) in [(xs[0], "x"), (xs[1], "x"), (&z, "z")] {
+            for source in reader.composition_sources().unwrap() {
+                builder = builder
+                    .source_labeled(source, metriken_query::Labels::from(&[("arm", arm)][..]));
+            }
+        }
+        let reader = builder.build().unwrap();
+        for q in [
+            "rate(sum(cpu_cycles)[30s:5s])",
+            "increase(sum(cpu_cycles)[30s:5s])",
+            "deriv(sum(cpu_cycles)[30s:5s])",
+            "rate(cpu_cycles{arm=\"x\"}[30s:5s])",
+        ] {
+            let short = query(&reader, q, 300);
+            assert!(!short.is_empty(), "reversed {reversed}: {q}");
+            for end in [450, 1000, 1800] {
+                let long = query(&reader, q, end);
+                assert_eq!(
+                    short, long,
+                    "reversed {reversed}: {q} to 300s and to {end}s"
+                );
+            }
+        }
+        for (q, want) in [
+            ("rate(sum(cpu_cycles)[30s:5s])", 1000.0),
+            ("increase(sum(cpu_cycles)[30s:5s])", 30_000.0),
+        ] {
+            let points = query(&reader, q, 300);
+            let got = points[&(Labels::new(), 230)];
+            assert!(
+                (got - want).abs() < 1e-6,
+                "reversed {reversed}: {q} at 230s: {got}"
             );
         }
     }
