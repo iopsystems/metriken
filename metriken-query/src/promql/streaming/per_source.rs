@@ -3726,8 +3726,8 @@ mod tests {
     }
 
     /// Merging a member's streams of one label set is linear in series:
-    /// four times the series, each read as two streams, take well under
-    /// sixteen times as long.
+    /// eight times the series, each read as two streams, take well under
+    /// the sixty-four times a scan of the label sets per stream would.
     #[test]
     fn a_members_streams_are_merged_in_time_linear_in_series() {
         let member = |n: usize| {
@@ -3747,29 +3747,24 @@ mod tests {
                 series,
             }
         };
-        let best = |n: usize| {
-            (0..3)
-                .map(|_| {
-                    let m = member(n);
-                    let started = std::time::Instant::now();
-                    let all = counter_series(vec![m], 65 * S).unwrap();
-                    let took = started.elapsed();
-                    assert_eq!(all.len(), n);
-                    took
-                })
-                .min()
-                .unwrap()
+        let time = |n: usize| {
+            let m = member(n);
+            let started = std::time::Instant::now();
+            let all = counter_series(vec![m], 65 * S).unwrap();
+            let took = started.elapsed();
+            assert_eq!(all.len(), n);
+            took
         };
-        let (small, large) = (best(2_000), best(8_000));
+        let (small, large) = best_of_five_interleaved(|| time(1_000), || time(8_000));
         assert!(
-            large < small * 10,
-            "four times the series took {large:?} against {small:?}"
+            large < small * 24,
+            "eight times the series took {large:?} against {small:?}"
         );
     }
 
     /// Taking a copy's rows outside another's runs is linear in rows when
-    /// the other copy has a hole every few rows: the work of four times the
-    /// rows is well under sixteen times that of one.
+    /// the other copy has a hole every few rows: eight times the rows take
+    /// well under the sixty-four times a scan of the runs per row would.
     #[test]
     fn copies_with_many_holes_are_taken_in_time_linear_in_rows() {
         let copies = |n: u64| {
@@ -3785,23 +3780,49 @@ mod tests {
                 rows_member(Some("e"), 1, holed(1), |s| s * 1000),
             ]
         };
-        let best = |n: u64| {
-            (0..3)
-                .map(|_| {
-                    let members = copies(n);
-                    let started = std::time::Instant::now();
-                    let cs = one(members, 65);
-                    let took = started.elapsed();
-                    assert!(cs.ts.len() as u64 >= n);
-                    took
-                })
-                .min()
-                .unwrap()
+        let time = |n: u64| {
+            let members = copies(n);
+            let started = std::time::Instant::now();
+            let cs = one(members, 65);
+            let took = started.elapsed();
+            assert!(cs.ts.len() as u64 >= n);
+            took
         };
-        let (small, large) = (best(20_000), best(80_000));
+        let (small, large) = best_of_five_interleaved(|| time(10_000), || time(80_000));
         assert!(
-            large < small * 10,
-            "four times the rows took {large:?} against {small:?}"
+            large < small * 24,
+            "eight times the rows took {large:?} against {small:?}"
         );
+    }
+
+    /// The shortest of five runs of `small` and of `large`, run in turn, so
+    /// that a busy machine slows both alike.
+    fn best_of_five_interleaved(
+        small: impl Fn() -> std::time::Duration,
+        large: impl Fn() -> std::time::Duration,
+    ) -> (std::time::Duration, std::time::Duration) {
+        let mut best = (std::time::Duration::MAX, std::time::Duration::MAX);
+        for _ in 0..5 {
+            best.0 = best.0.min(small());
+            best.1 = best.1.min(large());
+        }
+        best
+    }
+
+    /// Between rows of two copies that no copy's rows span, the larger of
+    /// their intervals decides a hole: a copy with 1 s rows to 600 s and one
+    /// with 10 s rows from 610 s are no hole apart (within twice 10 s), so a
+    /// value between them is the row's, held, and not interpolated.
+    #[test]
+    fn a_hand_over_takes_the_larger_interval() {
+        let cs = one(
+            vec![
+                rows_member(Some("e"), 1, 0..=600, |s| s * 1000),
+                rows_member(Some("e"), 10, (610..=700).step_by(10), |s| s * 1000),
+            ],
+            65,
+        );
+        assert_eq!(cs.raw_at(605 * S), Some((600_000.0, false)));
+        assert_eq!(rise(&cs, 600, 610), 10_000.0);
     }
 }
