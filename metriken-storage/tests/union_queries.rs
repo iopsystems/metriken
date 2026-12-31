@@ -1929,6 +1929,65 @@ fn a_rate_after_the_last_row_keeps_every_host() {
     }
 }
 
+/// A series whose first row in an epoch that follows a restart is exactly
+/// two reaches (20 s, at rows every 5 s) after the epoch's start: host a
+/// restarts at 10:05, its rows every 5 s 370 ms past the second, its new
+/// epoch from its first row (10:05:00.37, `cpu="0"`'s), and `cpu="1"`
+/// first read at 10:05:20.37. An `irate`'s one-step window that reaches
+/// before that row starts at it, so a range at a 1 s step, on the batched
+/// and the per-series path, and instant queries both have `cpu="1"`'s
+/// first point after the restart at 10:05:21, not a step or an interval
+/// later.
+#[test]
+fn an_irate_whose_first_row_is_two_reaches_into_the_epoch_starts_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let restart = at(10, 5, 0);
+    let first = restart + 370 * MS;
+    let late = first + 20 * S;
+    let read = move |ts: u64| {
+        let value = |phase: f64| {
+            if ts < restart {
+                10_000_000_000_000 + varying(ts - BASE, phase)
+            } else {
+                5_000_000_000_000 + varying(ts - restart, phase)
+            }
+        };
+        let mut counters = vec![("cpu_cycles/cpu=0", value(0.0))];
+        if !(restart..late).contains(&ts) {
+            counters.push(("cpu_cycles/cpu=1", value(1.3)));
+        }
+        Read {
+            counters,
+            gauges: Vec::new(),
+            histograms: Vec::new(),
+            window: MS,
+        }
+    };
+    let reader = archive(
+        dir.path(),
+        "bound",
+        &[spec(
+            &[("host", "a")],
+            &[("e1", at(10, 0, 0) + 370 * MS), ("e2", first)],
+            rows(at(10, 0, 0) + 370 * MS, at(10, 10, 0), 5 * S),
+            read,
+        )],
+    );
+    let query = r#"irate(cpu_cycles{cpu="1"}[1m])"#;
+    for path in [Path_::Batched, Path_::PerSeries] {
+        let got = by_labels(&reader, query, (restart - 30 * S, restart + MIN, 1.0), path);
+        let [(_, points)] = &got.into_iter().collect::<Vec<_>>()[..] else {
+            panic!("{query} ({path:?}): not one series");
+        };
+        let first = points.iter().map(|p| ns(p.0)).find(|t| *t >= restart);
+        assert_eq!(first, Some(restart + 21 * S), "{query} ({path:?})");
+    }
+    let first = (0..=40u64)
+        .map(|k| restart + k * S)
+        .find(|t| !instant_by_labels(&reader, query, *t).is_empty());
+    assert_eq!(first, Some(restart + 21 * S), "{query} instants");
+}
+
 /// Two hosts with rows every 5 s from 10:00:00.37, host a restarting at
 /// 10:05 with its new epoch from its first row, and host b not: a range
 /// `irate` at a 1 s step from 10:00 has no point at 10:00:01 for either host,
