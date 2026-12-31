@@ -7184,8 +7184,8 @@ fn a_nested_subquery_past_a_series_end_is_evaluated() {
 /// not grow with the recording after it: over a counter read for four days,
 /// `rate(c[1m:10s])` at 1200 s, with one series ending at 1150 s, reads no
 /// further than the lookahead's span past its inner grid's end, a step
-/// past that, and the range and 24 of the counter's intervals after it,
-/// which decide whether the rows there are a gap apart.
+/// past that, and the join limit and two of the counter's intervals
+/// after it, which decide whether the rows there are joined.
 #[test]
 fn a_subquery_reads_no_further_than_its_range_past_the_query() {
     let source = Arc::new(CounterReadStarts {
@@ -7206,13 +7206,15 @@ fn a_subquery_reads_no_further_than_its_range_past_the_query() {
         let furthest = source.ends.lock().unwrap().iter().copied().max().unwrap();
         // The grid ends at 1210 s (the query's end with its slack, rounded
         // up to the step), the lookahead's at 1270 s, evaluated a step past
-        // that, to 1280 s, and the counter is read 60 s and 24 intervals of
-        // 10 s past that, to 1580 s. Nested, the outer lookahead's inner
-        // grid ends at 1270 s and its inner subquery's evaluation at 1350 s.
+        // that, to 1280 s, and the counter is read past that by the join
+        // limit (the range and a step, 70 s) and two of its intervals of
+        // 10 s, to 1370 s. Nested, the outer lookahead's inner grid ends at
+        // 1270 s and its inner subquery's evaluation at 1350 s, read to
+        // 1440 s.
         let bound = if q.starts_with("rate(rate") {
-            1650
+            1440
         } else {
-            1580
+            1370
         };
         assert!(furthest <= bound * 1_000_000_000, "{q}: read to {furthest}");
     }

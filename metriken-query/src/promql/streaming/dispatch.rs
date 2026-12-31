@@ -2715,7 +2715,8 @@ fn refused_sum_of_pair(outer: &str) -> QueryError {
 /// ([`classify`]) is evaluated a second time with each counter read as its
 /// increase so far ([`CounterValues::Adjusted`]), over the grid and as far
 /// as the series' next inner points past it (over the grid alone where
-/// that fails), and each inner point takes its value from there, so a sum of counters never drops when one stops or restarts.
+/// that fails), and each inner point takes its value from there, so a sum
+/// of counters never drops when one stops or restarts.
 /// A function of those values reads only their differences, so where their
 /// zero lies does not matter. A value below the inner point before it (a
 /// float's rounding) is raised to it.
@@ -4744,7 +4745,9 @@ fn refuse_counter_modifiers(sel: &parser::VectorSelector) -> Result<(), QueryErr
     if sel.offset.is_some() || sel.at.is_some() {
         let modifier = if sel.offset.is_some() { "offset" } else { "@" };
         return Err(QueryError::Unsupported(format!(
-            "a counter selector inside a subquery does not support `{modifier}`"
+            "a counter selector inside a subquery does not support `{modifier}`; \
+             take `rate` of the counter first, as in \
+             `rate(sum(rate(c[1m] offset 5m))[1m:5s])`"
         )));
     }
     Ok(())
@@ -5018,8 +5021,8 @@ fn grid_points(ctx: &Ctx<'_>) -> Vec<u64> {
 /// A bare selector of counter `name` inside a subquery read as it is
 /// ([`CounterValues::Unheld`]): each series' values with no reset handling
 /// at each grid point with a row at it or between two rows no gap apart
-/// ([`per_source::counter_series`], `gap_ns` the longest gap that is not
-/// one whatever the rows' interval), the last row's value at or before the
+/// ([`per_source::counter_series`], `read.join_ns` the longest gap still
+/// joined across a hole), the last row's value at or before the
 /// point; none before the first row, past the last, or in a gap. The
 /// members of a process group are taken in rank order, each outside the
 /// runs of those before it, so a series runs on where one copy of a

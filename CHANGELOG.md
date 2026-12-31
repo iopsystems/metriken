@@ -15,11 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `rate`, `irate` or `increase`, a bare counter reads each series' own
   increase so far, so a sum of counters does not read a host leaving or
   restarting as a counter reset. Two rows of such a counter are read
-  across when they are at most twice the counter's interval apart, or at
-  most the range and a step apart, late rows included; rows further apart
-  than both give no point. Two files of one label set from a reader with
-  no producer epochs whose rows overlap in time are refused: give each its
-  own labels with `ParquetBuilder::bytes_labeled`. Such a counter
+  across when they are at most twice the counter's interval in their own
+  recording apart, or at most the range and a step apart, late rows
+  included; rows further apart than both give no point. Two files of one
+  label set from a reader with no producer epochs whose rows up to the
+  query's end overlap in time are refused: give each its own labels with
+  `ParquetBuilder::bytes_labeled`. A range of more than 100,000 steps is
+  refused, and these functions hold every counter row they read in memory
+  at once. Such a counter
   may be read only through `sum`, `+` (not below `sum`, `label_replace` or
   `label_join`: add the sums instead, as in `rate((sum(a) + sum(b))[5m:15s])`),
   `*` or `/` by a positive number, `label_replace` and `label_join`; other

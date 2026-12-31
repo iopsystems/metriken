@@ -2449,8 +2449,8 @@ pub(crate) mod tests {
         assert_eq!(r.cached_segments().0, 3);
     }
 
-    /// A counter selector inside a subquery reads its series in lockstep,
-    /// so each segment is fetched for all of them while it is open: with a
+    /// A counter selector inside a subquery reads all its series in one
+    /// scan, so each segment is fetched for all of them while it is open: with a
     /// pool that holds about two segments, 40 series over 12 segments fetch
     /// each segment a few times per evaluation, not once per series.
     #[test]

@@ -5537,8 +5537,8 @@ fn late_rows(from: u64, n: u64, every: u64) -> Vec<u64> {
 /// rows, `[30s:5s]`) is read across them: two rows a normal step apart are
 /// no gap, whatever the range. Alone, at 1000 a second, `rate` and `irate`
 /// of `sum(cpu_cycles)[30s:5s]` are 1000 and `increase` 30,000; beside a
-/// host with rows each second at 100 a second the sum's `rate` is 1100,
-/// where it read only the fast host's 100. And each point is the same in
+/// host with rows each second at 100 a second the sum's `rate` is 1100.
+/// And each point is the same in
 /// shorter ranges and as an instant, so the rows before and after a short
 /// query are read far enough to decide, also where a row is missing.
 #[test]
