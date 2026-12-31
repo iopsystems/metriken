@@ -2028,7 +2028,10 @@ impl QueryEngine {
     ///
     /// A range whose start is more than 1 µs after its end is an empty
     /// matrix whatever the query: it is not parsed or evaluated, so neither
-    /// error is reported for it.
+    /// error is reported for it. The bounds are compared as the times
+    /// evaluated: one before 0 counts as 0, and one past about
+    /// 1.8446744074e10 s (the last nanosecond in a `u64`) as that time, so
+    /// `time()` from 2e12 to 1e12, or from -1 to -5, is one point.
     pub fn query_range_opts(
         &self,
         query_str: &str,

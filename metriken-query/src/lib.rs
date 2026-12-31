@@ -555,6 +555,12 @@ pub trait MetricsSource: Send + Sync {
     /// Execute a PromQL range query with explicit [`QueryOptions`] (e.g. a
     /// non-default [`RateMode`]). This is the method concrete sources implement;
     /// the non-`_opts` and display variants delegate to it.
+    ///
+    /// A range whose start is more than 1 µs after its end gives an empty
+    /// matrix, with the bounds taken as the times evaluated (one before 0
+    /// as 0, one past about 1.8446744074e10 s as that time); an archive
+    /// still reports a query that does not parse or names no metric it
+    /// holds.
     fn query_range_opts(
         &self,
         expr: &str,

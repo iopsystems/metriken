@@ -1024,3 +1024,66 @@ fn a_range_of_585_years_reads_back_past_time_0_from_every_source() {
         );
     }
 }
+
+/// Over a group of two recordings of one process, 60 days of daily rows
+/// and the last 10 days hourly, a point reads its members' windows, so a
+/// range of 585 years reads as one of 570 years there too. Wrapped to 21
+/// days, it held only part of the daily member's rows.
+#[cfg(feature = "archive")]
+#[test]
+fn a_range_of_585_years_reads_back_past_time_0_over_a_group_of_two_intervals() {
+    use std::collections::BTreeMap;
+
+    use metriken_storage::{ArchiveReader, BufferPool, InMemorySource};
+
+    use crate::MetricsSource;
+
+    const FROM: u64 = 1_000_000_000;
+    const DAY: u64 = 86_400;
+    const HOUR: u64 = 3_600;
+    let recording = |every: u64, first: u64, n: u64| {
+        let labels = BTreeMap::from([("source".to_string(), "a".to_string())]);
+        let mut metadata = labels.clone();
+        metadata.insert("producer_epoch".to_string(), "e1".to_string());
+        InMemorySource {
+            name: "a".to_string(),
+            labels,
+            metadata,
+            complete: true,
+            tables: vec![("t".to_string(), vec![rows_parquet(FROM, every, first, n)])],
+        }
+    };
+    let group = ArchiveReader::from_in_memory(
+        vec![recording(DAY, 0, 61), recording(HOUR, 50 * 24, 241)],
+        None,
+        BufferPool::new(16 << 20),
+    )
+    .unwrap();
+    let at = (FROM + 60 * DAY) as f64;
+    let points =
+        |q: &str, opts: &crate::QueryOptions| match group.query_range_opts(q, at, at, 60.0, opts) {
+            Ok(QueryResult::Matrix { result, .. }) => result
+                .into_iter()
+                .flat_map(|m| m.values)
+                .collect::<Vec<_>>(),
+            other => panic!("{q}: {other:?}"),
+        };
+    let grid = crate::QueryOptions::default();
+    let raw = crate::QueryOptions::with_rate_mode(crate::RateMode::Raw);
+    for f in [
+        "rate(c",
+        "increase(c",
+        "max_over_time(g",
+        "min_over_time(g",
+        "count_over_time(g",
+        "deriv(g",
+        "delta(g",
+    ] {
+        for opts in [&grid, &raw] {
+            let want = points(&format!("{f}[570y])"), opts);
+            assert!(!want.is_empty(), "{f}");
+            let got = points(&format!("{f}[585y])"), opts);
+            assert_eq!(got, want, "{f} {opts:?}");
+        }
+    }
+}

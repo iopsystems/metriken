@@ -65,16 +65,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   subquery's range and step wrapped the same way: `max_over_time(g[585y:1y])`
   was empty, and `max_over_time(g[570y:585y])` had a value where it has
   none. In metriken-query 0.24.0 through 0.54.1 for a selector's range (in
-  0.24.0 as an error that the metric was not found), and in 0.51.0 through
-  0.54.1 for a subquery.
+  0.24.0 as an error that the metric was not found; `max_over_time(g[585y])`
+  from 0.51.0, which first has it), and in 0.51.0 through 0.54.1 for a
+  subquery.
 - **Fixed:** a range query whose start is more than 1 µs after its end is
   empty. The query is not evaluated, so a refusal (`c is a counter: ...`)
   is no longer reported; an archive still reports a query that does not
   parse or that names no metric it holds. Over a `MemoryStore` such a
   range of a gauge (`g`, `sum(g)`), or of a function whose range does not
-  reach back to the end (`rate(c[1s])`, `irate(c[5s])`,
-  `max_over_time(g[5s])` or `deriv(g[5s])` from 1700000050 to 1700000010),
-  panicked, in metriken-query 0.26.0 (the earliest run) through 0.54.1; a
+  reach back to the end (`rate(c[1s])`, `irate(c[5s])` or `deriv(g[5s])`
+  from 1700000050 to 1700000010), panicked, in metriken-query 0.26.0 (the
+  earliest run) through 0.54.1 (`max_over_time(g[5s])` from 0.51.0, which
+  first has it); a
   gauge histogram function gave a point at the start, in 0.42.0 through
   0.54.1; and a negative `offset` that moved the start past about
   1.8446744074e10 s, as `deriv(g[580y] offset -1y)` from 1e12 to 1.7e9,
