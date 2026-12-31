@@ -944,6 +944,19 @@ thread_local! {
     /// look-ahead, on this thread.
     pub(crate) static LOOK_AHEAD_FALLBACKS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
+    /// The most steps between the start and the end of a subquery's inner
+    /// evaluation on this thread: the length of the longest inner grid
+    /// built.
+    pub(crate) static LONGEST_INNER_GRID: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Records an inner evaluation from `start_ns` to `end_ns` at `step_ns`
+/// in [`LONGEST_INNER_GRID`].
+#[cfg(test)]
+fn record_inner_grid(start_ns: u64, end_ns: u64, step_ns: u64) {
+    let steps = end_ns.saturating_sub(start_ns) / step_ns.max(1);
+    LONGEST_INNER_GRID.with(|n| n.set(n.get().max(steps)));
 }
 
 /// Whether `expr` holds a subquery.
@@ -2485,6 +2498,8 @@ where
     /// One inner series: its labels, and its points' times, values and
     /// interpolated flags.
     type Inner = (crate::labels::Labels, Vec<u64>, Vec<f64>, Vec<bool>);
+    #[cfg(test)]
+    record_inner_grid(inner.start_ns, inner.end_ns, step_ns);
     let series: Vec<Inner> = if inner_start > ctx.end_ns {
         Vec::new()
     } else {
@@ -3118,6 +3133,8 @@ impl InnerOver<'_> {
             // The look-ahead and the step past it ([`InnerOver::beyond`]).
             ahead_ns: end_ns.saturating_sub(self.cap_end_ns),
         };
+        #[cfg(test)]
+        record_inner_grid(inner.start_ns, inner.end_ns, self.step_ns);
         let points = match build(&inner, self.expr)? {
             Built::Series { series, .. } => series
                 .into_iter()

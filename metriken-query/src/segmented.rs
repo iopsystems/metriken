@@ -2452,7 +2452,10 @@ pub(crate) mod tests {
     /// A counter selector inside a subquery reads all its series in one
     /// scan, so each segment is fetched for all of them while it is open: with a
     /// pool that holds about two segments, 40 series over 12 segments fetch
-    /// each segment a few times per evaluation, not once per series.
+    /// each segment a few times per evaluation, not once per series. So
+    /// does the archive composed into a reader with
+    /// `ParquetBuilder::source_labeled`, which has no scan: its rows are
+    /// read through `counters`, once for all the series.
     #[test]
     fn a_subquery_reads_each_segment_once_for_all_series() {
         let s = 1_000_000_000u64;
@@ -2471,20 +2474,38 @@ pub(crate) mod tests {
             MultiParquetSource::open_bytes_with_pool(segments[0].clone(), BufferPool::new(1 << 20))
                 .unwrap()
                 .resident_estimate();
-        let store = CountingStore::new(segments);
-        let r = SegmentedParquetReader::open_with_pool(
-            store.clone(),
-            BufferPool::new(2 * one + one / 2),
-        )
-        .unwrap();
-        store.fetched();
-        let result = r
-            .query_range("rate(sum(c)[1m:15s])", 60.0, 360.0, 60.0)
+        for composed in [false, true] {
+            let store = CountingStore::new(segments.clone());
+            let r = SegmentedParquetReader::open_with_pool(
+                store.clone(),
+                BufferPool::new(2 * one + one / 2),
+            )
             .unwrap();
-        assert!(matches!(result, QueryResult::Matrix { .. }));
-        let fetched = store.fetched().len();
-        // Two evaluations (raw and adjusted), each over every segment.
-        assert!(fetched <= 4 * 12, "fetched {fetched} segments");
+            let composed = composed.then(|| {
+                ParquetReader::builder()
+                    .source_labeled(&r, [("job", "a")])
+                    .build()
+                    .unwrap()
+            });
+            store.fetched();
+            let q = "rate(sum(c)[1m:15s])";
+            let result = match &composed {
+                Some(reader) => reader.query_range(q, 60.0, 360.0, 60.0),
+                None => r.query_range(q, 60.0, 360.0, 60.0),
+            }
+            .unwrap();
+            let QueryResult::Matrix { result, .. } = result else {
+                panic!("not a matrix");
+            };
+            assert_eq!(result.len(), 1);
+            let fetched = store.fetched().len();
+            // Two evaluations (raw and adjusted), each over every segment.
+            assert!(
+                fetched <= 4 * 12,
+                "composed {}: fetched {fetched} segments",
+                composed.is_some()
+            );
+        }
     }
 
     /// Opened segments are kept within the pool's budget, least recently

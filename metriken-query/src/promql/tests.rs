@@ -11806,6 +11806,10 @@ fn a_subquery_range_over_the_point_cap_is_refused_at_any_time() {
             let err = engine.query(&q, Some(t)).expect_err(&q).to_string();
             assert!(err.contains("more than 100000"), "{q} at {t}: {err}");
         }
+        // 100,000 steps: 100,001 points, one over the cap.
+        let q = format!("{f}(c[100s:1ms])");
+        let err = engine.query(&q, Some(0.0)).expect_err(&q).to_string();
+        assert!(err.contains("more than 100000"), "{q}: {err}");
         let q = format!("{f}(c[99s:1ms])");
         for t in [0.0, 1.0, 300.0] {
             engine
@@ -11846,6 +11850,166 @@ fn an_outer_look_ahead_does_not_count_toward_a_nested_subquerys_cap() {
     result.unwrap_or_else(|e| panic!("{q}: {e}"));
     assert_eq!(count, 2, "{q}");
     assert_eq!(LOOK_AHEAD_FALLBACKS.with(|n| n.get()), 0, "{q}");
+}
+
+/// A counter of 10 a second with a row each second from `from` to `to`
+/// seconds and from `resume` to `end`.
+fn counter_with_hole(from: u64, to: u64, resume: u64, end: u64) -> Memory {
+    let mut source = Memory::new(1000);
+    let secs: Vec<u64> = (from..=to).chain(resume..=end).collect();
+    source.add_counter(
+        "c",
+        Counter {
+            labels: Labels::default(),
+            timestamps: secs.iter().map(|s| s * 1_000_000_000).collect(),
+            values: secs.iter().map(|s| s * 10).collect(),
+            windows: None,
+        },
+    );
+    source
+}
+
+/// The instant query `q` at `t`, how many evaluations fell back to one
+/// without the look-ahead, and the longest inner grid it built, in steps.
+fn fallbacks_and_longest_grid(
+    engine: &QueryEngine,
+    q: &str,
+    t: f64,
+) -> (Result<QueryResult, QueryError>, usize, u64) {
+    use crate::promql::streaming::dispatch::{LONGEST_INNER_GRID, LOOK_AHEAD_FALLBACKS};
+    LOOK_AHEAD_FALLBACKS.with(|n| n.set(0));
+    LONGEST_INNER_GRID.with(|n| n.set(0));
+    let result = engine.query(q, Some(t));
+    (
+        result,
+        LOOK_AHEAD_FALLBACKS.with(|n| n.get()),
+        LONGEST_INNER_GRID.with(|n| n.get()),
+    )
+}
+
+/// Near time 0 an outer subquery's look-ahead reaches a whole range past
+/// the query, which does not count toward a nested subquery's cap: with
+/// rows in 2023, `rate(rate(c[99s:1ms])[10h:30s])` at 0 would build a
+/// nested grid of 10 h at 1 ms, 36 million points. A nested subquery of
+/// more than twice the cap, look-ahead included, is refused there, so the
+/// outer one evaluates without its look-ahead, and no grid of more than
+/// twice the cap is built; the query runs.
+#[test]
+fn a_nested_subquery_near_time_0_builds_no_more_than_twice_the_cap() {
+    let base = 1_700_000_000;
+    let engine = QueryEngine::new(Arc::new(counter_with_hole(
+        base,
+        base + 300,
+        base + 301,
+        base + 600,
+    )));
+    for q in [
+        "rate(rate(c[99s:1ms])[10h:30s])",
+        "rate(rate(c[10s:1ms])[10h:10s])",
+        "rate(max_over_time(rate(c[1m])[99s:1ms])[10h:30s])",
+        "deriv(deriv(c[1m:1ms])[10h:1m])",
+    ] {
+        for t in [0.0, 1.0] {
+            let (result, _, longest) = fallbacks_and_longest_grid(&engine, q, t);
+            result.unwrap_or_else(|e| panic!("{q} at {t}: {e}"));
+            assert!(longest <= 200_000, "{q} at {t}: a grid of {longest} steps");
+        }
+    }
+}
+
+/// `max_over_time` between two `rate`s near the point cap: the outer
+/// subquery's look-ahead does not count toward the middle one's cap, nor
+/// toward the cap of a subquery inside `max_over_time`, so neither is
+/// refused and nothing falls back. (The middle subquery evaluates about
+/// 92,000 points per series before the look-ahead and 132,000 with it;
+/// the innermost one about 87,000 and 120,000.)
+#[test]
+fn an_outer_look_ahead_does_not_count_through_max_over_time() {
+    let engine = QueryEngine::new(Arc::new(counter_with_hole(1000, 1300, 1301, 1600)));
+    for q in [
+        "rate(max_over_time(rate(c[1m])[1m:5ms])[200s:1s])",
+        "rate(max_over_time(rate(c[1m:6ms])[1m:1s])[200s:1s])",
+    ] {
+        let (result, fallbacks, _) = fallbacks_and_longest_grid(&engine, q, 1400.0);
+        result.unwrap_or_else(|e| panic!("{q}: {e}"));
+        assert_eq!(fallbacks, 0, "{q}");
+    }
+}
+
+/// A nest of `rate` and `max_over_time` whose innermost expression always
+/// fails evaluates it once per `rate` and once more: `max_over_time` keeps
+/// the look-ahead off below the evaluation that stands in for a failed
+/// one.
+#[test]
+fn a_failing_nest_through_max_over_time_evaluates_its_bottom_once_per_level() {
+    let engine = QueryEngine::new(Arc::new(merging_source()));
+    let inner = r#"label_replace(rate(e[2s]), "x", "z", "x", ".*")"#;
+    for depth in [1, 2, 4, 8] {
+        let q = (0..depth).fold(inner.to_string(), |q, _| {
+            format!("rate(max_over_time({q}[10s:5s])[10s:5s])")
+        });
+        let (result, count) = innermost_evaluations(&engine, &q, 1298.0);
+        assert!(result.is_err(), "{q}");
+        assert!(count <= depth + 1, "depth {depth}: {count} evaluations");
+    }
+}
+
+/// The step an evaluation runs past its look-ahead does not count toward
+/// a nested subquery's cap either: with no rows from 1500 s to 1600 s,
+/// `rate(rate(c[10s:10ms])[R:60s])` at 1570 s is 0 for R from 390 s to
+/// 420 s, the outer look-ahead reaching the inner points after the hole,
+/// as with `max_over_time` in the middle. Counting that step, the nested
+/// subquery was refused from 400 s, and the point lost.
+#[test]
+fn the_step_past_a_look_ahead_does_not_count_toward_a_nested_cap() {
+    let engine = QueryEngine::new(Arc::new(counter_with_hole(0, 1500, 1600, 3000)));
+    for inner in ["rate(c[10s:10ms])", "max_over_time(rate(c[5s])[10s:10ms])"] {
+        for range in [390, 400, 410, 420] {
+            for f in ["rate", "increase"] {
+                let q = format!("{f}({inner}[{range}s:60s])");
+                let (result, fallbacks, _) = fallbacks_and_longest_grid(&engine, &q, 1570.0);
+                let QueryResult::Vector { result, .. } =
+                    result.unwrap_or_else(|e| panic!("{q}: {e}"))
+                else {
+                    panic!("{q}: not a vector");
+                };
+                assert_eq!(result.len(), 1, "{q}");
+                assert_eq!(result[0].value.1, 0.0, "{q}");
+                assert_eq!(fallbacks, 0, "{q}");
+            }
+        }
+    }
+}
+
+/// Host b's rows end at 610 s and host c's start at 640 s. In
+/// `rate(sum(c)[1m:5s])` the adjusted values are read as far as the
+/// look-ahead, so an instant inside the gap still has its point: at 615,
+/// 620 and 630 s the window holds 55, 50 and 40 s of b's 1000 a second.
+#[test]
+fn adjusted_values_are_read_over_the_look_ahead() {
+    let mut source = Memory::new(1000);
+    for (host, from, to) in [("b", 1u64, 610u64), ("c", 640, 900)] {
+        let secs: Vec<u64> = (from..=to).collect();
+        source.add_counter(
+            "c",
+            Counter {
+                labels: make_labels(&[("host", host)]),
+                timestamps: secs.iter().map(|s| s * 1_000_000_000).collect(),
+                values: secs.iter().map(|s| s * 1000).collect(),
+                windows: None,
+            },
+        );
+    }
+    let engine = QueryEngine::new(Arc::new(source));
+    let q = "rate(sum(c)[1m:5s])";
+    for (t, want) in [
+        (615.0, 55_000.0 / 60.0),
+        (620.0, 50_000.0 / 60.0),
+        (630.0, 40_000.0 / 60.0),
+    ] {
+        let v = instant_value(&engine, q, t).unwrap_or_else(|| panic!("{q} at {t}: no point"));
+        assert!((v - want).abs() < 1e-6, "{q} at {t}: {v}, not {want}");
+    }
 }
 
 /// A counter with a row every 60 s, each a few milliseconds later than the

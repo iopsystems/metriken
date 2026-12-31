@@ -1361,7 +1361,9 @@ mod tests {
     /// of it are refused with an error that names
     /// `ParquetBuilder::bytes_labeled` where the files' rows overlap within
     /// what the query reads. A query that reads only the second file's rows
-    /// runs, as do files that touch or share their boundary row.
+    /// runs, as do files that touch or share their boundary row. Before
+    /// the overlap is refused, the values are the counter's, in either
+    /// order of the files.
     #[test]
     fn overlapping_files_of_one_label_set_are_refused_inside_a_subquery() {
         let overlapping = ParquetBuilder::new()
@@ -1409,6 +1411,47 @@ mod tests {
             overlapping
                 .query_range(query, 60.0, 199.0, 1.0)
                 .unwrap_or_else(|e| panic!("{query}: {e}"));
+        }
+        // Up to the first refusal the values are the counter's (1000 a
+        // second, give or take the 100s its rows add every 7 s), whichever
+        // file is given first: the earlier file's rows are read to the
+        // query's end, not the later one's, which start 2^40 higher.
+        for later_first in [false, true] {
+            let (early, late) = (
+                counter_table(1, 300, 1, 1 << 40, None),
+                counter_table(200, 600, 1, 1 << 41, None),
+            );
+            let reader = match later_first {
+                false => ParquetBuilder::new().bytes(early).bytes(late),
+                true => ParquetBuilder::new().bytes(late).bytes(early),
+            }
+            .build()
+            .unwrap();
+            for (query, per_second) in [
+                ("rate(c[1m:5s])", 1.0),
+                ("rate(sum(c)[1m:5s])", 1.0),
+                ("increase(c[1m:5s])", 60.0),
+                ("irate(c[1m:5s])", 1.0),
+                ("deriv(c[1m:10s])", 1.0),
+            ] {
+                for k in 0..=11 {
+                    let t = 195.0 + 0.5 * k as f64;
+                    let QueryResult::Vector { result, .. } = reader
+                        .query(query, Some(t))
+                        .unwrap_or_else(|e| panic!("{query} at {t}: {e}"))
+                    else {
+                        panic!("{query}: not a vector");
+                    };
+                    assert_eq!(result.len(), 1, "{query} at {t}, later first {later_first}");
+                    let v = result[0].value.1 / per_second;
+                    assert!(
+                        (v - 1000.0).abs() < 150.0,
+                        "{query} at {t}, later first {later_first}: {v}"
+                    );
+                }
+                let err = reader.query(query, Some(201.0)).expect_err(query);
+                assert!(err.to_string().contains("same time"), "{query}: {err}");
+            }
         }
         for start2 in [300, 301] {
             let slices = ParquetBuilder::new()

@@ -3750,6 +3750,26 @@ mod tests {
         assert_eq!(rise(&one(vec![whole], 65), 0, 20), 30.0);
     }
 
+    /// A member's streams of one label set (a counter in two tables of a
+    /// recording) are judged by the longest of the streams' intervals, not
+    /// the first's nor the member's: rows 1 s apart to 10 s, then one at
+    /// 300 s from a table of 300 s rows, are no hole apart.
+    #[test]
+    fn a_members_merged_streams_take_their_longest_interval() {
+        let member = CounterRows {
+            epoch: Some("e".to_string()),
+            interval_ns: S,
+            merge: true,
+            series: vec![
+                (Labels::default(), Some(S), samples(0..=10, |s| s)),
+                (Labels::default(), Some(300 * S), samples([300], |s| s)),
+            ],
+        };
+        let cs = one(vec![member], 65);
+        assert_eq!(cs.raw_at(100 * S), Some((10.0, false)));
+        assert_eq!(rise(&cs, 10, 300), 290.0);
+    }
+
     /// Two series of one label set from one source with no epoch are
     /// refused where they overlap in time among the rows up to the query's
     /// end, and read as slices where they only share a row there or overlap

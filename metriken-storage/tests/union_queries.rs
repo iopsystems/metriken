@@ -6255,6 +6255,59 @@ fn a_subquery_over_disagreeing_copies_adds_nothing_where_one_stops() {
     }
 }
 
+/// Host a holds its counter in two tables: sampler x every second, none
+/// from 400 s to 900 s, and sampler y every 300 s, both counting 1000 a
+/// second. With a copy of host a (a process group whose member merges its
+/// streams of one label set), each series is judged by its own table's
+/// interval, not the longest of the member's: in x's outage
+/// `rate(sum(c)[1m:5s])` is y's 1000, and x has no series there.
+#[test]
+fn a_counter_in_two_tables_of_a_copied_host_is_judged_by_each_tables_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = |n: u64| at(10, 0, 0) + n * S;
+    let read = move |ts: u64| {
+        let n = (ts - s(0)) / S;
+        let v = (ts - BASE) / MS;
+        let mut counters = Vec::new();
+        if n <= 400 || n >= 900 {
+            counters.push(("cpu_cycles/sampler=x", v));
+        }
+        if n % 300 == 0 {
+            counters.push(("cpu_cycles/sampler=y", v));
+        }
+        Read {
+            counters,
+            gauges: vec![],
+            histograms: vec![],
+            window: MS,
+        }
+    };
+    let a = || {
+        let stamps: Vec<u64> = rows(s(0), s(1500), S)
+            .into_iter()
+            .filter(|t| {
+                let n = (t - s(0)) / S;
+                n <= 400 || n >= 900 || n % 300 == 0
+            })
+            .collect();
+        spec(&[("host", "a")], &[("e", s(0))], stamps, read)
+    };
+    let outage = (s(465), s(895), 5.0);
+    let reader = archive(dir.path(), "two-tables", &[a(), a()]);
+    let got = one_series(&reader, "rate(sum(cpu_cycles)[1m:5s])", outage);
+    assert_eq!(got.points.len(), 87);
+    for &(t, v) in &got.points {
+        assert!((v - 1000.0).abs() < 1e-6, "at {}s: {v}", (ns(t) - s(0)) / S);
+    }
+    let per_sampler = by_labels(&reader, "rate(cpu_cycles[1m:5s])", outage, Path_::Batched);
+    assert!(
+        per_sampler
+            .keys()
+            .all(|l| l.get("sampler").is_none_or(|x| x != "x")),
+        "a series of sampler x in its outage: {per_sampler:?}"
+    );
+}
+
 /// Host a writes a row every second and none from 400 s to 900 s; host b a
 /// row every 300 s; both count 1000 a second. Each series' holes are
 /// judged by its own recording's interval, not the longest of the
