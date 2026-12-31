@@ -5994,3 +5994,49 @@ fn copies_with_no_epoch_hand_over_as_the_selectors_increase() {
     let want = one_series(&reader, "sum(increase(cpu_cycles[1m]))", window);
     assert_points_close(&got.points, &want.points, "increase");
 }
+
+/// Two copies of one process whose values disagree, the first (at 500 ms,
+/// ranked first) ending at 10:02 inside the second's rows: where the first
+/// stops, the second's own rows span the seam and give the increase across
+/// it, so `increase` of a subquery adds nothing for the disagreement, with
+/// the second reading 1000 or 10^9 more, or the first 10^9 more.
+#[test]
+fn a_subquery_over_disagreeing_copies_adds_nothing_where_one_stops() {
+    for (first_more, second_more) in [(0u64, 1000u64), (0, 1_000_000_000), (1_000_000_000, 0)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("copies.dendro");
+        write(
+            &path,
+            &[
+                counting(
+                    "a",
+                    &[("e", at(10, 0, 0))],
+                    rows(at(10, 0, 0), at(10, 2, 0), 500 * MS),
+                    move |ns| ns / MS + first_more,
+                ),
+                counting(
+                    "a",
+                    &[("e", at(10, 0, 0))],
+                    rows(at(10, 0, 0), at(10, 5, 0), S),
+                    move |ns| ns / MS + second_more,
+                ),
+            ],
+        );
+        let reader = open(&path);
+        assert_eq!(reader.read_groups().len(), 1);
+        for (query, want) in [
+            ("increase(sum(cpu_cycles)[30s:5s])", 30_000.0),
+            ("rate(sum(cpu_cycles)[30s:5s])", 1000.0),
+        ] {
+            let s = one_series(&reader, query, (at(10, 1, 0), at(10, 4, 0), 5.0));
+            assert_eq!(s.points.len(), 37, "{query}");
+            for &(t, v) in &s.points {
+                assert!(
+                    (v - want).abs() < 1e-6,
+                    "first +{first_more}, second +{second_more}: {query} at +{}s: {v}",
+                    (ns(t) - at(10, 0, 0)) / S
+                );
+            }
+        }
+    }
+}
