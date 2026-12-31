@@ -2816,8 +2816,18 @@ where
     .saturating_mul(step_ns);
     // The last multiple of the step at or before the query's end; for
     // `rate` and `increase`, the first at or after it, which a window's
-    // right edge between two multiples interpolates to.
-    let end_ns = ctx.end_ns;
+    // right edge between two multiples interpolates to: the query's end as
+    // asked, without [`crate::promql::RANGE_SLACK_NS`], so an end on a
+    // multiple is not rounded up a whole step.
+    let end_ns = match ctx.end_ns
+        == ctx
+            .query_bounds_ns
+            .1
+            .saturating_add(crate::promql::RANGE_SLACK_NS)
+    {
+        true if counter_rate => ctx.query_bounds_ns.1,
+        _ => ctx.end_ns,
+    };
     let inner_end_of = |end_ns: u64| {
         if counter_rate {
             end_ns.div_ceil(step_ns).saturating_mul(step_ns)
