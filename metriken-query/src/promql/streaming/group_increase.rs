@@ -349,11 +349,44 @@ mod tests {
     }
 
     fn at(members: Vec<MemberRows>, t: u64, range_s: u64) -> Option<f64> {
-        increase(members, &[t * S], range_s * S, t * S)
+        until(members, t, range_s, t)
+    }
+
+    /// The point at `t` of a range ending at `end_s`.
+    fn until(members: Vec<MemberRows>, t: u64, range_s: u64, end_s: u64) -> Option<f64> {
+        increase(members, &[t * S], range_s * S, end_s * S)
             .first()?
             .1
             .first()
             .map(|p| p.v)
+    }
+
+    /// Two copies of a counter equal to its second, read each second to
+    /// 30 s: past the last row, within the typical spacing of the range's
+    /// end, the increase over `[20, 30]` is held, as a `rate` is held.
+    #[test]
+    fn the_last_increase_is_held_at_the_ranges_end() {
+        let rows: Vec<(u64, u64)> = (0..=30).map(|t| (t, t)).collect();
+        let copies = || vec![member("e", 1, &rows), member("e", 1, &rows)];
+        assert_eq!(at(copies(), 30, 10), Some(10.0));
+        assert_eq!(at(copies(), 31, 10), Some(10.0));
+        // Not when the range ends further than the typical spacing from
+        // the last row.
+        assert_eq!(until(copies(), 31, 10, 32), None);
+    }
+
+    /// No point past the last row when the member that has it is followed
+    /// by a later epoch of its source, or has that row only.
+    #[test]
+    fn the_last_increase_is_not_held_before_a_restart_or_after_one_row() {
+        let rows: Vec<(u64, u64)> = (0..=30).map(|t| (t, t)).collect();
+        let mut before = member("e", 1, &rows);
+        before.before_restart = true;
+        assert_eq!(at(vec![before, member("f", 1, &[(0, 0)])], 31, 10), None);
+        let lone = member("e", 1, &[(31, 31)]);
+        assert!(at(vec![member("e", 1, &rows), lone], 31, 10).is_some());
+        let lone = member("e", 1, &[(31, 31)]);
+        assert_eq!(at(vec![member("e", 1, &rows), lone], 32, 10), None);
     }
 
     /// A coarser member answering a piece after a finer one's run ends
