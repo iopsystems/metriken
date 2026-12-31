@@ -1852,13 +1852,17 @@ fn an_irate_after_a_hole_early_in_a_new_epoch_has_the_long_ranges_values() {
 }
 
 /// Two hosts with rows every 5 s (370 ms past the second) to 10:09:55.37,
-/// host a restarting at 10:05 with its new epoch from its first row, and
-/// host b not: from 1 to 4 s after the last row, an instant `rate` or
-/// `irate` has a value for both hosts. A's last epoch follows the
-/// restart and no epoch follows it, so its series is held past its last
-/// row at the recording's end, as b's is.
+/// as one source whose host a restarts at 10:05 with its new epoch from its
+/// first row, and as two copies of one recording with no restart (a group
+/// of two members of one epoch): from 1 to 4 s after the last row, an
+/// instant `rate`, `irate` or `increase` has a value for both hosts, and a
+/// range ending there at a 1 s step, on the batched and the per-series
+/// path, has a point for both hosts after the last row. A's last epoch
+/// follows the restart and no epoch follows it, so its series is held past
+/// its last row at the recording's end, as b's is, and as each copy's is.
+/// A held `increase` is the held `rate` times the minute.
 #[test]
-fn an_instant_rate_after_the_last_row_keeps_the_restarted_host() {
+fn a_rate_after_the_last_row_keeps_every_host() {
     let dir = tempfile::tempdir().unwrap();
     let a = Restart {
         at: at(10, 5, 0),
@@ -1866,20 +1870,61 @@ fn an_instant_rate_after_the_last_row_keeps_the_restarted_host() {
         from_first_row: true,
         hole: None,
     };
-    let reader = archive(
-        dir.path(),
-        "end",
-        &[
-            spaced_spec("a", 0.0, (5, 370), Some(a)),
+    let two = |restart| {
+        [
+            spaced_spec("a", 0.0, (5, 370), restart),
             spaced_spec("b", 1.3, (5, 370), None),
-        ],
-    );
+        ]
+    };
+    let restarted = archive(dir.path(), "end", &two(Some(a)));
+    let one = dir.path().join("one.dendro");
+    write(&one, &two(None));
+    let both = dir.path().join("both.dendro");
+    combine(&both, &[(&one, None), (&one, None)]);
+    let copies = open(&both);
     let last = at(10, 9, 55) + 370 * MS;
-    for query in ["rate(cpu_cycles[1m])", "irate(cpu_cycles[1m])"] {
+    let close = |g: f64, w: f64| (g - w).abs() <= 1e-6 * w.abs().max(1.0);
+    let hosts_of = |labels: Vec<&Labels>| -> Vec<String> {
+        labels.into_iter().map(|l| l["host"].clone()).collect()
+    };
+    for (fixture, reader) in [("restarted", &restarted), ("two copies", &copies)] {
         for k in 1..=4 {
-            let got = instant_by_labels(&reader, query, last + k * S);
-            let hosts: Vec<&str> = got.keys().map(|l| l["host"].as_str()).collect();
-            assert_eq!(hosts, ["a", "b"], "{query} {k} s after the last row");
+            let t = last + k * S;
+            let mut instants = BTreeMap::new();
+            for query in [
+                "rate(cpu_cycles[1m])",
+                "irate(cpu_cycles[1m])",
+                "increase(cpu_cycles[1m])",
+            ] {
+                let what = format!("{fixture}: {query} {k} s after the last row");
+                let got = instant_by_labels(reader, query, t);
+                assert_eq!(hosts_of(got.keys().collect()), ["a", "b"], "{what}");
+                for path in [Path_::Batched, Path_::PerSeries] {
+                    let got = by_labels(reader, query, (last - MIN, t, 1.0), path);
+                    assert_eq!(
+                        hosts_of(got.keys().collect()),
+                        ["a", "b"],
+                        "{what} ({path:?})"
+                    );
+                    for (labels, points) in &got {
+                        let end = points.last().map(|p| ns(p.0));
+                        assert!(
+                            end.is_some_and(|e| e > last),
+                            "{what} ({path:?}) {labels:?}: last point at {end:?}"
+                        );
+                    }
+                }
+                instants.insert(query, got);
+            }
+            for (labels, rate) in &instants["rate(cpu_cycles[1m])"] {
+                let increase = instants["increase(cpu_cycles[1m])"][labels].1;
+                assert!(
+                    close(increase, rate.1 * 60.0),
+                    "{fixture} {labels:?} {k} s after the last row: increase {increase} \
+                     against rate {} times 60",
+                    rate.1
+                );
+            }
         }
     }
 }

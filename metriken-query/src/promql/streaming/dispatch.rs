@@ -5636,10 +5636,21 @@ where
             let rows = ranked
                 .iter()
                 .map(|&(interval_ns, m)| {
-                    group_increase_rows(m, name, &selection, (first, last), range_ns, interval_ns)
+                    let mut rows = group_increase_rows(
+                        m,
+                        name,
+                        &selection,
+                        (first, last),
+                        range_ns,
+                        interval_ns,
+                    );
+                    rows.before_restart = m.epoch_edges(members.iter().copied()).before_restart;
+                    rows
                 })
                 .collect();
-            out.extend(super::group_increase::increase(rows, &times, range_ns));
+            out.extend(super::group_increase::increase(
+                rows, &times, range_ns, ctx.end_ns,
+            ));
             continue;
         }
         // Every member is read over the whole range: a grid point
@@ -5702,7 +5713,8 @@ fn group_increase_range(ctx: &Ctx<'_>, leaf: Leaf<'_>) -> Option<u64> {
 /// Member `m`'s samples of counter `name` for a group `increase` over
 /// `[range]` evaluated from `start_ns` to `end_ns`: its rows within its
 /// span from the start less the `[range]` and two reaches to the end, and
-/// each series' first row after the end (`next_samples`).
+/// each series' first row after the end (`next_samples`). Whether another
+/// epoch follows it is set by the caller, which knows the other members.
 fn group_increase_rows(
     m: &per_source::Member,
     name: &str,
@@ -5752,6 +5764,7 @@ fn group_increase_rows(
     super::group_increase::MemberRows {
         epoch: m.epoch.clone(),
         interval_ns,
+        before_restart: false,
         series,
     }
 }

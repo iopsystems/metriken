@@ -28,8 +28,8 @@ use crate::labels::Labels;
 use crate::types::CounterSample;
 
 use super::per_source::runs;
-use super::rate::counter_increase;
-use super::Point;
+use super::rate::{counter_increase, held_past, typical_spacing};
+use super::{Point, SPACING_PROBE};
 
 /// One member's samples of each series it holds, in rank order among the
 /// group's members.
@@ -38,6 +38,9 @@ pub(crate) struct MemberRows {
     pub epoch: Option<String>,
     /// The member's interval for the counter.
     pub interval_ns: u64,
+    /// Whether a later producer epoch of its source follows the member
+    /// (`EpochEdges::before_restart`): its series end with their last rows.
+    pub before_restart: bool,
     /// Each series' samples, in time order, within the member's span.
     pub series: Vec<(Labels, Vec<CounterSample>)>,
 }
@@ -48,10 +51,13 @@ struct Track {
     rows: Vec<(u64, f64, f64)>,
     runs: Vec<(u64, u64)>,
     interval_ns: u64,
+    before_restart: bool,
+    /// The typical spacing of the rows (`rate::typical_spacing`).
+    typical: u64,
 }
 
 impl Track {
-    fn new(samples: Vec<CounterSample>, interval_ns: u64) -> Self {
+    fn new(samples: Vec<CounterSample>, interval_ns: u64, before_restart: bool) -> Self {
         let mut rows: Vec<(u64, f64, f64)> = Vec::with_capacity(samples.len());
         let mut prev: Option<CounterSample> = None;
         let mut cum = 0.0;
@@ -67,10 +73,18 @@ impl Track {
         }
         let ts: Vec<u64> = rows.iter().map(|r| r.0).collect();
         let runs = if ts.is_empty() { Vec::new() } else { runs(&ts) };
+        let typical = typical_spacing(
+            ts.windows(2)
+                .map(|w| w[1] - w[0])
+                .take(SPACING_PROBE - 1)
+                .collect(),
+        );
         Self {
             rows,
             runs,
             interval_ns,
+            before_restart,
+            typical,
         }
     }
 
@@ -125,14 +139,19 @@ impl Track {
 }
 
 /// `increase(x[range_ns])` at each of `times` over `members` (in rank
-/// order), per series, in the order the series first appear. A series has a
-/// point at `t` where a member's run holds `t` and the member has a row at
-/// or after it, as a member's `rate` has a point. A point that crosses a
-/// stretch no member read is interpolated; no point carries a band.
+/// order), per series, in the order the series first appear, in a range
+/// ending at `end_ns`. A series has a point at `t` where a member's run
+/// holds `t` and the member has a row at or after it, as a member's `rate`
+/// has a point. Past the series' last row, its latest increase is held as
+/// a `rate` is ([`held_past`]): when a member with that row is held past
+/// it, a later point is the increase over the same span ending at that
+/// row. A point that crosses a stretch no member read is interpolated; no
+/// point carries a band.
 pub(crate) fn increase(
     members: Vec<MemberRows>,
     times: &[u64],
     range_ns: u64,
+    end_ns: u64,
 ) -> Vec<(Labels, Vec<Point>)> {
     let n = members.len();
     let epochs: Vec<Option<String>> = members.iter().map(|m| m.epoch.clone()).collect();
@@ -144,7 +163,7 @@ pub(crate) fn increase(
                 order.push(labels.clone());
                 (0..n).map(|_| None).collect()
             });
-            tracks[i] = Some(Track::new(samples, m.interval_ns));
+            tracks[i] = Some(Track::new(samples, m.interval_ns, m.before_restart));
         }
     }
     // Whether the counter runs on from member `a`'s rows to member `b`'s.
@@ -184,8 +203,28 @@ pub(crate) fn increase(
                     (raw_p - lraw).max(0.0)
                 })
             };
+            // The series' last row, and whether a member whose last row it
+            // is holds it past it at the range's end.
+            let last_row = tracks
+                .iter()
+                .flatten()
+                .filter_map(|track| track.rows.last().map(|r| r.0))
+                .max();
+            let hold = last_row.filter(|&last| {
+                tracks.iter().flatten().any(|track| {
+                    track.rows.last().is_some_and(|r| r.0 == last)
+                        && held_past(
+                            track.before_restart,
+                            track.rows.len(),
+                            last,
+                            end_ns,
+                            track.typical,
+                        )
+                })
+            });
             let mut points = Vec::new();
-            for &t in times {
+            for &out in times {
+                let t = hold.map_or(out, |last| out.min(last));
                 let held = tracks.iter().flatten().any(|track| {
                     track.run_at(t).is_some() && track.rows.last().is_some_and(|r| r.0 >= t)
                 });
@@ -270,7 +309,7 @@ pub(crate) fn increase(
                 }
                 if read {
                     points.push(Point {
-                        t,
+                        t: out,
                         v: total,
                         bounds: None,
                         edges: None,
@@ -295,6 +334,7 @@ mod tests {
         MemberRows {
             epoch: Some(epoch.to_string()),
             interval_ns: interval_s * S,
+            before_restart: false,
             series: vec![(
                 Labels::default(),
                 rows.iter()
@@ -309,7 +349,7 @@ mod tests {
     }
 
     fn at(members: Vec<MemberRows>, t: u64, range_s: u64) -> Option<f64> {
-        increase(members, &[t * S], range_s * S)
+        increase(members, &[t * S], range_s * S, t * S)
             .first()?
             .1
             .first()
