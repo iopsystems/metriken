@@ -67,14 +67,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   none. In metriken-query 0.24.0 through 0.54.1 for a selector's range (in
   0.24.0 as an error that the metric was not found), and in 0.51.0 through
   0.54.1 for a subquery.
-- **Fixed:** a range query whose start is after its end is empty, for every
-  query and source, and no longer reports a parse error or a refusal.
-  Over a `MemoryStore` such a range of a gauge (`g`, `sum(g)`) panicked,
-  in metriken-query 0.26.0 (the earliest run) through 0.54.1; a gauge
-  histogram function gave a point at the start, in 0.42.0 through 0.54.1;
-  and a negative `offset` that moved the start past about 1.8446744074e10
-  s, as `deriv(g[580y] offset -1y)` from 1e12 to 1.7e9, evaluated every
-  step from time 0, in 0.54.0 and 0.54.1.
+- **Fixed:** a range query whose start is more than 1 µs after its end is
+  empty. The query is not evaluated, so a refusal (`c is a counter: ...`)
+  is no longer reported; an archive still reports a query that does not
+  parse or that names no metric it holds. Over a `MemoryStore` such a
+  range of a gauge (`g`, `sum(g)`), or of a function whose range does not
+  reach back to the end (`rate(c[1s])`, `irate(c[5s])`,
+  `max_over_time(g[5s])` or `deriv(g[5s])` from 1700000050 to 1700000010),
+  panicked, in metriken-query 0.26.0 (the earliest run) through 0.54.1; a
+  gauge histogram function gave a point at the start, in 0.42.0 through
+  0.54.1; and a negative `offset` that moved the start past about
+  1.8446744074e10 s, as `deriv(g[580y] offset -1y)` from 1e12 to 1.7e9,
+  evaluated every step from time 0, in 0.54.0 and 0.54.1.
 - **Fixed:** a gauge histogram function at explicit evaluation timestamps
   (`QueryOptions::with_eval_timestamps`) out of order panicked in a debug
   build; a release build gave no value at a time before an earlier one.

@@ -1357,7 +1357,11 @@ mod series_tests {
             "g",
             "sum(g)",
             "rate(c[1m])",
+            "rate(c[1s])",
+            "irate(c[5s])",
             "max_over_time(g[1m])",
+            "max_over_time(g[5s])",
+            "deriv(g[5s])",
             "histogram_quantile(0.5, gh)",
             "histogram_count(gh)",
         ] {
