@@ -2454,17 +2454,22 @@ where
             1_000_000_000
         });
     // The first multiple of the step after the first window's start.
-    let inner_start = (ctx.start_ns.saturating_sub(range_ns) / step_ns + 1).saturating_mul(step_ns);
+    let inner_start = (ctx.start_ns.saturating_sub(range_ns) / step_ns)
+        .saturating_add(1)
+        .saturating_mul(step_ns);
     // An enclosing subquery's look-ahead does not count.
     let cap_end = ctx.end_ns.saturating_sub(ctx.ahead_ns);
-    let per_series = cap_end.saturating_sub(inner_start) / step_ns + 1;
+    let per_series = (cap_end.saturating_sub(inner_start) / step_ns).saturating_add(1);
     if per_series > MAX_SUBQUERY_POINTS {
         return Err(QueryError::Unsupported(format!(
             "this subquery evaluates {per_series} points per series, more than \
              {MAX_SUBQUERY_POINTS}; use a larger subquery step or a shorter range"
         )));
     }
-    refuse_long_look_ahead(ctx, ctx.end_ns.saturating_sub(inner_start) / step_ns + 1)?;
+    refuse_long_look_ahead(
+        ctx,
+        (ctx.end_ns.saturating_sub(inner_start) / step_ns).saturating_add(1),
+    )?;
     if let Some(name) = histogram_call_besides_quantile(&sq.expr) {
         return Err(QueryError::Unsupported(format!(
             "{name} is not evaluated inside a subquery; histogram_quantile is"
@@ -2835,7 +2840,7 @@ where
     let inner_start = if counter_rate {
         first_window.saturating_sub(step_ns) / step_ns
     } else {
-        first_window / step_ns + 1
+        (first_window / step_ns).saturating_add(1)
     }
     .saturating_mul(step_ns);
     // The last multiple of the step at or before the query's end; for
@@ -2865,15 +2870,19 @@ where
     // subquery's own look-ahead may evaluate past its grid wherever the
     // query starts (an instant at time 0 has a grid of one point).
     let cap_end = inner_end_of(end_ns.saturating_sub(ctx.ahead_ns));
-    let per_series =
-        (cap_end.saturating_sub(inner_start) / step_ns + 1).max(range_ns / step_ns + 1);
+    let per_series = (cap_end.saturating_sub(inner_start) / step_ns)
+        .saturating_add(1)
+        .max((range_ns / step_ns).saturating_add(1));
     if per_series > MAX_SUBQUERY_POINTS {
         return Err(QueryError::Unsupported(format!(
             "this subquery evaluates {per_series} points per series, more than \
              {MAX_SUBQUERY_POINTS}; use a larger subquery step or a shorter range"
         )));
     }
-    refuse_long_look_ahead(ctx, inner_end.saturating_sub(inner_start) / step_ns + 1)?;
+    refuse_long_look_ahead(
+        ctx,
+        (inner_end.saturating_sub(inner_start) / step_ns).saturating_add(1),
+    )?;
     if let Some(name) = histogram_call_besides_quantile(&sq.expr) {
         return Err(QueryError::Unsupported(format!(
             "{name} is not evaluated inside a subquery; histogram_quantile is"

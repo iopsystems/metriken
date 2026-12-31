@@ -776,3 +776,119 @@ fn an_offset_moving_the_start_past_the_last_nanosecond_reads_nothing() {
     .unwrap();
     assert_eq!(count_points(&result), 0, "{result:?}");
 }
+
+/// A source of gauge `g` (the k-th row `3k`) and counter `c` (the k-th row
+/// `10k²`, so a rate over part of its rows is not a rate over all of them),
+/// `n` rows `every` seconds apart from `from` s.
+fn gauge_and_counter(from: u64, every: u64, n: u64) -> QueryEngine {
+    let timestamps: Vec<u64> = (0..n).map(|k| (from + k * every) * 1_000_000_000).collect();
+    let mut source = Memory::new(every * 1000);
+    source.add_gauge(
+        "g",
+        Gauge {
+            labels: Labels::default(),
+            values: (0..n as i64).map(|k| 3 * k).collect::<Vec<_>>().into(),
+            timestamps: timestamps.clone(),
+            windows: None,
+        },
+    );
+    source.add_counter(
+        "c",
+        Counter {
+            labels: Labels::default(),
+            values: (0..n).map(|k| 10 * k * k).collect(),
+            timestamps,
+            windows: None,
+        },
+    );
+    QueryEngine::new(Arc::new(source))
+}
+
+/// An instant query's one value, or `None` for an empty vector.
+fn instant(engine: &QueryEngine, q: &str, at: f64) -> Option<f64> {
+    match engine.query(q, Some(at)).unwrap() {
+        QueryResult::Vector { result, .. } => {
+            assert!(result.len() <= 1, "{q} at {at}: {result:?}");
+            result.first().map(|s| s.value.1)
+        }
+        other => panic!("{q} at {at}: {other:?}"),
+    }
+}
+
+/// Each function reads a range of 585 years, which does not fit in a `u64`
+/// of nanoseconds, as one of 570 years: both reach back past time 0. Wrapped,
+/// 585 years is about 21 days, which holds none of these rows (`g`) or only
+/// the last 21 days of them (`c`), so each group of call sites that converts
+/// a range (the gauge functions, `absent_over_time`, the counter functions
+/// and the subqueries of each kind) is read here.
+#[test]
+fn every_function_over_585_years_reads_back_past_time_0() {
+    let bytes = gauge_parquet(1_000_000_000, 60);
+    let at = 1.8e10;
+    for f in ["delta", "deriv", "changes", "idelta", "resets"] {
+        let q = |r: &str| format!("{f}(g[{r}])");
+        assert_eq!(
+            instant_value(bytes.clone(), &q("585y"), at),
+            instant_value(bytes.clone(), &q("570y"), at),
+            "{f}"
+        );
+    }
+    assert_eq!(
+        instant_value(bytes.clone(), "predict_linear(g[585y], 60)", at),
+        instant_value(bytes.clone(), "predict_linear(g[570y], 60)", at),
+    );
+    let reader = crate::ParquetBuilder::new().bytes(bytes).build().unwrap();
+    match reader.query("absent_over_time(g[585y])", Some(at)).unwrap() {
+        QueryResult::Vector { result, .. } => assert!(result.is_empty(), "{result:?}"),
+        other => panic!("{other:?}"),
+    }
+
+    // A row a day for 60 days, read at the last one.
+    let day = 86_400;
+    let engine = gauge_and_counter(1_000_000_000, day, 60);
+    let at = (1_000_000_000 + 59 * day) as f64;
+    for (long, short) in [
+        ("rate(c[585y])", "rate(c[570y])"),
+        ("increase(c[585y])", "increase(c[570y])"),
+        ("rate(c[585y:10d])", "rate(c[570y:10d])"),
+        ("increase(c[585y:10d])", "increase(c[570y:10d])"),
+        ("deriv(g[585y:10d])", "deriv(g[570y:10d])"),
+        ("max_over_time(g[585y:10d])", "max_over_time(g[570y:10d])"),
+    ] {
+        let want = instant(&engine, short, at);
+        assert!(want.is_some(), "{short}");
+        assert_eq!(instant(&engine, long, at), want, "{long}");
+    }
+}
+
+/// A subquery of 585 years with the query's step of 1 ns has more points
+/// per series than the cap, and is refused. The cap counted at least
+/// `range / step + 1` points, which overflowed for a range saturated to the
+/// last nanosecond: a panic in a debug build, and in a release build no
+/// cap, so the query held memory without bound.
+#[test]
+fn a_subquery_of_585_years_at_a_step_of_1_ns_is_refused() {
+    let engine = gauge_and_counter(1_700_000_000, 1, 60);
+    for q in [
+        "rate(c[585y:])",
+        "increase(c[585y:])",
+        "irate(c[585y:])",
+        "deriv(g[585y:])",
+        "max_over_time(g[585y:])",
+    ] {
+        for (start, end) in [(1_700_000_000.0, 1_700_000_000.000_001), (0.0, 0.0)] {
+            let r = engine.query_range(q, start, end, 1e-9);
+            // `max_over_time`'s subquery at 0..0 has one point, before the
+            // first time it reads.
+            let empty = q.starts_with("max_over_time") && start == 0.0;
+            assert!(
+                match r {
+                    Err(crate::QueryError::Unsupported(_)) => !empty,
+                    Ok(QueryResult::Matrix { ref result, .. }) => empty && result.is_empty(),
+                    _ => false,
+                },
+                "{q} over {start}..{end}: {r:?}"
+            );
+        }
+    }
+}

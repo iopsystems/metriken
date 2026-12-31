@@ -44,10 +44,10 @@ pub(crate) enum Reduce {
     Mean,
 }
 
-/// The evaluation times of a range: `eval` within `[start_ns, end_ns]`, sorted
-/// and without repeats, when given, else `start_ns + k·step_ns` up to `end_ns`, or `start_ns` alone for
-/// a zero step or a range of one point. The caller snaps `start_ns` as the
-/// gauge grid does.
+/// The evaluation times of a range: `eval` within `[start_ns, end_ns]`,
+/// sorted and without repeats, when given, else `start_ns + k·step_ns` up to
+/// `end_ns`, or `start_ns` alone for a zero step or a range of one point. The
+/// caller snaps `start_ns` as the gauge grid does.
 pub(crate) fn times(start_ns: u64, end_ns: u64, step_ns: u64, eval: Option<&[u64]>) -> Vec<u64> {
     if let Some(points) = eval {
         // In order and once each: the walk reads each part's rows forward.
@@ -63,7 +63,7 @@ pub(crate) fn times(start_ns: u64, end_ns: u64, step_ns: u64, eval: Option<&[u64
     if step_ns == 0 || end_ns <= start_ns {
         return vec![start_ns];
     }
-    let n = (end_ns - start_ns) / step_ns + 1;
+    let n = ((end_ns - start_ns) / step_ns).saturating_add(1);
     (0..n).map(|k| start_ns + k * step_ns).collect()
 }
 
