@@ -1462,6 +1462,28 @@ mod tests {
         ArchiveReader::from_in_memory(recordings, None, BufferPool::new(16 << 20)).unwrap()
     }
 
+    /// A query of an archive that ends at or past the last nanosecond a
+    /// `u64` holds returns (see the assertion's own documentation).
+    #[test]
+    fn a_query_ending_past_the_last_nanosecond_returns() {
+        use crate::promql::streaming::tests::{
+            assert_queries_ending_past_the_last_nanosecond_return, Ask,
+        };
+        let reader = archive(vec![recording(
+            &[("source", "a")],
+            vec![
+                ("c", counter_table("c", &[(&[], 10)], 60)),
+                ("g", typed_table("g", "gauge", &[(&[], 3)], 60)),
+            ],
+        )]);
+        assert_queries_ending_past_the_last_nanosecond_return(move |q, ask| {
+            let _ = match ask {
+                Ask::At(at) => reader.query(q, Some(at)),
+                Ask::Over(start, end, step) => reader.query_range(q, start, end, step),
+            };
+        });
+    }
+
     #[test]
     fn counter_rows_select_series_across_recordings_and_tables() {
         let reader = archive(vec![

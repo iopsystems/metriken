@@ -526,3 +526,103 @@ fn raw_rate_of_a_slow_table_keeps_its_first_point() {
     let series = raw_points(&engine, "irate(slow[5m])", 1005.0, 1060.0);
     assert_eq!(series[0][0], (1010.0, 10.0), "{series:?}");
 }
+
+/// An instant query at a time, or a range query from, to and by.
+#[derive(Clone, Copy)]
+pub(crate) enum Ask {
+    At(f64),
+    Over(f64, f64, f64),
+}
+
+/// Times are nanoseconds in a `u64`, which ends at about 1.8446744074e10 s.
+/// A query that ends past that (at 1e12 s, a time in milliseconds passed as
+/// seconds) has its end saturated to the last nanosecond, and a step cursor
+/// that saturated there too never passed the end. `run` runs a query of
+/// gauge `g` and counter `c`, each read from about 1000 s; this asserts
+/// each query returns, at and past the last nanosecond. A refusal (a
+/// subquery of too many points) is a return; a panic is not.
+///
+/// Every query runs on its own thread, and this waits a bounded time for
+/// all of them, so a query that never returns fails the test rather than
+/// hanging the run.
+pub(crate) fn assert_queries_ending_past_the_last_nanosecond_return(
+    run: impl Fn(&'static str, Ask) + Send + Sync + 'static,
+) {
+    let run = Arc::new(run);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut pending = std::collections::BTreeSet::new();
+    for q in [
+        "max_over_time(g[580y])",
+        "deriv(g[580y])",
+        "deriv(g[1m])",
+        "idelta(g[580y])",
+        "rate(c[1m])",
+        "rate(c[580y])",
+        "max_over_time(rate(c[1m])[1m:5s])",
+        "max_over_time(rate(c[1m])[580y:580y])",
+        "rate(c[1m:5s])",
+        "irate(c[580y:580y])",
+        "deriv(g[1m:5s])",
+    ] {
+        for at in [1e12, 1.8446744074e10, 1.85e10] {
+            for ask in [
+                Ask::At(at),
+                Ask::Over(at - 600.0, at, 60.0),
+                Ask::Over(1000.0, at, at / 100.0),
+            ] {
+                let what = match ask {
+                    Ask::At(at) => format!("{q} at {at}"),
+                    Ask::Over(start, end, step) => format!("{q} over {start}..{end} by {step}"),
+                };
+                pending.insert(what.clone());
+                let (run, tx) = (run.clone(), tx.clone());
+                std::thread::spawn(move || {
+                    let returned =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(q, ask)));
+                    let _ = tx.send((what, returned.is_ok()));
+                });
+            }
+        }
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut failed = Vec::new();
+    while !pending.is_empty() {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let Ok((what, returned)) = rx.recv_timeout(left) else {
+            break;
+        };
+        pending.remove(&what);
+        if !returned {
+            failed.push(format!("{what}: panicked"));
+        }
+    }
+    failed.extend(
+        pending
+            .into_iter()
+            .map(|what| format!("{what}: did not return")),
+    );
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+#[test]
+fn a_query_ending_past_the_last_nanosecond_returns() {
+    let mut source = Memory::new(1000);
+    gauge_rows(&mut source, "g", &[], 1000.0, 1.0, 60, 10);
+    let timestamps: Vec<u64> = (0..60u64).map(|k| (1000 + k) * 1_000_000_000).collect();
+    source.add_counter(
+        "c",
+        Counter {
+            labels: Labels::default(),
+            values: (0..60u64).map(|k| k * 10).collect(),
+            timestamps,
+            windows: None,
+        },
+    );
+    let engine = QueryEngine::new(Arc::new(source));
+    assert_queries_ending_past_the_last_nanosecond_return(move |q, ask| {
+        let _ = match ask {
+            Ask::At(at) => engine.query(q, Some(at)),
+            Ask::Over(start, end, step) => engine.query_range(q, start, end, step),
+        };
+    });
+}

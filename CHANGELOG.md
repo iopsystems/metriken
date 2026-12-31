@@ -29,6 +29,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   comparisons, `and`, `on`, a function of a subquery of it other than
   `rate`, `irate` and `increase`, …) are refused, with an error that
   suggests `sum(rate(c[1m]))` instead.
+- **Fixed:** a query that ends at or past about 1.8446744074e10 s (the
+  year 2554, where nanoseconds in a `u64` end), such as one given a time
+  in milliseconds where seconds are expected, now returns. A range query
+  of a gauge function (`max_over_time(g[580y])`, `deriv`, `idelta`, …)
+  whose steps passed that time, and an instant or range query of a
+  function of such a subquery (`irate(c[580y:580y])`,
+  `max_over_time(rate(c[1m])[580y:580y])`), ran without end. In
+  metriken-query 0.24.0 through 0.54.1.
 
 ### metriken-query 0.54.1
 

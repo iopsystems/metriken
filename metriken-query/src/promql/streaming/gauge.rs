@@ -40,6 +40,8 @@ pub(crate) struct Placement {
     start_ns: u64,
     cursor_ns: u64,
     pub(crate) step_ns: u64,
+    /// The grid's next step would pass the last nanosecond.
+    done: bool,
     raw_idx: usize,
     points: Option<(std::sync::Arc<[u64]>, usize)>,
 }
@@ -51,6 +53,7 @@ impl Placement {
             start_ns,
             cursor_ns: start_ns,
             step_ns,
+            done: false,
             raw_idx: 0,
             points: None,
         }
@@ -62,7 +65,8 @@ impl Placement {
     }
 
     /// The next evaluation timestamp, or `None` when exhausted (past `end_ns`,
-    /// out of points/samples, or grid with `step_ns == 0`).
+    /// out of points/samples, or grid with `step_ns == 0` or past the last
+    /// nanosecond).
     fn next(&mut self, timestamps: &[u64], end_ns: u64) -> Option<u64> {
         if let Some((points, idx)) = &mut self.points {
             loop {
@@ -78,12 +82,17 @@ impl Placement {
             self.raw_idx += 1;
             return (t <= end_ns).then_some(t);
         }
-        if self.step_ns == 0 || self.cursor_ns > end_ns {
+        if self.done || self.step_ns == 0 || self.cursor_ns > end_ns {
             return None;
         }
         let t = self.cursor_ns;
-        // Saturating: an overflow lands past end_ns so the next call stops.
-        self.cursor_ns = self.cursor_ns.saturating_add(self.step_ns);
+        // An overflow ends the placement: `end_ns` may itself be `u64::MAX`
+        // (a query end past the last nanosecond saturates to it), which a
+        // saturated cursor would never pass.
+        match self.cursor_ns.checked_add(self.step_ns) {
+            Some(next) => self.cursor_ns = next,
+            None => self.done = true,
+        }
         Some(t)
     }
 }
@@ -536,7 +545,9 @@ impl Iterator for GaugeDeriv {
             // to nothing, and a large counter loses the slope the same way.
             let y0 = self.values[lo];
             for i in lo..hi {
-                let x = (self.timestamps[i] as i64 - t as i64) as f64 / 1e9;
+                // `t - ts` as an unsigned difference: no sample is after
+                // `t`, and a time past `i64::MAX` overflows a signed one.
+                let x = -((t - self.timestamps[i]) as f64) / 1e9;
                 let y = self.values[i] - y0;
                 sum_x += x;
                 sum_y += y;
