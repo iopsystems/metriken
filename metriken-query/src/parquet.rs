@@ -1340,4 +1340,53 @@ mod tests {
             }
         }
     }
+
+    /// Two files with no labels over the same time give one counter two
+    /// series with one label set, which a subquery cannot read as the
+    /// slices of one recording: `rate`, `increase` and `irate` of a subquery
+    /// of it are refused with an error that names
+    /// `ParquetBuilder::bytes_labeled` where the files' rows overlap within
+    /// what the query reads. A query that reads only the second file's rows
+    /// runs, as do files that touch or share their boundary row.
+    #[test]
+    fn overlapping_files_of_one_label_set_are_refused_inside_a_subquery() {
+        let overlapping = ParquetBuilder::new()
+            .bytes(counter_table(1, 300, 1, 1 << 40, None))
+            .bytes(counter_table(200, 600, 1, 1 << 41, None))
+            .build()
+            .unwrap();
+        for query in [
+            "rate(sum(c)[1m:5s])",
+            "rate(c[1m:5s])",
+            "increase(sum(c)[1m:5s])",
+            "irate(c[1m:5s])",
+        ] {
+            let err = match overlapping.query_range(query, 120.0, 500.0, 1.0) {
+                Ok(_) => panic!("{query}: not refused"),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                err.contains("same time") && err.contains("bytes_labeled"),
+                "{query}: {err}"
+            );
+            // From 520 s the subquery reads rows from about 390 s on.
+            assert!(
+                overlapping.query_range(query, 520.0, 600.0, 1.0).is_ok(),
+                "{query}"
+            );
+        }
+        for start2 in [300, 301] {
+            let slices = ParquetBuilder::new()
+                .bytes(counter_table(1, 300, 1, 1 << 40, None))
+                .bytes(counter_table(start2, 600, 1, 1 << 40, None))
+                .build()
+                .unwrap();
+            let points = subquery_points(&slices, "rate(sum(c)[1m:5s])");
+            assert_eq!(points.len(), 1, "from {start2}");
+            assert_eq!(points[0].1.len(), 381, "from {start2}");
+            for (t, v) in &points[0].1 {
+                assert!(*v > 980.0 && *v < 1020.0, "from {start2}: {v} at {t}");
+            }
+        }
+    }
 }
