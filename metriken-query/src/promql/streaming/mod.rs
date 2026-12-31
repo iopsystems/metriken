@@ -54,7 +54,7 @@ mod rate;
 mod topk;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub(crate) use aggregate::derive_group_labels;
 pub(crate) use aggregate::{aggregate, count_values, AggOp, GroupBy, Reducer};
