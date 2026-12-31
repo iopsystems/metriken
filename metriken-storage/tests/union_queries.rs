@@ -5962,3 +5962,37 @@ fn a_subquery_of_a_counter_reports_a_conflict() {
         );
     }
 }
+
+/// Two copies of one recording with no producer epoch, one holding its rows
+/// to 10:04:59 and the other from 10:05: across the hand-over between them
+/// `increase` of a subquery adds nothing, as the selector's `increase` over
+/// the group does: with no epoch, nothing says the two count on from one
+/// another. Every point is the selector's.
+#[test]
+fn copies_with_no_epoch_hand_over_as_the_selectors_increase() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("plain.dendro");
+    write(
+        &p,
+        &[counting(
+            "a",
+            &[],
+            rows(at(10, 0, 0), at(10, 10, 0), S),
+            |ns| ns / MS,
+        )],
+    );
+    let both = dir.path().join("both.dendro");
+    combine(
+        &both,
+        &[
+            (&p, Some((at(10, 0, 0), at(10, 4, 59)))),
+            (&p, Some((at(10, 5, 0), at(10, 10, 0)))),
+        ],
+    );
+    let reader = open(&both);
+    assert_eq!(reader.read_groups().len(), 1);
+    let window = (at(10, 3, 0), at(10, 8, 0), 5.0);
+    let got = one_series(&reader, "increase(sum(cpu_cycles)[1m:5s])", window);
+    let want = one_series(&reader, "sum(increase(cpu_cycles[1m]))", window);
+    assert_points_close(&got.points, &want.points, "increase");
+}
