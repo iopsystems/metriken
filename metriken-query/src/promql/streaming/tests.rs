@@ -534,6 +534,10 @@ pub(crate) enum Ask {
     Over(f64, f64, f64),
 }
 
+/// Where the rows of [`assert_queries_ending_past_the_last_nanosecond_return`]
+/// start, in seconds.
+pub(crate) const ROWS_FROM: f64 = 1.7e9;
+
 /// Times are nanoseconds in a `u64`, which ends at about 1.8446744074e10 s.
 /// A query that ends past that (at 1e12 s, a time in milliseconds passed as
 /// seconds) has its end saturated to the last nanosecond, and a step cursor
@@ -547,10 +551,6 @@ pub(crate) enum Ask {
 /// Every query runs on its own thread, and this waits a bounded time for
 /// all of them, so a query that never returns fails the test rather than
 /// hanging the run.
-/// Where the rows of [`assert_queries_ending_past_the_last_nanosecond_return`]
-/// start, in seconds.
-pub(crate) const ROWS_FROM: f64 = 1.7e9;
-
 pub(crate) fn assert_queries_ending_past_the_last_nanosecond_return(
     run: impl Fn(&'static str, Ask) + Send + Sync + 'static,
 ) {
@@ -697,13 +697,15 @@ fn deriv_over_more_than_292_years_keeps_its_value() {
     assert_eq!(instant_value(bytes, "deriv(g[1m])", 30_000_059.0), 3.0);
 }
 
-/// `predict_linear` over a window that reaches back past 292 years gives a
-/// value rather than panicking on a signed subtraction that overflows (a
-/// debug build); where every sample is more than 2^63 ns back, the value is
+/// `predict_linear` at a time past 2^63 ns (about 9.2233720369e9 s), over
+/// samples from before it, gives a value rather than panicking on a signed
+/// subtraction that overflows (a debug build); the window need not reach
+/// back 292 years. Where every sample is more than 2^63 ns back, the value is
 /// the one it gave before.
 #[test]
-fn predict_linear_over_more_than_292_years_returns() {
-    // Rows 7.6e9 s before the time: the signed subtraction overflowed.
+fn predict_linear_at_a_time_past_2_63_ns_returns() {
+    // Rows 7.6e9 s (241 years) before a time past 2^63 ns: the signed
+    // subtraction overflowed.
     let v = instant_value(
         gauge_parquet(1_700_000_000, 60),
         "predict_linear(g[580y], 60)",
