@@ -1584,6 +1584,160 @@ fn a_restart_with_downtime_reads_no_reset_where_the_rows_stop() {
     }
 }
 
+/// A source of `cpu_cycles{host}` counting at a varying rate ([`varying`],
+/// `phase`) with rows every `every` seconds from `offset_ms` past 10:00 to
+/// 10:10, whose producer restarts at `restart` (when given), with no rows
+/// for `down` seconds from then: the counter starts again from 5e12, below
+/// the 1e13 it counted from before.
+fn spaced_spec(
+    host: &'static str,
+    phase: f64,
+    (every, offset_ms): (u64, u64),
+    restart: Option<(u64, u64)>,
+) -> Spec {
+    let from = at(10, 0, 0) + offset_ms * MS;
+    let mut epochs = vec![("e1", from)];
+    if let Some((r, _)) = restart {
+        epochs.push(("e2", r));
+    }
+    let read = move |ts: u64| {
+        let value = match restart {
+            Some((r, _)) if ts >= r => 5_000_000_000_000 + varying(ts - r, phase),
+            _ => 10_000_000_000_000 + varying(ts - from, phase),
+        };
+        Read {
+            counters: vec![("cpu_cycles", value)],
+            gauges: Vec::new(),
+            histograms: Vec::new(),
+            window: MS,
+        }
+    };
+    let rows = rows(from, at(10, 10, 0), every * S)
+        .into_iter()
+        .filter(|t| restart.is_none_or(|(r, down)| *t < r || *t >= r + down * S))
+        .collect();
+    spec(&[("host", host)], &epochs, rows, read)
+}
+
+/// Near a producer restart, an instant `rate`, `irate` or `increase` of a
+/// selector, or a `sum` of `rate`, has a value for exactly the series a
+/// range has a point for at that time, and a range has the same points
+/// whichever start and end it has. Host a restarts at 10:05 and host b
+/// does not, with rows every second on the second, every 7 s, every second
+/// 370 ms past it (with no downtime, 12 s or 60 s) and every 5 s 370 ms
+/// past it. A series is not held past its last row before the restart, as
+/// it would be at the end of a recording: a range that ends long after
+/// the restart reads that row as the epoch's last. After the restart,
+/// `irate`'s window, one step long (an instant's is the source's interval),
+/// starts no earlier than the new epoch's first row. An instant's `rate`
+/// and `increase` are the range's points up to rounding; its `irate` is
+/// over its own step, so only where it has a point is compared.
+#[test]
+fn an_instant_rate_by_a_restart_has_the_series_a_range_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let restart = at(10, 5, 0);
+    let (first, last) = (at(10, 2, 0), at(10, 9, 0));
+    let mmss = |t: u64| {
+        let s = (t - at(10, 0, 0)) / S;
+        format!("10:{:02}:{:02}", s / 60, s % 60)
+    };
+    let close = |g: f64, w: f64| (g - w).abs() <= 1e-6 * w.abs().max(1.0);
+    for (every, offset_ms, down) in [
+        (1, 0, 12),
+        (7, 0, 12),
+        (1, 370, 0),
+        (1, 370, 12),
+        (1, 370, 60),
+        (5, 370, 0),
+    ] {
+        let reader = archive(
+            dir.path(),
+            &format!("spaced-{every}-{offset_ms}-{down}"),
+            &[
+                spaced_spec("a", 0.0, (every, offset_ms), Some((restart, down))),
+                spaced_spec("b", 1.3, (every, offset_ms), None),
+            ],
+        );
+        let fixture = format!("rows every {every} s, {offset_ms} ms past, down {down} s");
+        for query in [
+            "rate(cpu_cycles[1m])",
+            "irate(cpu_cycles[1m])",
+            "increase(cpu_cycles[1m])",
+            "sum(rate(cpu_cycles[1m]))",
+        ] {
+            let full = by_labels(&reader, query, (first, last, 1.0), Path_::Batched);
+            let agree = |got: &BTreeMap<Labels, Vec<(f64, f64)>>,
+                         want: &BTreeMap<Labels, Vec<(f64, f64)>>,
+                         span: &str| {
+                assert_eq!(
+                    got.keys().collect::<Vec<_>>(),
+                    want.keys().collect::<Vec<_>>(),
+                    "{query} {span}"
+                );
+                for (labels, pts) in got {
+                    let w = &want[labels];
+                    let times = |p: &[(f64, f64)]| p.iter().map(|p| ns(p.0)).collect::<Vec<_>>();
+                    assert_eq!(times(pts), times(w), "{query} {labels:?} {span}");
+                    for (g, w) in pts.iter().zip(w) {
+                        assert!(
+                            close(g.1, w.1),
+                            "{query} {labels:?} {span}: {g:?} against {w:?}"
+                        );
+                    }
+                }
+            };
+            agree(
+                &by_labels(&reader, query, (first, last, 1.0), Path_::PerSeries),
+                &full,
+                &format!("on the per-series path against the batched, {fixture}"),
+            );
+            let within = |from: u64, to: u64| -> BTreeMap<Labels, Vec<(f64, f64)>> {
+                full.iter()
+                    .map(|(l, pts)| {
+                        let pts: Vec<(f64, f64)> = pts
+                            .iter()
+                            .copied()
+                            .filter(|p| ns(p.0) >= from && ns(p.0) <= to)
+                            .collect();
+                        (l.clone(), pts)
+                    })
+                    .filter(|(_, pts)| !pts.is_empty())
+                    .collect()
+            };
+            for t in (restart - 20 * S..=restart + 30 * S).step_by(S as usize) {
+                let got = instant_by_labels(&reader, query, t);
+                let want = within(t, t);
+                assert_eq!(
+                    got.keys().collect::<Vec<_>>(),
+                    want.keys().collect::<Vec<_>>(),
+                    "{query} at {}, {fixture}",
+                    mmss(t)
+                );
+                if !query.starts_with("irate") {
+                    for (labels, (_, g)) in &got {
+                        let w = want[labels][0].1;
+                        assert!(
+                            close(*g, w),
+                            "{query} {labels:?} at {}, {fixture}: {g} against {w}",
+                            mmss(t)
+                        );
+                    }
+                }
+                for (a, b) in [(t, last), (first, t)] {
+                    for path in [Path_::Batched, Path_::PerSeries] {
+                        let span = format!("over [{}, {}] ({path:?}), {fixture}", mmss(a), mmss(b));
+                        agree(
+                            &by_labels(&reader, query, (a, b, 1.0), path),
+                            &within(a, b),
+                            &span,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A restart whose new epoch's first row follows the old epoch's last
 /// within the join limit (rows stop at 10:04:59 and resume at 10:05:03,
 /// more than twice the counter's 1 s interval but less than the range in

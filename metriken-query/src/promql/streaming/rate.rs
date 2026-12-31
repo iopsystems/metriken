@@ -9,6 +9,7 @@
 
 use std::collections::VecDeque;
 
+use super::per_source::EpochEdges;
 use super::{Point, RateEdges};
 use crate::types::{CounterSample, CounterValue};
 
@@ -194,6 +195,33 @@ pub(crate) fn range_start<T>(
     kept.get(i).map(ts).filter(|s| *s < at)
 }
 
+/// Where an `irate`'s one-step window from `from` starts in a series of
+/// producer epoch `epoch` whose first sample read is at `first_ts`, with
+/// `reach_ns` its [`range_start`] reach: at that sample when the window
+/// starts before it, another epoch precedes this one
+/// (`CounterGridRate::within_epoch`) and the sample is no more than two
+/// reaches after the epoch's start; else at `from`. An `irate` reads from
+/// at least two reaches before a window's start, so such a window was read
+/// from the epoch's start and `first_ts` is the series' first sample in the
+/// epoch, whatever the query's range. After a longer downtime the window is
+/// not moved, and a point in the first step after the epoch's first sample
+/// depends on the step, as at a series' first sample.
+pub(crate) fn epoch_start(
+    epoch: EpochEdges,
+    first_ts: Option<u64>,
+    from: u64,
+    reach_ns: u64,
+) -> u64 {
+    match (epoch.after_restart, first_ts) {
+        (Some(lo), Some(first))
+            if from < first && first.saturating_sub(lo) <= reach_ns.saturating_mul(2) =>
+        {
+            first
+        }
+        _ => from,
+    }
+}
+
 /// One sample as the grid producer keeps it: its stamp, the reset-adjusted
 /// cumulative value at it, and its acquisition window.
 #[derive(Copy, Clone, Debug)]
@@ -258,6 +286,9 @@ pub struct CounterGridRate<'a> {
     /// `increase(x[r])`: each point is the increase across its window
     /// rather than the rate ([`increase_point`]).
     increase: bool,
+    /// Where the series' producer epoch meets its source's others
+    /// ([`within_epoch`](Self::within_epoch)).
+    epoch: EpochEdges,
     /// Emit at each sample time rather than on the grid or at `points`: the
     /// time of the last sample emitted at, or `None` before the first.
     samples: Option<Option<u64>>,
@@ -332,6 +363,7 @@ impl<'a> CounterGridRate<'a> {
             span_ns: span_ns.max(1),
             range: false,
             increase: false,
+            epoch: EpochEdges::default(),
             reach_ns: 0,
             samples: None,
 
@@ -523,6 +555,23 @@ impl<'a> CounterGridRate<'a> {
         self
     }
 
+    /// The series is one producer epoch's, meeting its source's other
+    /// epochs at `epoch`. Where another epoch follows, the series ends with
+    /// its last sample, whatever the range's end: no point past that sample
+    /// is held, as in a range that ends long after it. Where another epoch
+    /// precedes it, an `irate`'s one-step window that reaches before the
+    /// epoch's start starts at the series' first sample, as a `rate`'s
+    /// window does ([`range_start`]), so whether there is a point does not
+    /// depend on the step (an instant's is the source's interval), when that
+    /// sample is near the epoch's start ([`epoch_start`]).
+    /// `reach_ns` is the reach of a `rate`'s window start, as for
+    /// [`over_range`](Self::over_range), which an `irate` takes here.
+    pub(crate) fn within_epoch(mut self, epoch: EpochEdges, reach_ns: u64) -> Self {
+        self.epoch = epoch;
+        self.reach_ns = reach_ns;
+        self
+    }
+
     /// Evaluate at each sample's time up to `end_ns`, from the first read,
     /// rather than on the grid: for raw mode, whose joins hold a point for
     /// the gap before it ([`super::Held`]). A sample whose window gives no
@@ -633,13 +682,16 @@ impl<'a> Iterator for CounterGridRate<'a> {
             // series out of phase with
             // one another (two recordings) drops the ones that read last
             // before the end. A series that stops earlier in the range is not
-            // held: it ended. Otherwise nothing past the last sample: on the
+            // held: it ended; nor is one whose producer epoch is followed by
+            // another (`epoch`). Otherwise nothing past the last sample: on the
             // uniform grid every later tick is too, so the grid stops; on
             // explicit points a later one might not be.
             let (at, from) = match self.last_ts.filter(|last| self.exhausted && t > *last) {
                 None => (t, left),
                 Some(last)
-                    if self.pulled >= 2 && self.end_ns.saturating_sub(last) <= self.typical =>
+                    if !self.epoch.before_restart
+                        && self.pulled >= 2
+                        && self.end_ns.saturating_sub(last) <= self.typical =>
                 {
                     (last, last.saturating_sub(t - left))
                 }
@@ -659,6 +711,8 @@ impl<'a> Iterator for CounterGridRate<'a> {
                         None => continue,
                     },
                 }
+            } else if self.points.is_none() && self.samples.is_none() {
+                epoch_start(self.epoch, self.first_ts, from, self.reach_ns)
             } else {
                 from
             };

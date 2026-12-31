@@ -67,8 +67,8 @@ pub(crate) use gauge::{
     RangeFn, ValuesIrate,
 };
 pub(crate) use rate::{
-    counter_increase, increase_point, range_start, CounterGridRate, CounterPairwiseRate,
-    SPACING_PROBE,
+    counter_increase, epoch_start, increase_point, range_start, CounterGridRate,
+    CounterPairwiseRate, SPACING_PROBE,
 };
 pub(crate) use topk::{select_k, Pick};
 

@@ -77,6 +77,19 @@ pub(crate) struct Member {
     pub epoch: Option<String>,
 }
 
+/// Where a member that is one producer epoch of its source meets the
+/// source's other epochs: a grid `rate`, `irate` or `increase` of its
+/// series reads neither edge as a range's end or start.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct EpochEdges {
+    /// The epoch's start (its member's `lo`), when an earlier epoch
+    /// precedes it: no series of it has a row before then.
+    pub after_restart: Option<u64>,
+    /// Whether a later epoch follows it: each series ends with its last row
+    /// in the epoch, for good.
+    pub before_restart: bool,
+}
+
 impl Member {
     /// The tie rule between two members of equal spacing: the source with
     /// the earlier first row (Q16, so at a conflict the value is the
@@ -108,6 +121,25 @@ impl Member {
             && self.catalog_index == other.catalog_index
             && self.uuid == other.uuid
             && self.first_ns == other.first_ns
+    }
+
+    /// Where this member meets the other producer epochs of its source
+    /// among `members` ([`EpochEdges`]).
+    pub(crate) fn epoch_edges<'m>(
+        &self,
+        members: impl IntoIterator<Item = &'m Member>,
+    ) -> EpochEdges {
+        let mut edges = EpochEdges::default();
+        for o in members {
+            if self.same_source(o) {
+                if o.lo < self.lo {
+                    edges.after_restart = Some(self.lo);
+                } else if o.lo > self.lo {
+                    edges.before_restart = true;
+                }
+            }
+        }
+        edges
     }
 
     /// The source as a conflict names it: its uuid, else its position.

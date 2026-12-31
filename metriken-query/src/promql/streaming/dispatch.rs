@@ -164,6 +164,7 @@ fn make_ctx<'a>(
     Ctx {
         source,
         next_source: None,
+        epoch: per_source::EpochEdges::default(),
         groups,
         start_ns,
         end_ns: crate::promql::range_end_ns(end),
@@ -541,6 +542,9 @@ struct Ctx<'a> {
     /// ([`next_samples`]), and within what span; `None` for `source`, over
     /// all its rows.
     next_source: Option<(&'a dyn DataSource, (u64, u64))>,
+    /// Where `source`, one producer epoch of its source, meets the source's
+    /// other epochs ([`CounterGridRate::within_epoch`]).
+    epoch: per_source::EpochEdges,
     /// The process groups of more than one member among the sources, which
     /// each leaf reads per member and combines ([`per_source`]); `None` when
     /// there are none, and in the context a member is read in.
@@ -618,6 +622,7 @@ impl<'a> Ctx<'a> {
         Ctx {
             source,
             next_source: None,
+            epoch: per_source::EpochEdges::default(),
             groups: None,
             start_ns: self.start_ns,
             end_ns: self.end_ns,
@@ -766,6 +771,7 @@ fn scan_rates(
                         before: Vec::new(),
                         after: Vec::new(),
                         source: None,
+                        epoch: per_source::EpochEdges::default(),
                     });
                 }
                 scans.push(scan);
@@ -807,6 +813,7 @@ fn scan_rates(
                     let labels: Vec<crate::labels::Labels> =
                         scan.series.iter().map(|s| s.labels.clone()).collect();
                     let tap = Tap::new(m.raw.clone(), m.lo, m.hi);
+                    let epoch = m.epoch_edges(members);
                     let (mut before, mut after) =
                         tap.context_rows(true, name, filter, (from, request.end_ns), &labels);
                     for s in &mut scan.series {
@@ -834,6 +841,7 @@ fn scan_rates(
                                     m.first_ns
                                 },
                             )),
+                            epoch,
                         });
                     }
                     scans.push(scan);
@@ -2479,6 +2487,7 @@ where
     let inner = Ctx {
         source: ctx.source,
         next_source: ctx.next_source,
+        epoch: ctx.epoch,
         groups: ctx.groups,
         start_ns: inner_start.saturating_sub(lookback),
         end_ns: ctx.end_ns,
@@ -3116,6 +3125,7 @@ impl InnerOver<'_> {
         let inner = Ctx {
             source: ctx.source,
             next_source: ctx.next_source,
+            epoch: ctx.epoch,
             groups: ctx.groups,
             start_ns: from.saturating_sub(self.lookback),
             end_ns,
@@ -3721,6 +3731,7 @@ where
                         );
                         let rate = if range { rate.over_range(reach) } else { rate };
                         let rate = if increase { rate.over_increase() } else { rate };
+                        let rate = rate.within_epoch(ctx.epoch, reach);
                         // Explicit timestamps replace the grid, so a value
                         // lands on a slow source's real reading instead of
                         // being interpolated to a grid point that source
@@ -5643,6 +5654,7 @@ where
             // one of them.
             let member = Ctx {
                 next_source: Some((m.source.as_ref(), (m.lo, m.hi))),
+                epoch: m.epoch_edges(members.iter().copied()),
                 ..ctx.over(&tap)
             };
             let series = collect(leaf.build(&member)?);
