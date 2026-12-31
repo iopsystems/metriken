@@ -322,8 +322,9 @@ pub use union::UnionMetricsSource;
 /// more than four of its interval after the epoch's start; so there an
 /// instant (whose step is the source's interval) has a point where a range
 /// over a shorter step has one. The epoch starts at its recorded `from_ts`,
-/// which is the restarted process's first row, so how long the producer was
-/// down does not matter. For a series whose first sample comes later in the
+/// which the recorder and the msgpack converter write as the restarted
+/// process's first row, so in their archives how long the producer was down
+/// does not matter. For a series whose first sample comes later in the
 /// epoch, as at any series' first sample, whether the first step after that
 /// sample has a point depends on the step.
 /// `increase(x[r])` is the increase across the same window as
@@ -348,7 +349,10 @@ pub use union::UnionMetricsSource;
 /// stops for good, or a scope's span ends first), a point past the series'
 /// last sample is held
 /// only when that sample is within the series' typical spacing of the
-/// range's end: the rate over the same span, ending at that sample. A
+/// range's end: the rate (or the increase) over the same span, ending at
+/// that sample. Over a process group of several members, the series' last
+/// sample is the latest any member has, and the series is held when a
+/// member whose last sample that is would be. A
 /// series whose last sample is further from the end has no points past it,
 /// so there a point can differ between a range ending just after the last
 /// sample and a longer one. A series of a producer epoch that another of
