@@ -892,3 +892,123 @@ fn a_subquery_of_585_years_at_a_step_of_1_ns_is_refused() {
         }
     }
 }
+
+/// A parquet file of gauge `g` (the k-th row `3k`) and counter `c` (the
+/// k-th row `10k²`), one row a day for `days` days from day `first` after
+/// `from` s.
+#[cfg(feature = "archive")]
+fn daily_parquet(from: u64, first: u64, days: u64) -> Vec<u8> {
+    use std::collections::HashMap;
+
+    use arrow::array::{ArrayRef, Int64Array, UInt64Array};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
+    use parquet::arrow::ArrowWriter;
+
+    let field = |name: &str, kind: &str, ty| {
+        Field::new(name, ty, true).with_metadata(HashMap::from([
+            ("metric".to_string(), name.to_string()),
+            ("metric_type".to_string(), kind.to_string()),
+        ]))
+    };
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("timestamp", DataType::UInt64, false),
+        field("g", "gauge", DataType::Int64),
+        field("c", "counter", DataType::UInt64),
+    ]));
+    let days = first..first + days;
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(UInt64Array::from(
+            days.clone()
+                .map(|k| (from + k * 86_400) * 1_000_000_000)
+                .collect::<Vec<_>>(),
+        )),
+        Arc::new(Int64Array::from(
+            days.clone().map(|k| 3 * k as i64).collect::<Vec<_>>(),
+        )),
+        Arc::new(UInt64Array::from(
+            days.map(|k| 10 * k * k).collect::<Vec<_>>(),
+        )),
+    ];
+    let mut buf = Vec::new();
+    let mut w = ArrowWriter::try_new(&mut buf, schema.clone(), None).unwrap();
+    w.write(&RecordBatch::try_new(schema, columns).unwrap())
+        .unwrap();
+    w.close().unwrap();
+    buf
+}
+
+/// A range of 585 years reads as one of 570 years through a segmented
+/// reader's batched rate scan, an archive, and an archive's group of two
+/// recordings of one process (whose `increase` sums its members' parts of
+/// the window); and `absent_over_time` in raw mode, whose window is the
+/// range, finds the rows. Wrapped, 585 years is about 21 days, which holds
+/// the last 21 of these 60 daily rows.
+#[cfg(feature = "archive")]
+#[test]
+fn a_range_of_585_years_reads_back_past_time_0_from_every_source() {
+    use std::collections::BTreeMap;
+
+    use metriken_storage::{ArchiveReader, BufferPool, InMemorySource};
+
+    use crate::MetricsSource;
+
+    const FROM: u64 = 1_000_000_000;
+    let recording = |first: u64, days: u64| {
+        let labels = BTreeMap::from([("source".to_string(), "a".to_string())]);
+        let mut metadata = labels.clone();
+        metadata.insert("producer_epoch".to_string(), "e1".to_string());
+        InMemorySource {
+            name: "a".to_string(),
+            labels,
+            metadata,
+            complete: true,
+            tables: vec![("t".to_string(), vec![daily_parquet(FROM, first, days)])],
+        }
+    };
+    let segmented = crate::SegmentedParquetReader::open_bytes_with_pool(
+        vec![daily_parquet(FROM, 0, 60).into()],
+        BufferPool::new(16 << 20),
+    )
+    .unwrap();
+    let archive =
+        ArchiveReader::from_in_memory(vec![recording(0, 60)], None, BufferPool::new(16 << 20))
+            .unwrap();
+    let group = ArchiveReader::from_in_memory(
+        vec![recording(0, 40), recording(30, 30)],
+        None,
+        BufferPool::new(16 << 20),
+    )
+    .unwrap();
+    let at = (FROM + 59 * 86_400) as f64;
+    let points = |source: &dyn MetricsSource, q: &str, opts: &crate::QueryOptions| match source
+        .query_range_opts(q, at, at, 60.0, opts)
+    {
+        Ok(QueryResult::Matrix { result, .. }) => result
+            .into_iter()
+            .flat_map(|m| m.values)
+            .collect::<Vec<_>>(),
+        other => panic!("{q}: {other:?}"),
+    };
+    let grid = crate::QueryOptions::default();
+    let raw = crate::QueryOptions::with_rate_mode(crate::RateMode::Raw);
+    let sources: [(&str, &dyn MetricsSource); 3] = [
+        ("segmented", &segmented),
+        ("archive", &archive),
+        ("group", &group),
+    ];
+    for (name, source) in sources {
+        for f in ["rate", "increase"] {
+            for opts in [&grid, &raw] {
+                let want = points(source, &format!("{f}(c[570y])"), opts);
+                assert!(!want.is_empty(), "{name}: {f}");
+                let got = points(source, &format!("{f}(c[585y])"), opts);
+                assert_eq!(got, want, "{name}: {f}");
+            }
+        }
+        for opts in [&grid, &raw] {
+            let got = points(source, "absent_over_time(g[585y])", opts);
+            assert!(got.is_empty(), "{name}: {got:?}");
+        }
+    }
+}
