@@ -27,7 +27,10 @@
 //! is not counted either. Nothing is added at the instant one member hands
 //! over to another, nor across a restart (members of two epochs): the
 //! counter started again, and the counts between the last row before the
-//! restart and the first after it were read by neither.
+//! restart and the first after it were read by neither. A window whose
+//! only count is such a stretch to its end, ending at a lower value in
+//! another member that does not reach the window's start, has no point:
+//! the increase across it is not known.
 
 use std::collections::HashMap;
 
@@ -378,7 +381,14 @@ pub(crate) fn increase(
                         let track = tracks[m].as_ref().expect("holds");
                         let (p, raw_p, cum_p, _) = track.at(run, t);
                         let reach = cum_from(track, l, from);
-                        if let Some(added) = bridge(from, l, (m, p, raw_p, cum_p), reach) {
+                        // A lower value in another member, which does not
+                        // reach the window's start itself, is a reset or a
+                        // disagreement: the increase across the stretch is
+                        // not known, and gives no point on its own.
+                        let known = reach.is_some() || l.0 == m || raw_p >= l.2;
+                        if let Some(added) =
+                            bridge(from, l, (m, p, raw_p, cum_p), reach).filter(|_| known)
+                        {
                             total += added;
                             interpolated = true;
                             read = true;
@@ -553,6 +563,21 @@ mod tests {
             .collect();
         let both = vec![member("e", 60, &coarse), member("e", 1, &fine)];
         assert_eq!(at(both, 350, 20), Some(200.0));
+    }
+
+    /// A lone row after a reset, in a member whose rows do not reach the
+    /// window's start, gives no point from the stretch before it, whose
+    /// increase is not known: a counter at 1000 plus its second, read every
+    /// 60 s to 300 s, and every 16 s to 240 s and after a reset at 330 s
+    /// (30) at an interval of 1 s, has no increase over `[310, 330]`, where
+    /// the lower value would give 0.
+    #[test]
+    fn a_lower_lone_row_that_does_not_reach_the_window_gives_no_point() {
+        let coarse: Vec<(u64, u64)> = (0..=300).step_by(60).map(|t| (t, 1000 + t)).collect();
+        let mut sparse: Vec<(u64, u64)> = (0..=240).step_by(16).map(|t| (t, 1000 + t)).collect();
+        sparse.push((330, 30));
+        let both = vec![member("e", 60, &coarse), member("e", 1, &sparse)];
+        assert_eq!(at(both, 330, 20), None);
     }
 
     /// A reset that falls between two members' rows is not counted: 100 to
