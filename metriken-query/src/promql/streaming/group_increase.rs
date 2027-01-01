@@ -9,8 +9,10 @@
 //! (up to an interval past its last row), and each adds that member's
 //! reset-adjusted increase across it, interpolated between its rows, from
 //! its run's first row to the member's last row. Where a later piece starts
-//! after the earlier one ends, the counter's increase between them is added
-//! where the counter runs on: within one member (across a hole in its rows,
+//! after the earlier one ends, or `t` is after the last piece's end (the
+//! window ends past a member's last row, at another member's row after a
+//! hole), the counter's increase between them is added where the counter
+//! runs on: within one member (across a hole in its rows,
 //! from its reset-adjusted values) and between members of one producer
 //! epoch (copies of one process) as the forward difference: a lower value
 //! there adds nothing, so a disagreement between two reads is not taken
