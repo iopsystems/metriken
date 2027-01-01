@@ -1275,8 +1275,10 @@ mod group_series_of_two_tables {
         )
     }
 
-    /// Each series' points, by its labels.
-    fn points(result: QueryResult) -> BTreeMap<Vec<(String, String)>, Vec<(f64, f64)>> {
+    /// Each series' points, by its labels, sorted.
+    type Points = BTreeMap<Vec<(String, String)>, Vec<(f64, f64)>>;
+
+    fn points(result: QueryResult) -> Points {
         let QueryResult::Matrix { result, .. } = result else {
             panic!("{result:?}");
         };
