@@ -1167,8 +1167,8 @@ fn a_range_of_585_years_reads_back_past_time_0_over_a_group_of_two_intervals() {
 /// give the 1000 points from 1.7e9 s to the end of the range, which is read
 /// 1 µs past the end given (`RANGE_SLACK_NS`). A grouped display read of
 /// the same range fed each group's reducer block by block, over each of
-/// 1.7e15 blocks. Each query runs on its own thread and this waits a bounded time
-/// for it.
+/// 1.7e15 blocks. Each query runs on its own thread and this waits a bounded
+/// time for it.
 #[cfg(feature = "archive")]
 #[test]
 fn a_batched_aggregate_at_a_nanosecond_step_allocates_for_the_points_it_reaches() {

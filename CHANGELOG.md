@@ -125,8 +125,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   run; over an archive from 0.35.0, the earliest run with one);
   `increase` too, from 0.51.0, which first has it (0.51.0 and 0.54.1 run),
   except over a process group of several members (copies or dumps of a
-  recording), where it still collects every evaluation time and panics or
-  aborts at such a step.
+  recording, or a source whose producer restarted), where it still
+  collects every evaluation time and panics or aborts at such a step.
 - **Fixed:** of two series with the same labels from two children of one
   source (two unlabelled files of a `ParquetBuilder`, or two recordings of
   one label set in a `RecordingsSource`), a `rate`, `irate` or `increase`
