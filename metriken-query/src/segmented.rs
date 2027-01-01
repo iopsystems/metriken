@@ -2570,6 +2570,92 @@ pub(crate) mod tests {
         assert_eq!(b_store.fetched(), Vec::<usize>::new());
     }
 
+    /// As above, but each series has rows in one segment of the first
+    /// archive only (series `i` in segment `i % 12`). A label set's series
+    /// of the two archives then start in different segments: its interval
+    /// comes with the rows `counters` reads (`resident_counter_streams`),
+    /// not from pulling each stream to its first row in the read, which
+    /// fetched a segment per series once the segments did not fit the pool.
+    #[test]
+    fn composed_archives_of_sparse_series_read_each_segment_a_few_times() {
+        let s = 1_000_000_000u64;
+        let n = 120;
+        let segment = |ts: &[u64], has: &dyn Fn(usize) -> bool| {
+            let mut fields = vec![Field::new("timestamp", DataType::UInt64, false)];
+            let mut columns: Vec<ArrayRef> =
+                vec![Arc::new(UInt64Array::from(ts.to_vec())) as ArrayRef];
+            for i in 0..n {
+                let mut meta = HashMap::new();
+                meta.insert("metric".to_string(), "c".to_string());
+                meta.insert("metric_type".to_string(), "counter".to_string());
+                meta.insert("id".to_string(), format!("s{i}"));
+                fields.push(
+                    Field::new(format!("c__{i}"), DataType::UInt64, true).with_metadata(meta),
+                );
+                let v: Vec<Option<u64>> =
+                    ts.iter().map(|t| has(i).then_some(t / 1_000_000)).collect();
+                columns.push(Arc::new(UInt64Array::from(v)) as ArrayRef);
+            }
+            let schema = Arc::new(Schema::new(fields));
+            let kv = vec![KeyValue {
+                key: "sampling_interval_ms".to_string(),
+                value: Some("1000".to_string()),
+            }];
+            let props = WriterProperties::builder()
+                .set_compression(Compression::UNCOMPRESSED)
+                .set_key_value_metadata(Some(kv))
+                .build();
+            let mut buf = Vec::new();
+            let mut w = ArrowWriter::try_new(&mut buf, schema.clone(), Some(props)).unwrap();
+            w.write(&RecordBatch::try_new(schema, columns).unwrap())
+                .unwrap();
+            w.close().unwrap();
+            buf
+        };
+        let first: Vec<Vec<u8>> = (0..12u64)
+            .map(|k| {
+                let ts: Vec<u64> = (0..30).map(|r| (k * 30 + r + 1) * s).collect();
+                segment(&ts, &|i| i as u64 % 12 == k)
+            })
+            .collect();
+        let ts: Vec<u64> = (0..30).map(|r| (10_001 + r) * s).collect();
+        let second = vec![segment(&ts, &|_| true)];
+        let one =
+            MultiParquetSource::open_bytes_with_pool(first[0].clone(), BufferPool::new(1 << 30))
+                .unwrap()
+                .resident_estimate();
+        let q = "rate(sum(c)[1m:15s])";
+        let read = |pool: usize| {
+            let (a_store, b_store) = (
+                CountingStore::new(first.clone()),
+                CountingStore::new(second.clone()),
+            );
+            let a = SegmentedParquetReader::open_with_pool(a_store.clone(), BufferPool::new(pool))
+                .unwrap();
+            let b = SegmentedParquetReader::open_with_pool(b_store.clone(), BufferPool::new(pool))
+                .unwrap();
+            let composed = ParquetReader::builder()
+                .source_labeled(&a, [("job", "a")])
+                .source_labeled(&b, [("job", "a")])
+                .build()
+                .unwrap();
+            a_store.fetched();
+            b_store.fetched();
+            let result = composed.query_range(q, 60.0, 360.0, 60.0).unwrap();
+            let QueryResult::Matrix { result, .. } = result else {
+                panic!("not a matrix");
+            };
+            assert_eq!(result.len(), 1);
+            assert_eq!(b_store.fetched(), Vec::<usize>::new());
+            (result[0].values.clone(), a_store.fetched().len())
+        };
+        let (small, fetched) = read(2 * one + one / 2);
+        // Two evaluations (raw and adjusted), each over every segment.
+        assert!(fetched <= 4 * 12, "fetched {fetched} segments of the first");
+        let (large, _) = read(64 << 20);
+        assert_eq!(small, large);
+    }
+
     /// Opened segments are kept within the pool's budget, least recently
     /// used evicted first; a segment larger than the whole budget is not
     /// kept.

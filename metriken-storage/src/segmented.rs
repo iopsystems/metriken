@@ -2021,6 +2021,19 @@ impl DataSource for SegmentedSource {
         }
     }
 
+    /// Its streams set neither `interval` nor `source`.
+    fn resident_counter_streams(
+        &self,
+        name: &str,
+        filter: &Labels,
+        start_ns: u64,
+        end_ns: u64,
+    ) -> Option<Vec<crate::CounterStream<'static>>> {
+        Some(crate::types::resident_streams(
+            self.counters(name, filter, start_ns, end_ns),
+        ))
+    }
+
     /// One stream per series the filter accepts, each reading its own column
     /// out of each touched segment as it is pulled. What `counters` holds
     /// all at once, this holds one segment's worth of one series at a time;

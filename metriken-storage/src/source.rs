@@ -82,6 +82,29 @@ pub trait DataSource: Send + Sync {
                 .collect(),
         )
     }
+    /// The series [`counters`](Self::counters) returns, read as it reads
+    /// them (each segment once for every series), as streams over their
+    /// rows, each with the [`interval`](CounterStream::interval) and
+    /// [`source`](CounterStream::source) that
+    /// [`counter_streams`](Self::counter_streams) gives it in the same read.
+    /// A reader that needs both the rows and those fields takes this rather
+    /// than matching the two listings, which differ where `counters` leaves
+    /// out a series with no row in the read.
+    ///
+    /// `Some` of an empty list when no series matches. `None`, the default,
+    /// when the source cannot say: a source whose streams set either field,
+    /// or that wraps one whose streams may, returns `None` unless it
+    /// overrides this.
+    fn resident_counter_streams(
+        &self,
+        name: &str,
+        filter: &Labels,
+        start_ns: u64,
+        end_ns: u64,
+    ) -> Option<Vec<CounterStream<'static>>> {
+        let _ = (name, filter, start_ns, end_ns);
+        None
+    }
     /// Every counter column of this source's parquet schema, with what a
     /// direct read of it needs. Empty for a source without a parquet schema.
     fn counter_column_refs(&self) -> Vec<CounterColumnRef> {
