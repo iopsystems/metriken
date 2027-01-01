@@ -49,6 +49,12 @@ pub struct ColumnPosition {
 /// and a label set with two histogram indices at one time. It does not
 /// check a batched counter scan. It reports either case as two or more
 /// stored series read as one.
+///
+/// A source that joins the counter series of several children sets each
+/// series' [`CounterStream::source`] and
+/// [`ScanSeries::source`](crate::scan::ScanSeries::source) with
+/// [`child_id`](crate::types::child_id), so two children's series of one
+/// label set stay apart; see there.
 pub trait DataSource: Send + Sync {
     /// A source emits every sample at the timestamp it was recorded with.
     /// These used to take a `raw` flag to ask for that instead of a

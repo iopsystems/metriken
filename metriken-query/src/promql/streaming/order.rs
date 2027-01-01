@@ -221,6 +221,7 @@ impl DataSource for Ordered {
                     windowed: s.windowed,
                     float: s.float,
                     interval: s.interval,
+                    source: s.source,
                 })
                 .collect(),
         )

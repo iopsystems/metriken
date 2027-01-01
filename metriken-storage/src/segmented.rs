@@ -1440,6 +1440,7 @@ impl SegmentedSource {
                 labels: Labels::clone(l),
                 windowed,
                 interval: None,
+                source: 0,
             });
         }
         if series.is_empty() {
@@ -2110,6 +2111,7 @@ impl DataSource for SegmentedSource {
                 windowed,
                 float,
                 interval: None,
+                source: 0,
                 samples: Box::new(samples),
             });
         }

@@ -112,7 +112,7 @@ impl DataSource for MultiParquetSource {
         end_ns: u64,
     ) -> Option<Vec<crate::CounterStream<'s>>> {
         let mut out: Vec<crate::CounterStream<'s>> = Vec::new();
-        for (pf, extra) in &self.files {
+        for (i, (pf, extra)) in self.files.iter().enumerate() {
             let Some(pq_filter) = labeled::translate_filter(extra, filter) else {
                 continue;
             };
@@ -121,6 +121,7 @@ impl DataSource for MultiParquetSource {
             };
             let interval = pf.counter_interval(name);
             for mut stream in streams {
+                stream.source = crate::types::child_id(stream.source, i, self.files.len());
                 stream.interval.get_or_insert(interval);
                 labeled::add_labels(&mut stream.labels, extra);
                 if labeled::keeps(&stream.labels, extra, filter) {

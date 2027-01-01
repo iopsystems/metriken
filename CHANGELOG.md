@@ -111,9 +111,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with no row held is skipped to the next row, so that range gives its
   points at 1.7e9 s at once. In metriken-query 0.42.0, which first reads a
   gauge histogram, through 0.54.1 (both run).
+- **Fixed:** of two series with the same labels from two children of one
+  source (two unlabelled files of a `ParquetBuilder`, or two recordings of
+  one label set in a `RecordingsSource`), a `rate`, `irate` or `increase`
+  on the grid (the default `RateMode`) of each reads that series' own next
+  row after the range's end. One could take the other's, in either order
+  of the files, and a series that had ended then had points after its last
+  row. For example, with one file's counter at 1e6 + 100t ending at 1300 s
+  and another's at 1e12 + 300t from 1331 s, `rate(c[1m])` at 1305 s gave
+  2688170170.43 for the series of the file that ends, which has no point
+  there, in either order of the files; of two series with uneven slopes
+  that both run on, with 10 s rows, one gave 100.33 where the files
+  labelled apart give 100.07. Expressions of these, such as
+  `max_over_time(rate(c[1m])[2m:5s])`, were wrong with them. In
+  metriken-query 0.50.2 through 0.54.1 for `rate` and `irate`, and 0.51.0
+  (which first evaluates `increase`, and that subquery) through 0.54.1 for
+  `increase` and the subquery (run with two files).
 
 ### metriken-storage (unreleased)
 
+- **Breaking:** `CounterStream` and `scan::ScanSeries` have a public field
+  `source: u64`, so code that builds one with a struct literal must set it
+  (0 for a source of its own). `RecordingsSource` and `MultiParquetSource`
+  set it with the new `types::child_id`, so that metriken-query tells their
+  children's series of one label set apart. A source outside this crate
+  that joins several children's counter series should set it the same way:
+  one that leaves it 0 can give a grid `rate`, `irate` or `increase` of a
+  series in metriken-query the next row of another child's series of the
+  same labels.
 - **Fixed:** `memory::Memory`'s reads (`counters`, `gauges` and the
   histogram reads) of a range whose start is after its end are empty. A
   series with a row between the two panicked on a reversed slice. In

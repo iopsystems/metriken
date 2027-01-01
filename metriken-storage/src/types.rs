@@ -286,7 +286,29 @@ pub struct CounterStream<'a> {
     /// The row spacing, in seconds, of the table it is read from, where a
     /// source knows it (`LabeledSource::with_interval`).
     pub interval: Option<f64>,
+    /// Which child of a composed source the series is read from, so that
+    /// two series of one label set from two children are told apart. A
+    /// source that joins several children's series
+    /// ([`RecordingsSource`](crate::recordings::RecordingsSource),
+    /// [`MultiParquetSource`](crate::parquet::MultiParquetSource)) sets it
+    /// to [`child_id`] of the child's value, the child's index and the
+    /// number of children, in every read; a source of its own leaves it 0.
+    ///
+    /// metriken-query reads a grid `rate`, `irate` or `increase` of a series
+    /// up to the series' first row after the range's end, found in a second
+    /// read by this and the labels. A composed source that leaves it 0 can
+    /// give a series of one child the next row of another child's series
+    /// of the same labels.
+    pub source: u64,
     pub samples: Box<dyn Iterator<Item = CounterSample> + 'a>,
+}
+
+/// The [`CounterStream::source`] a composed source of `n` children gives a
+/// series that its child `i` gives as `inner`: `inner * n + i`, wrapping.
+/// Each `(inner, i)` with `i < n` has its own value until it wraps, so
+/// nested compositions keep the series of every leaf apart.
+pub fn child_id(inner: u64, i: usize, n: usize) -> u64 {
+    inner.wrapping_mul(n as u64).wrapping_add(i as u64)
 }
 
 impl<'a> From<Counter> for CounterStream<'a> {
@@ -313,6 +335,7 @@ impl<'a> From<Counter> for CounterStream<'a> {
             windowed,
             float,
             interval: None,
+            source: 0,
             samples: Box::new(samples),
         }
     }
