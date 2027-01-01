@@ -1346,17 +1346,21 @@ pub(crate) struct Grouped<A> {
 
 /// One group's blocks, by block index.
 struct Blocks<A> {
+    /// The index of `hot`, the block last written; `usize::MAX`, which no
+    /// block has (an index is at most `usize::MAX / BLOCK`), for none.
+    hot_at: usize,
     /// The block last written, kept out of `rest` so that the points of one
     /// block, which a group's members emit in turn, find it without a
     /// lookup.
-    hot: Option<(usize, Box<[A]>)>,
+    hot: Box<[A]>,
     rest: BTreeMap<usize, Box<[A]>>,
 }
 
 impl<A> Default for Blocks<A> {
     fn default() -> Self {
         Self {
-            hot: None,
+            hot_at: usize::MAX,
+            hot: Box::default(),
             rest: BTreeMap::new(),
         }
     }
@@ -1365,26 +1369,26 @@ impl<A> Default for Blocks<A> {
 impl<A: Accum> Blocks<A> {
     /// Every block, in `rest`.
     fn settle(&mut self) {
-        if let Some((b, block)) = self.hot.take() {
-            self.rest.insert(b, block);
+        if self.hot_at != usize::MAX {
+            self.rest.insert(
+                std::mem::replace(&mut self.hot_at, usize::MAX),
+                std::mem::take(&mut self.hot),
+            );
         }
     }
 
-    /// Block `b`, allocated with `len` accumulators if no point reached it
-    /// yet.
-    fn get(&mut self, b: usize, len: usize) -> &mut [A] {
-        if self.hot.as_ref().is_none_or(|(hot, _)| *hot != b) {
-            self.settle();
-            let block = self
-                .rest
-                .remove(&b)
-                .unwrap_or_else(|| vec![A::default(); len].into_boxed_slice());
-            self.hot = Some((b, block));
-        }
-        match &mut self.hot {
-            Some((_, block)) => block,
-            None => unreachable!("the block was just set"),
-        }
+    /// Block `b` of a grid of `grid_len` points, made the hot block:
+    /// allocated if no point reached it yet. For a block other than the hot
+    /// one.
+    fn refill(&mut self, b: usize, grid_len: usize) -> &mut [A] {
+        self.settle();
+        let block = self.rest.remove(&b).unwrap_or_else(|| {
+            let len = BLOCK.min(grid_len - b * BLOCK);
+            vec![A::default(); len].into_boxed_slice()
+        });
+        self.hot_at = b;
+        self.hot = block;
+        &mut self.hot
     }
 
     /// The blocks in order of index.
@@ -1590,9 +1594,13 @@ pub(crate) fn points_before(grid: &Grid, t: u64) -> usize {
 impl<A: Accum> Sink for Grouped<A> {
     fn emit(&mut self, series: usize, index: usize, p: Point) {
         let op = self.op;
-        let b = index / BLOCK;
-        let len = BLOCK.min(self.grid_len - b * BLOCK);
-        self.blocks[self.group_of[series]].get(b, len)[index % BLOCK].add(op, &p);
+        let (b, i) = (index / BLOCK, index % BLOCK);
+        let blocks = &mut self.blocks[self.group_of[series]];
+        if blocks.hot_at == b {
+            blocks.hot[i].add(op, &p);
+        } else {
+            blocks.refill(b, self.grid_len)[i].add(op, &p);
+        }
     }
 }
 
