@@ -151,6 +151,20 @@ impl DataSource for LazySource {
             .counter_streams(name, filter, start_ns, end_ns)
     }
 
+    fn resident_counter_streams(
+        &self,
+        name: &str,
+        filter: &Labels,
+        start_ns: u64,
+        end_ns: u64,
+    ) -> Option<Vec<crate::CounterStream<'static>>> {
+        if !self.catalog.counters.contains(name) {
+            return Some(Vec::new());
+        }
+        self.loaded()?
+            .resident_counter_streams(name, filter, start_ns, end_ns)
+    }
+
     fn gauges(&self, name: &str, filter: &Labels, start_ns: u64, end_ns: u64) -> Option<Gauges> {
         if !self.catalog.gauges.contains(name) {
             return None;

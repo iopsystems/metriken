@@ -98,6 +98,32 @@ impl DataSource for RecordingsSource {
         }))
     }
 
+    /// Each child's, as [`counter_streams`](DataSource::counter_streams)
+    /// gives them; `None` when a child's are not known.
+    fn resident_counter_streams(
+        &self,
+        name: &str,
+        filter: &Labels,
+        start_ns: u64,
+        end_ns: u64,
+    ) -> Option<Vec<CounterStream<'static>>> {
+        let n = self.children.len();
+        let mut out = Vec::new();
+        for (i, c) in self.children.iter().enumerate() {
+            let streams = c.resident_counter_streams(name, filter, start_ns, end_ns)?;
+            if streams.is_empty() {
+                continue;
+            }
+            let interval = c.counter_interval(name);
+            for mut s in streams {
+                s.source = crate::types::child_id(s.source, i, n);
+                s.interval.get_or_insert(interval);
+                out.push(s);
+            }
+        }
+        Some(out)
+    }
+
     /// Every recording's scan as one: series in recording order, chunks
     /// interleaved by start time (`scan::interleave`). `None` when a recording
     /// holding matched series cannot scan them, so the query takes the

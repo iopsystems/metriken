@@ -5047,14 +5047,25 @@ fn counter_sets(
     // all the series, as the batched `rate` does; pulling one series' stream
     // after another opens every segment again for each once they do not fit
     // the buffer pool. A source with no scan, or a segment the scan cannot
-    // read, is read through `counters`. Every row read is kept here anyway.
+    // read, is read through `counters`, with each series' interval where the
+    // source knows it (`resident_counter_streams`), else matched from its
+    // streams. Every row read is kept here anyway.
     let pull = |source: &dyn DataSource, (lo, hi): (u64, u64)| {
         if lo > hi {
             return Vec::new();
         }
+        let in_read = |s: crate::types::CounterStream<'_>| {
+            let samples = s.samples.filter(|x| (lo..=hi).contains(&x.ts)).collect();
+            (s.labels, s.interval, samples)
+        };
         let series = source
             .counter_scan(metric_name, &selection.filter, lo, hi)
             .and_then(|scan| scan_counter_rows(scan, (lo, hi)))
+            .or_else(|| {
+                let streams =
+                    source.resident_counter_streams(metric_name, &selection.filter, lo, hi)?;
+                Some(streams.into_iter().map(in_read).collect())
+            })
             .or_else(|| {
                 let counters = source.counters(metric_name, &selection.filter, lo, hi)?;
                 let series: Vec<_> = counters
