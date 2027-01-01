@@ -716,7 +716,10 @@ impl Ended {
 /// must hold `t` for a read of the value at `t` (`value_read`: a gauge or
 /// its sample times), and cover the window for a range function, so each
 /// window is still read whole from one member. Inside overlapping runs,
-/// rank decides.
+/// rank decides. A member holds one interval past the last row of each of
+/// its runs, and, for a series [`MemberSeries::held`] names, any time past
+/// the last row of its last run, where its own points are held only for
+/// the series' typical spacing.
 pub(crate) fn combine(
     members: Vec<MemberSeries>,
     window: &dyn Fn(u64, u64) -> u64,

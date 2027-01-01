@@ -199,8 +199,8 @@ impl Track {
 /// instant at that time reads them. With `only_held`, only held points
 /// are given, one at each time past the time a series holds at, whether
 /// or not a member reads that time: the caller keeps those where the rows
-/// it decides from give no point. A point that crosses a stretch no member read is
-/// interpolated; no point carries a band.
+/// it decides from give no point. A point that crosses a stretch no member
+/// read is interpolated; no point carries a band.
 pub(crate) fn increase(
     members: Vec<MemberRows>,
     times: &[u64],

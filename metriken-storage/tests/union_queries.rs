@@ -2306,9 +2306,9 @@ fn a_group_increase_bridged_to_a_lone_row_starts_no_earlier_than_the_window() {
 /// 5, 20 and 50 s after it, where the minutely source holds the series;
 /// and with a counter rising at a varying rate ([`varying`]), the two
 /// sources from 10:00 have the same `increase(c[1m])` at the last row and
-/// 5, 20 and 50 s after it. Two copies of a source with the counter in every 16th of its rows, a
-/// second apart, to 10:09:52, have `increase(c[1m])` 60000 at the last row
-/// and 1, 5 and 15 s after it.
+/// 5, 20 and 50 s after it. Two copies of a source with the counter in
+/// every 16th of its rows, a second apart, to 10:09:52, have
+/// `increase(c[1m])` 60000 at the last row and 1, 5 and 15 s after it.
 #[test]
 fn a_held_group_increase_is_the_increase_at_the_last_row() {
     let dir = tempfile::tempdir().unwrap();
