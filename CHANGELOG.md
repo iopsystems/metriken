@@ -72,6 +72,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of them restarted, it fell to the other host's increase). Results at
   and before a group's last row are unchanged. In metriken-query 0.51.0
   through 0.54.1.
+- **Fixed:** a grid `increase` over a process group of several members
+  of one producer epoch, at a member's row after a hole in its rows, left
+  out the stretch before that row when no member had read it and another
+  member's last row was no more than its own interval before it. For a
+  counter rising 1000 a second, one member read every 5 s to 10:05:00 and
+  another every 5 s to 10:04:00 and once more at 10:05:04,
+  `increase(c[1m])` at 10:05:04 was 56000, where `rate(c[1m])` there is
+  1000 a second; it is now 60000, as an instant and in a range, and so are
+  the points held past that row. Where that last row was before the
+  window, the stretch was counted from it, not from the window's start:
+  with the first member read every minute instead, and the other's last
+  row at 10:06:01, `increase(c[20s])` there was 61000; it is now 20000
+  (and 20000 at a last row at 10:05:30 or 10:05:59, where there was no
+  point). In metriken-query 0.51.0 through 0.54.1.
 - **Fixed:** a range of 585 years or more, longer than nanoseconds in a
   `u64` hold, wrapped to a much shorter one (585 years to 21 days):
   `idelta(g[585y])` and `max_over_time(g[585y])` at 1.8e10 were empty
@@ -194,6 +208,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `sum(irate(a[5s])) == sum(irate(b[5s]))`, could gain or lose points. The
   values of a single series did not vary. In metriken-storage 0.1.0 through
   0.15.3.
+- **Added:** `DataSource::resident_counter_streams`: the series `counters`
+  reads, as streams that carry the `interval` and `source` their
+  `counter_streams` give them, or `None` (the default) from a source that
+  cannot say. `types::resident_streams` answers it for a source whose
+  streams set neither. This crate's sources answer it. metriken-query takes
+  each series' row interval from it when a subquery's `rate`, `irate` or
+  `increase` reads a source that has no batched scan. A source outside this
+  crate that wraps others should forward it: otherwise metriken-query
+  matches the streams to the rows itself, which can fetch a segment per
+  series once the segments do not fit the buffer pool.
 
 ### metriken-query 0.54.1
 

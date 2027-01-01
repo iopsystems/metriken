@@ -136,6 +136,37 @@ impl DataSource for MultiParquetSource {
         }
     }
 
+    /// Each child's, as [`counter_streams`](DataSource::counter_streams)
+    /// gives them; `None` when a child's are not known.
+    fn resident_counter_streams(
+        &self,
+        name: &str,
+        filter: &Labels,
+        start_ns: u64,
+        end_ns: u64,
+    ) -> Option<Vec<crate::CounterStream<'static>>> {
+        let mut out = Vec::new();
+        for (i, (pf, extra)) in self.files.iter().enumerate() {
+            let Some(pq_filter) = labeled::translate_filter(extra, filter) else {
+                continue;
+            };
+            let streams = pf.resident_counter_streams(name, &pq_filter, start_ns, end_ns)?;
+            if streams.is_empty() {
+                continue;
+            }
+            let interval = pf.counter_interval(name);
+            for mut stream in streams {
+                stream.source = crate::types::child_id(stream.source, i, self.files.len());
+                stream.interval.get_or_insert(interval);
+                labeled::add_labels(&mut stream.labels, extra);
+                if labeled::keeps(&stream.labels, extra, filter) {
+                    out.push(stream);
+                }
+            }
+        }
+        Some(out)
+    }
+
     fn gauges(&self, name: &str, filter: &Labels, start_ns: u64, end_ns: u64) -> Option<Gauges> {
         let series: Vec<Gauge> = self
             .files
@@ -1026,6 +1057,19 @@ impl DataSource for FileSource {
         end_ns: u64,
     ) -> Option<Counters> {
         read_counters(&self.0, name, filter, start_ns, end_ns).ok()
+    }
+
+    /// Its streams are `counters`'.
+    fn resident_counter_streams(
+        &self,
+        name: &str,
+        filter: &Labels,
+        start_ns: u64,
+        end_ns: u64,
+    ) -> Option<Vec<crate::CounterStream<'static>>> {
+        Some(crate::types::resident_streams(
+            self.counters(name, filter, start_ns, end_ns),
+        ))
     }
 
     fn gauges(&self, name: &str, filter: &Labels, start_ns: u64, end_ns: u64) -> Option<Gauges> {

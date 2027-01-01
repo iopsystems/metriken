@@ -4963,11 +4963,12 @@ fn scan_counter_rows(
 }
 
 /// Each of `series`' row interval, from the source's `streams` of the same
-/// read, which are not drained: draining one stream after another opens
-/// every segment again for each series once they do not fit the buffer
-/// pool. Both list a label set's series in the same order (a composed
-/// source's children in turn), so the k-th series of a label set takes the
-/// k-th stream's interval.
+/// read, for a source that does not give them with its rows
+/// ([`DataSource::resident_counter_streams`]). The streams are not drained:
+/// draining one stream after another opens every segment again for each
+/// series once they do not fit the buffer pool. Both list a label set's
+/// series in the same order (a composed source's children in turn), so the
+/// k-th series of a label set takes the k-th stream's interval.
 ///
 /// `counters` leaves out a series with no row in `[lo, hi]`; the streams do
 /// not. Where a label set's counts differ (two composed archives of one
@@ -4975,8 +4976,10 @@ fn scan_counter_rows(
 /// in `[lo, hi]` are dropped first, so each series is judged by its own
 /// archive's interval, as in a longer read. Only there is a stream pulled,
 /// and only to its first row in the read: one that has rows stops there,
-/// one that has none fetches only segments that touch the read. Both read the same rows, so the counts then agree; if
-/// they still do not (a source whose two listings disagree), each series of
+/// one that has none fetches only segments that touch the read, which for
+/// series whose first rows lie in different segments is up to a segment
+/// per series. Both read the same rows, so the counts then agree; if they
+/// still do not (a source whose two listings disagree), each series of
 /// that label set takes the longest interval of the streams left.
 fn stream_intervals(
     streams: Option<Vec<crate::types::CounterStream<'_>>>,
@@ -5047,14 +5050,25 @@ fn counter_sets(
     // all the series, as the batched `rate` does; pulling one series' stream
     // after another opens every segment again for each once they do not fit
     // the buffer pool. A source with no scan, or a segment the scan cannot
-    // read, is read through `counters`. Every row read is kept here anyway.
+    // read, is read through `counters`, with each series' interval where the
+    // source knows it (`resident_counter_streams`), else matched from its
+    // streams. Every row read is kept here anyway.
     let pull = |source: &dyn DataSource, (lo, hi): (u64, u64)| {
         if lo > hi {
             return Vec::new();
         }
+        let in_read = |s: crate::types::CounterStream<'_>| {
+            let samples = s.samples.filter(|x| (lo..=hi).contains(&x.ts)).collect();
+            (s.labels, s.interval, samples)
+        };
         let series = source
             .counter_scan(metric_name, &selection.filter, lo, hi)
             .and_then(|scan| scan_counter_rows(scan, (lo, hi)))
+            .or_else(|| {
+                let streams =
+                    source.resident_counter_streams(metric_name, &selection.filter, lo, hi)?;
+                Some(streams.into_iter().map(in_read).collect())
+            })
             .or_else(|| {
                 let counters = source.counters(metric_name, &selection.filter, lo, hi)?;
                 let series: Vec<_> = counters
@@ -6090,6 +6104,19 @@ mod interval_tests {
                 }
                 let got = stream_intervals(Some(streams), &series(&[(&x, &[150])]), read);
                 assert_eq!(got, vec![Some(1.0)], "other {other:?}, reversed {reversed}");
+            }
+        }
+
+        // A kept stream whose only row is at an edge of the read, beside one
+        // whose rows lie just outside it, in either order.
+        for edge in [100, 200] {
+            for reversed in [false, true] {
+                let mut streams = vec![stream(&x, 1.0, &[edge]), stream(&x, 30.0, &[99, 201])];
+                if reversed {
+                    streams.reverse();
+                }
+                let got = stream_intervals(Some(streams), &series(&[(&x, &[edge])]), read);
+                assert_eq!(got, vec![Some(1.0)], "edge {edge}, reversed {reversed}");
             }
         }
 

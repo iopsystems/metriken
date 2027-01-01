@@ -706,6 +706,19 @@ impl DataSource for Memory {
         }
     }
 
+    /// Its streams are `counters`'.
+    fn resident_counter_streams(
+        &self,
+        name: &str,
+        filter: &Labels,
+        start_ns: u64,
+        end_ns: u64,
+    ) -> Option<Vec<crate::CounterStream<'static>>> {
+        Some(crate::types::resident_streams(
+            self.counters(name, filter, start_ns, end_ns),
+        ))
+    }
+
     fn gauges(&self, name: &str, filter: &Labels, start_ns: u64, end_ns: u64) -> Option<Gauges> {
         let stored = self.gauges.get(name)?;
         let series: Vec<Gauge> = stored

@@ -226,6 +226,31 @@ impl DataSource for Ordered {
                 .collect(),
         )
     }
+    /// The inner source's, each series checked as
+    /// [`counters`](DataSource::counters) checks it.
+    fn resident_counter_streams(
+        &self,
+        name: &str,
+        filter: &Labels,
+        start_ns: u64,
+        end_ns: u64,
+    ) -> Option<Vec<CounterStream<'static>>> {
+        let streams = self
+            .inner
+            .resident_counter_streams(name, filter, start_ns, end_ns)?;
+        let mut out = Vec::with_capacity(streams.len());
+        for s in streams {
+            let samples: Vec<CounterSample> = s.samples.collect();
+            let ts: Vec<u64> = samples.iter().map(|x| x.ts).collect();
+            if self.disorder.check(name, &s.labels, &ts) {
+                out.push(CounterStream {
+                    samples: Box::new(samples.into_iter()),
+                    ..s
+                });
+            }
+        }
+        Some(out)
+    }
     fn counter_column_refs(&self) -> Vec<metriken_storage::CounterColumnRef> {
         self.inner.counter_column_refs()
     }
