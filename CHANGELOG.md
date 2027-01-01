@@ -105,12 +105,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   series with a row between the two panicked on a reversed slice. In
   metriken-storage 0.1.0 through 0.15.3.
 - **Fixed:** the batched counter scan of a segmented table hands each
-  segment's columns over in column order. It used an order that changed
-  from process to process, and metriken-query sums a grid point's members
-  in the order it receives them, so an aggregate over many series, such as
-  `sum(irate(...))`, could differ between two runs of one binary in the last
-  one or two bits of a float. No value was wrong beyond that rounding, and
-  the values of a single series did not vary.
+  segment's columns over in column order. The order changed from query to
+  query, and metriken-query sums a grid point's members in the order it
+  receives them, so a sum or average over many series, such as
+  `sum(irate(c[5s]))`, could differ in its last bits each time it was
+  evaluated, in one process too (by up to 1.5e-15 of the value, over 5,000
+  series). A comparison of two such sums, such as
+  `sum(irate(a[5s])) == sum(irate(b[5s]))`, could gain or lose points. The
+  values of a single series did not vary. In metriken-storage 0.1.0 through
+  0.15.3.
 
 ### metriken-query 0.54.1
 

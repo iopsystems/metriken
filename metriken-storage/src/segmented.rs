@@ -2313,8 +2313,8 @@ impl SegmentedScan<'_> {
             }
         };
         // In column order: the rate path sums a grid point's members in the
-        // order it receives them, so the order must not change between
-        // processes.
+        // order it receives them, so the order must not change from one read
+        // to the next.
         let mut read_cols: Vec<(u32, &ColPlan)> =
             self.plans[&seg].iter().map(|(col, p)| (*col, p)).collect();
         read_cols.sort_unstable_by_key(|(col, _)| *col);
@@ -2840,8 +2840,8 @@ mod internal_tests {
 
     /// The counter scan hands a segment's columns over in column order: the
     /// batched rate path sums a grid point's members in the order it
-    /// receives them, so an order that changes between processes changes
-    /// the last bits of a sum.
+    /// receives them, so an order that changes from one read to the next
+    /// changes the last bits of a sum.
     #[test]
     fn the_counter_scan_reads_a_segments_columns_in_column_order() {
         let segments = vec![
