@@ -559,8 +559,9 @@ pub trait MetricsSource: Send + Sync {
     /// A range whose start is more than 1 µs after its end gives an empty
     /// matrix, with the bounds taken as the times evaluated (one before 0
     /// as 0, one past about 1.8446744074e10 s as that time); an archive
-    /// still reports a query that does not parse or names no metric it
-    /// holds.
+    /// still reports what it checks before evaluating: a query that does
+    /// not parse or names no metric it holds, or a metric of different
+    /// kinds in the recordings it reads.
     fn query_range_opts(
         &self,
         expr: &str,
