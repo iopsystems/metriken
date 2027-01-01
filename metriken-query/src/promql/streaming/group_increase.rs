@@ -186,8 +186,10 @@ impl Track {
 /// gives), a point past the time it holds at is the increase over the same
 /// span ending there, which may be a later member's row than the held
 /// member's. The members must have each held series' rows from where an
-/// instant at that time reads them. With `only_held`, only those held
-/// points are given. A point that crosses a stretch no member read is
+/// instant at that time reads them. With `only_held`, only held points
+/// are given, one at each time past the time a series holds at, whether
+/// or not a member reads that time: the caller keeps those where the rows
+/// it decides from give no point. A point that crosses a stretch no member read is
 /// interpolated; no point carries a band.
 pub(crate) fn increase(
     members: Vec<MemberRows>,
@@ -257,10 +259,11 @@ pub(crate) fn increase(
             let mut points = Vec::new();
             for &out in times {
                 let t = match hold {
-                    Some(last) if out > last && !read_at(out) => last,
+                    Some(last) if out > last && (only_held || !read_at(out)) => last,
+                    _ if only_held => continue,
                     _ => out,
                 };
-                if (only_held && t == out) || !read_at(t) {
+                if !read_at(t) {
                     continue;
                 }
                 let from = t.saturating_sub(range_ns);

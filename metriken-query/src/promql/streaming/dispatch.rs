@@ -5669,8 +5669,9 @@ where
             // held at a row before the first time is evaluated there, so
             // its window starts earlier than these rows: each member reads
             // it again, from where an instant there would, up to where its
-            // first read starts. Those rows give only its held points; its
-            // other points come from these rows alone, as without a hold.
+            // first read starts. Those rows give only its held points, at
+            // the times these rows give no point; its other points come
+            // from these rows alone, as without a hold.
             let mut holds = super::group_increase::holds(&rows, ctx.end_ns);
             let early: std::collections::HashMap<crate::labels::Labels, u64> = holds
                 .iter()
