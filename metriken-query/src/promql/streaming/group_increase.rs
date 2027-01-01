@@ -11,8 +11,12 @@
 //! its run's first row to the member's last row. Where a later piece starts
 //! after the earlier one ends, or `t` is after the last piece's end (the
 //! window ends past a member's last row, at another member's row after a
-//! hole), the counter's increase between them is added where the counter
-//! runs on: within one member (across a hole in its rows,
+//! hole or its first row), the counter's increase between them is added
+//! where the counter runs on. It starts at the latest end of any counted
+//! piece, or at the window's start if that is later (a member held past a
+//! last row before the window clamps there): only the part of the stretch
+//! in the window is added, taking the increase as linear in time across
+//! it. The counter runs on within one member (across a hole in its rows,
 //! from its reset-adjusted values) and between members of one producer
 //! epoch (copies of one process) as the forward difference: a lower value
 //! there adds nothing, so a disagreement between two reads is not taken
@@ -237,17 +241,27 @@ pub(crate) fn increase(
                     .or_else(|| holder(t))
             };
             // The increase from where the last piece ended to where the
-            // next starts, `(member, time, raw, cumulative)` each.
-            let bridge = |(lm, lt, lraw, lcum): (usize, u64, f64, f64),
+            // next starts, `(member, time, raw, cumulative)` each, over
+            // the part of it from the window's start `from`: a piece held
+            // past its member's last row ends there, which can be before
+            // `from`, and the increase across the stretch is then taken
+            // as linear in time, as between two rows.
+            let bridge = |from: u64,
+                          (lm, lt, lraw, lcum): (usize, u64, f64, f64),
                           (m, p, raw_p, cum_p): (usize, u64, f64, f64)|
              -> Option<f64> {
-                if !continues(lm, m) || p <= lt {
+                if !continues(lm, m) || p <= lt.max(from) {
                     return None;
                 }
-                Some(if lm == m {
+                let added = if lm == m {
                     cum_p - lcum
                 } else {
                     (raw_p - lraw).max(0.0)
+                };
+                Some(if lt < from {
+                    added * (p - from) as f64 / (p - lt) as f64
+                } else {
+                    added
                 })
             };
             // Whether a member's run holds `t` and the member has a row at
@@ -314,9 +328,11 @@ pub(crate) fn increase(
                             read = true;
                         }
                     }
-                    if let Some(added) = last.and_then(|l| bridge(l, (m, p, raw_p, cum_p))) {
-                        total += added;
-                        interpolated |= gap;
+                    if let Some(l) = last {
+                        if let Some(added) = bridge(from, l, (m, p, raw_p, cum_p)) {
+                            total += added;
+                            interpolated |= gap || l.1 < from;
+                        }
                     }
                     if q > p {
                         total += cum_q - cum_p;
@@ -335,12 +351,14 @@ pub(crate) fn increase(
                 // answered only by a member past its last row (which
                 // clamps there): the counter's increase across it to the
                 // value at `t`, as at another member's lone row after a
-                // hole.
+                // hole, or its first row. It starts at the last piece's
+                // end, or at the window's start if that is later (a
+                // member held past a last row before `from` clamps there).
                 if last.is_some_and(|l| l.1 < t) {
                     if let (Some(l), Some((m, run))) = (last, answerer(t)) {
                         let track = tracks[m].as_ref().expect("holds");
                         let (p, raw_p, cum_p, _) = track.at(run, t);
-                        if let Some(added) = bridge(l, (m, p, raw_p, cum_p)) {
+                        if let Some(added) = bridge(from, l, (m, p, raw_p, cum_p)) {
                             total += added;
                             interpolated = true;
                             read = true;
@@ -474,6 +492,28 @@ mod tests {
         assert_eq!(at(both(), 64, 60), Some(60.0));
         // Held past it, the point is the one at the lone row.
         assert_eq!(until(both(), 66, 60, 66), Some(60.0));
+    }
+
+    /// The stretch bridged to a lone row starts no earlier than the
+    /// window: a counter equal to its second, read every 60 s to 300 s and
+    /// every 5 s to 240 s and once more, counts 20 over the 20 s before
+    /// that row at 330 s, 359 s and 361 s, where the first member, held
+    /// past its last row, clamps to 300 s, before the window.
+    #[test]
+    fn a_bridge_to_a_lone_row_starts_no_earlier_than_the_window() {
+        let rows = |to: u64, every: usize| (0..=to).step_by(every).map(|t| (t, t)).collect();
+        for lone in [330, 359, 361] {
+            let mut fine: Vec<(u64, u64)> = rows(240, 5);
+            fine.push((lone, lone));
+            let both = || vec![member("e", 60, &rows(300, 60)), member("e", 5, &fine)];
+            assert_eq!(at(both(), lone, 20), Some(20.0), "at {lone} s");
+            // Held past it, the point is the one at the lone row.
+            assert_eq!(
+                until(both(), lone + 2, 20, lone + 2),
+                Some(20.0),
+                "held past {lone} s"
+            );
+        }
     }
 
     /// A reset that falls between two members' rows is not counted: 100 to

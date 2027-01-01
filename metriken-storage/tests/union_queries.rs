@@ -2148,6 +2148,73 @@ fn a_group_increase_at_a_lone_row_after_a_hole_counts_the_stretch_before_it() {
     assert!(held > 1, "{held} held instants");
 }
 
+/// The stretch a grid `increase` over a group bridges to a member's lone
+/// row starts no earlier than the window. A counter rising 1000 a second,
+/// of one process recorded by one source every minute to 10:05:00 and
+/// another every 5 s to 10:04:00 and once more (at 10:05:30, 10:05:59 or
+/// 10:06:01), has `increase(c[20s])` 20000 at that row, as its `rate` of
+/// 1000 a second gives where it has one, and at the instants held after it
+/// (none after 10:06:01): at instants, and in a range from 10:05:00 at a
+/// 1 s step to each of those instants, on the batched and the per-series
+/// path. The minutely source, held past its last row, reads back to
+/// 10:05:00, before the window.
+#[test]
+fn a_group_increase_bridged_to_a_lone_row_starts_no_earlier_than_the_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let z = at(10, 0, 0);
+    let member = |rows: Vec<u64>| spec(&[("host", "a")], &[("e1", z)], rows, cycles);
+    let query = "increase(cpu_cycles[20s])";
+    for last in [at(10, 5, 30), at(10, 5, 59), at(10, 6, 1)] {
+        let mut lone = rows(z, at(10, 4, 0), 5 * S);
+        lone.push(last);
+        let reader = archive(
+            dir.path(),
+            &format!("lone{}", (last - z) / S),
+            &[member(rows(z, at(10, 5, 0), MIN)), member(lone)],
+        );
+        let rate = instant_by_labels(&reader, "rate(cpu_cycles[20s])", last);
+        // No `rate` at 10:06:01, where the minutely source's last row is
+        // more than an interval before and the other has one row in reach.
+        let want: &[f64] = if last < at(10, 6, 0) { &[1000.0] } else { &[] };
+        assert_eq!(
+            rate.values().map(|v| v.1).collect::<Vec<_>>(),
+            want,
+            "rate at {last}"
+        );
+        let mut held = 0;
+        for k in 0..=12 {
+            let end = last + k * 500 * MS;
+            let what = format!("{} ms after the lone row at {last}", k * 500);
+            let instant = instant_by_labels(&reader, query, end);
+            if k == 0 {
+                assert_eq!(instant.len(), 1, "{what}: instant");
+            }
+            for (_, v) in instant.values() {
+                assert_eq!(*v, 20000.0, "{what}: instant");
+            }
+            held += instant.len();
+            for path in [Path_::Batched, Path_::PerSeries] {
+                let got = by_labels(&reader, query, (at(10, 5, 0), end, 1.0), path);
+                let points = got.values().next().expect("a series");
+                assert!(
+                    points.iter().any(|p| ns(p.0) == last),
+                    "{what} ({path:?}): no point at the lone row"
+                );
+                for p in points.iter().filter(|p| ns(p.0) >= last) {
+                    assert_eq!(p.1, 20000.0, "{what} ({path:?}): at {}", p.0);
+                }
+            }
+        }
+        // Not held after 10:06:01: an instant there reads one row of the
+        // finer source, and the minutely one is past its interval.
+        assert_eq!(
+            held > 1,
+            last < at(10, 6, 0),
+            "{held} held instants after {last}"
+        );
+    }
+}
+
 /// A grid `increase` over a group, held past the group's last row, is the
 /// increase over the window ending at that row however long after the row
 /// it is evaluated: at instants and at the same time in a range starting a
