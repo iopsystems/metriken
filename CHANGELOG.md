@@ -157,6 +157,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   metriken-query 0.50.2 through 0.54.1 for `rate` and `irate`, and 0.51.0
   (which first evaluates `increase`, and that subquery) through 0.54.1 for
   `increase` and the subquery (run with two files).
+- **Fixed:** two series of one recording that the recording's added
+  labels give one label set each read their own rows in a `rate`, `irate`
+  or `increase` on the grid (the default `RateMode`). With `host="H"`
+  added (an archive recording's `host` label, or
+  `ParquetBuilder::bytes_labeled`), `c{host="a"}` and
+  `c{exported_host="a"}` both become `{host="H", exported_host="a"}`, and
+  neither read its first row after the range's end, or one read the
+  other's. With 10 s rows, the second counter at twice the first and a
+  third series `c{id="0"}`, `irate(c[1m])` at 1304.5 s through
+  `bytes_labeled` gave 100.5 and 204.6 where the two read without the
+  added label give 100.5 and 201.0, and `sum(rate(c[1m]))` gave 600.35
+  for 599.375, through `bytes_labeled` and through an archive (which
+  refuses a result that holds both, as before). The same holds for any key
+  a recording adds. Labels are unchanged. In metriken-query 0.50.2 through 0.54.1 (0.43.0, 0.50.1,
+  0.50.2 and 0.54.1 run; 0.50.1 and earlier read no row after the range
+  for any series).
 
 ### metriken-storage (unreleased)
 
@@ -164,11 +180,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `source: u64`, so code that builds one with a struct literal must set it
   (0 for a source of its own). `RecordingsSource` and `MultiParquetSource`
   set it with the new `types::child_id`, so that metriken-query tells their
-  children's series of one label set apart. A source outside this crate
+  children's series of one label set apart. `labeled::LabeledSource`, and
+  `MultiParquetSource` for a file's labels, extend it by which added keys
+  the series carried, so that two series its labels give one label set
+  (`c{host="a"}` and `c{exported_host="a"}` with `host="H"` added) are
+  told apart too. A source outside this crate
   that joins several children's counter series should set it the same way:
   one that leaves it 0 can give a grid `rate`, `irate` or `increase` of a
   series in metriken-query the next row of another child's series of the
-  same labels.
+  same labels, or, where the read gives both series, give neither a next
+  row.
 - **Fixed:** `memory::Memory`'s reads (`counters`, `gauges` and the
   histogram reads) of a range whose start is after its end are empty. A
   series with a row between the two panicked on a reversed slice. In

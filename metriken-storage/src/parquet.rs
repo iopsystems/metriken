@@ -121,9 +121,17 @@ impl DataSource for MultiParquetSource {
             };
             let interval = pf.counter_interval(name);
             for mut stream in streams {
-                stream.source = crate::types::child_id(stream.source, i, self.files.len());
+                // Which way the file's labels changed the series' own, then
+                // which file: two of a file's series that its labels give
+                // one label set stay apart.
+                let id = labeled::add_labels_from(
+                    &mut stream.labels,
+                    extra,
+                    labeled::Precedence::Recording,
+                    stream.source,
+                );
+                stream.source = crate::types::child_id(id, i, self.files.len());
                 stream.interval.get_or_insert(interval);
-                labeled::add_labels(&mut stream.labels, extra);
                 if labeled::keeps(&stream.labels, extra, filter) {
                     out.push(stream);
                 }
@@ -156,9 +164,17 @@ impl DataSource for MultiParquetSource {
             }
             let interval = pf.counter_interval(name);
             for mut stream in streams {
-                stream.source = crate::types::child_id(stream.source, i, self.files.len());
+                // Which way the file's labels changed the series' own, then
+                // which file: two of a file's series that its labels give
+                // one label set stay apart.
+                let id = labeled::add_labels_from(
+                    &mut stream.labels,
+                    extra,
+                    labeled::Precedence::Recording,
+                    stream.source,
+                );
+                stream.source = crate::types::child_id(id, i, self.files.len());
                 stream.interval.get_or_insert(interval);
-                labeled::add_labels(&mut stream.labels, extra);
                 if labeled::keeps(&stream.labels, extra, filter) {
                     out.push(stream);
                 }

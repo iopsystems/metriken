@@ -293,12 +293,18 @@ pub struct CounterStream<'a> {
     /// [`MultiParquetSource`](crate::parquet::MultiParquetSource)) sets it
     /// to [`child_id`] of the child's value, the child's index and the
     /// number of children, in every read; a source of its own leaves it 0.
+    /// A source that adds labels
+    /// ([`LabeledSource`](crate::labeled::LabeledSource), and
+    /// `MultiParquetSource` for a file's labels) extends it by which added
+    /// keys the series carried, since two series it gives one label set
+    /// differ there (see [`labeled`](crate::labeled)).
     ///
     /// metriken-query reads a grid `rate`, `irate` or `increase` of a series
     /// up to the series' first row after the range's end, found in a second
     /// read by this and the labels. A composed source that leaves it 0 can
     /// give a series of one child the next row of another child's series
-    /// of the same labels.
+    /// of the same labels, or, where the read gives both series, give
+    /// neither a next row.
     pub source: u64,
     pub samples: Box<dyn Iterator<Item = CounterSample> + 'a>,
 }
