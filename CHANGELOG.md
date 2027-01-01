@@ -72,6 +72,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of them restarted, it fell to the other host's increase). Results at
   and before a group's last row are unchanged. In metriken-query 0.51.0
   through 0.54.1.
+- **Fixed:** a grid `increase` over a process group of several members,
+  at a member's row after a hole in its rows, left out the stretch before
+  that row when no member had read it and another member's last row was
+  less than that member's interval before it. For a counter rising 1000 a
+  second, one member read every 5 s to 10:05:00 and another every 5 s to
+  10:04:00 and once more at 10:05:04, `increase(c[1m])` at 10:05:04 was
+  56000, where `rate(c[1m])` there is 1000 a second; it is now 60000, as
+  an instant and in a range, and so are the points held past that row.
+  In metriken-query 0.51.0 through 0.54.1.
 - **Fixed:** a range of 585 years or more, longer than nanoseconds in a
   `u64` hold, wrapped to a much shorter one (585 years to 21 days):
   `idelta(g[585y])` and `max_over_time(g[585y])` at 1.8e10 were empty
