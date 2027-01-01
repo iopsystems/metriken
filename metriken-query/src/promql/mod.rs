@@ -112,9 +112,12 @@ pub(crate) fn read_gauge_histogram(
     selection: &Selection,
     (start_ns, end_ns, step_ns): (u64, u64, u64),
     eval: Option<&[u64]>,
-) -> Option<(Vec<streaming::gauge_histogram::Part>, Vec<u64>)> {
+) -> Option<(
+    Vec<streaming::gauge_histogram::Part>,
+    streaming::gauge_histogram::Times,
+)> {
     let times = streaming::gauge_histogram::times(start_ns, end_ns, step_ns, eval);
-    let (first, last) = (*times.first()?, *times.last()?);
+    let (first, last) = (times.first()?, times.last()?);
     // Read back far enough for the longest hold among the parts; each part
     // then holds its rows for its own interval.
     let longest_ns = (source.gauge_histogram_interval(name).max(0.0) * 1e9) as u64;
