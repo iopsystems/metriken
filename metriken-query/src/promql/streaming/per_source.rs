@@ -36,7 +36,7 @@
 //! aggregation included. A gauge histogram over a group reads the latest
 //! row of any source at each time.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex};
 
@@ -251,6 +251,12 @@ pub(crate) enum Window {
 struct Coverage {
     runs: Vec<(u64, u64)>,
     interval_ns: u64,
+    /// Whether the last run holds every time past its last row: for a
+    /// `rate`, `irate` or `increase` of a series with no row after the
+    /// range's end, whose points past its last row are held, each only
+    /// while that row is within the series' typical spacing of the range's
+    /// end (`held_past`), as one recording's are.
+    held: bool,
     /// Per point of the member's series, the latest row at or before the
     /// point's time.
     latest: Vec<Option<NonZeroU64>>,
@@ -258,11 +264,12 @@ struct Coverage {
 
 impl Coverage {
     /// The run holding `t`: from its first row to one interval past its
-    /// last.
+    /// last, or, for the last run when [`held`](Self::held), to any time.
     fn run_at(&self, t: u64) -> Option<(u64, u64)> {
         let i = self.runs.partition_point(|r| r.0 <= t);
         let run = *self.runs.get(i.checked_sub(1)?)?;
-        (t <= run.1.saturating_add(self.interval_ns)).then_some(run)
+        let held = self.held && i == self.runs.len();
+        (held || t <= run.1.saturating_add(self.interval_ns)).then_some(run)
     }
 
     /// Whether a run holds `t`.
@@ -314,6 +321,9 @@ pub(crate) struct RowTrack {
     /// is the run still open.
     runs: VecDeque<(u64, u64)>,
     finished: bool,
+    /// Whether the last run, once the rows are finished, holds every time
+    /// past its last row ([`Coverage::held`]).
+    held: bool,
     /// The smallest gap seen.
     smallest: u64,
     /// The accepted rows from the latest at or before the last
@@ -348,12 +358,20 @@ impl RowTrack {
             decided: 0,
             runs: VecDeque::new(),
             finished: false,
+            held: false,
             smallest: u64::MAX,
             recent: VecDeque::new(),
             grid,
             #[cfg(any(test, feature = "fixtures"))]
             recent_peak: 0,
         }
+    }
+
+    /// With the last run held past its last row, once the rows are
+    /// finished, when `held` ([`Coverage::held`]).
+    pub(crate) fn held(mut self, held: bool) -> Self {
+        self.held = held;
+        self
     }
 
     /// A row of the scan.
@@ -542,7 +560,8 @@ impl RowTrack {
     pub(crate) fn run_at(&self, t: u64) -> Option<(u64, u64)> {
         let i = self.runs.partition_point(|r| r.0 <= t);
         let run = *self.runs.get(i.checked_sub(1)?)?;
-        (t <= run.1.saturating_add(self.interval_ns)).then_some(run)
+        let held = self.held && self.finished && i == self.runs.len();
+        (held || t <= run.1.saturating_add(self.interval_ns)).then_some(run)
     }
 
     /// [`Coverage::holds`], for a `t` that is [`ready`](Self::ready).
@@ -642,6 +661,7 @@ impl MemberSeries {
                     Coverage {
                         runs,
                         interval_ns,
+                        held: false,
                         latest,
                     },
                 ))
@@ -652,6 +672,33 @@ impl MemberSeries {
             coverage,
             interval_ns,
         }
+    }
+
+    /// With the last run of each of `held`'s series held past its last row
+    /// ([`Coverage::held`]).
+    pub(crate) fn held(mut self, held: &Ended) -> Self {
+        let held = held.take();
+        for (labels, coverage) in &mut self.coverage {
+            coverage.held = held.contains(labels);
+        }
+        self
+    }
+}
+
+/// The series a read of a member found no row of after the range's end
+/// (`dispatch::next_samples`), noted as the member's `rate`, `irate` or
+/// `increase` is built, for [`MemberSeries::held`].
+#[derive(Default)]
+pub(crate) struct Ended(Mutex<HashSet<Labels>>);
+
+impl Ended {
+    /// `labels` has no row after the range's end.
+    pub(crate) fn note(&self, labels: &Labels) {
+        self.0.lock().expect("not poisoned").insert(labels.clone());
+    }
+
+    fn take(&self) -> HashSet<Labels> {
+        std::mem::take(&mut *self.0.lock().expect("not poisoned"))
     }
 }
 
@@ -690,6 +737,7 @@ pub(crate) fn combine(
             let coverage = coverage.remove(&labels).unwrap_or(Coverage {
                 runs: Vec::new(),
                 interval_ns,
+                held: false,
                 latest: Vec::new(),
             });
             let entry = by_series.entry(labels.clone()).or_insert_with(|| {
@@ -3544,12 +3592,14 @@ mod tests {
             let scanned: Vec<u64> = ts[a.saturating_sub(next(3) as usize)..b.max(a)].to_vec();
             let interval = [S / 4, S, 2 * S][next(3) as usize];
             let latest = |t: u64| ts.iter().rev().find(|&&r| r <= t).copied();
+            let held = next(2) == 1;
             let want = Coverage {
                 runs: runs(&ts),
                 interval_ns: interval,
+                held,
                 latest: Vec::new(),
             };
-            let mut track = RowTrack::new(interval, before, after, (0, S / 2));
+            let mut track = RowTrack::new(interval, before, after, (0, S / 2)).held(held);
             let window = [0, S, 5 * S, 30 * S][next(4) as usize];
             let probe: Vec<u64> = (0..200).map(|i| i * S / 2).collect();
             let mut asked = 0;

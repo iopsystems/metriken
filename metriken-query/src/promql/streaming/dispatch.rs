@@ -164,6 +164,7 @@ fn make_ctx<'a>(
     Ctx {
         source,
         next_source: None,
+        ended: None,
         epoch: per_source::EpochEdges::default(),
         groups,
         start_ns,
@@ -561,6 +562,10 @@ struct Ctx<'a> {
     /// ([`next_samples`]), and within what span; `None` for `source`, over
     /// all its rows.
     next_source: Option<(&'a dyn DataSource, (u64, u64))>,
+    /// Where a grid `rate`, `irate` or `increase` notes each series it
+    /// finds no sample after the end for: in the context a group's member
+    /// is read in ([`per_source::MemberSeries::held`]), else `None`.
+    ended: Option<&'a per_source::Ended>,
     /// Where `source`, one producer epoch of its source, meets the source's
     /// other epochs ([`CounterGridRate::within_epoch`]).
     epoch: per_source::EpochEdges,
@@ -641,6 +646,7 @@ impl<'a> Ctx<'a> {
         Ctx {
             source,
             next_source: None,
+            ended: None,
             epoch: per_source::EpochEdges::default(),
             groups: None,
             start_ns: self.start_ns,
@@ -722,6 +728,13 @@ fn scan_rates(
             .counter_scan(name, filter, request.data_start, request.end_ns)?;
         let (from, span) = ctx.next_from();
         let next = next_for_scan(&scan, from, name, filter, span, request.end_ns);
+        if let Some(ended) = ctx.ended {
+            for (s, next) in scan.series.iter().zip(&next) {
+                if next.is_none() {
+                    ended.note(&s.labels);
+                }
+            }
+        }
         return crate::batch_rate::grid_rates(scan, &request, next);
     };
     // An increase over a group of several members sums its members' parts
@@ -2520,6 +2533,7 @@ where
     let inner = Ctx {
         source: ctx.source,
         next_source: ctx.next_source,
+        ended: None,
         epoch: ctx.epoch,
         groups: ctx.groups,
         start_ns: inner_start.saturating_sub(lookback),
@@ -3165,6 +3179,7 @@ impl InnerOver<'_> {
         let inner = Ctx {
             source: ctx.source,
             next_source: ctx.next_source,
+            ended: None,
             epoch: ctx.epoch,
             groups: ctx.groups,
             start_ns: from.saturating_sub(self.lookback),
@@ -3742,6 +3757,9 @@ where
                 let series = streams.iter().map(|s| (s.source, &s.labels));
                 let next = next_samples(from, metric_name, filter, span, ctx.end_ns, series);
                 for (stream, after) in streams.iter_mut().zip(next) {
+                    if let (None, Some(ended)) = (&after, ctx.ended) {
+                        ended.note(&stream.labels);
+                    }
                     if let Some(after) = after {
                         let samples =
                             std::mem::replace(&mut stream.samples, Box::new(std::iter::empty()));
@@ -5837,19 +5855,26 @@ where
         // interpolates between rows on either side of its window's edges,
         // however far apart they are, so a narrower read can change a point.
         let mut evaluated = Vec::with_capacity(ranked.len());
+        // A grid `rate`, `irate` or `increase` of a series with no row after
+        // the end is held past its last row for the series' own spacing, not
+        // one interval ([`per_source::MemberSeries::held`]).
+        let holds_past = ctx.rate_mode == RateMode::Grid
+            && matches!(leaf, Leaf::Call(call) if matches!(call.func.name, "rate" | "irate" | "increase"));
         for (interval_ns, m) in ranked {
             let tap = Tap::new(m.source.clone(), m.lo, m.hi).with_context(m.raw.clone());
+            let ended = per_source::Ended::default();
             // Each series' first row after the end is read from the member's
             // source within its span, not through `tap`: S3 bounds the rows
             // past a read that decide coverage, and the tap would take it as
             // one of them.
             let member = Ctx {
                 next_source: Some((m.source.as_ref(), (m.lo, m.hi))),
+                ended: holds_past.then_some(&ended),
                 epoch: m.epoch_edges(members.iter().copied()),
                 ..ctx.over(&tap)
             };
             let series = collect(leaf.build(&member)?);
-            evaluated.push(MemberSeries::new(series, tap.take_rows(), interval_ns));
+            evaluated.push(MemberSeries::new(series, tap.take_rows(), interval_ns).held(&ended));
         }
         out.extend(per_source::combine(
             evaluated,
