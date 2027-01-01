@@ -344,8 +344,21 @@ impl DataSource for MultiParquetSource {
         self.injected_labels(|pf| pf.gauge_histogram_labels(name))
     }
 
+    /// Each file's own, with its injected labels added, and the label sets
+    /// that two of a file's series get from them
+    /// ([`labeled::collisions`]).
     fn duplicated_series(&self, name: &str) -> Vec<std::collections::BTreeMap<String, String>> {
-        self.injected_labels(|pf| pf.duplicated_series(name))
+        let mut sets = self.injected_labels(|pf| pf.duplicated_series(name));
+        for (pf, extra) in &self.files {
+            if !extra.inner.is_empty() {
+                sets.extend(labeled::collisions(pf.as_ref(), name, |labels| {
+                    labeled::add_labels(labels, extra)
+                }));
+            }
+        }
+        sets.sort();
+        sets.dedup();
+        sets
     }
 
     fn metric_units(&self, name: &str) -> Vec<Option<String>> {

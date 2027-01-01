@@ -154,7 +154,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that joins several children's counter series should set it the same way:
   one that leaves it 0 can give a grid `rate`, `irate` or `increase` of a
   series in metriken-query the next row of another child's series of the
-  same labels.
+  same labels, or, where the read gives both series, give neither a next
+  row.
 - **Fixed:** `memory::Memory`'s reads (`counters`, `gauges` and the
   histogram reads) of a range whose start is after its end are empty. A
   series with a row between the two panicked on a reversed slice. In

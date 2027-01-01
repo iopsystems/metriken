@@ -298,7 +298,8 @@ pub struct CounterStream<'a> {
     /// up to the series' first row after the range's end, found in a second
     /// read by this and the labels. A composed source that leaves it 0 can
     /// give a series of one child the next row of another child's series
-    /// of the same labels.
+    /// of the same labels, or, where the read gives both series, give
+    /// neither a next row.
     pub source: u64,
     pub samples: Box<dyn Iterator<Item = CounterSample> + 'a>,
 }

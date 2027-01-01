@@ -16,6 +16,19 @@
 //! matches the added value, and one naming `exported_<key>` matches the
 //! series' own.
 //!
+//! A series that carries `exported_<key>` but not `<key>` keeps it, so it
+//! gets the labels of one that carried `<key>` with that value and is
+//! otherwise equal: with `host="H"` added, `c{host="a"}` and
+//! `c{exported_host="a"}` both become `c{host="H", exported_host="a"}`.
+//! Moving either would change what a filter on `exported_<key>` finds, or
+//! the labels of series that do not collide. So the two are not kept apart:
+//! [`LabeledSource`], and [`MultiParquetSource`](parquet::MultiParquetSource)
+//! for a file's labels, report their label set as
+//! [`duplicated_series`](DataSource::duplicated_series) ([`collisions`]), as
+//! they do two columns of one label set in one table, and metriken-query
+//! refuses a selector that matches it. The same holds for any two series of one kind
+//! that the relabelling gives one label set, under either [`Precedence`].
+//!
 //! Under [`Precedence::Series`] a series keeps its own value of a key it
 //! carries, and the recording's value of that key is not added: a template
 //! written for the producer's series matches them by their own labels,
@@ -84,6 +97,42 @@ pub fn add_labels(labels: &mut Labels, extra: &Labels) {
             key = format!("{EXPORTED_PREFIX}{key}");
         }
     }
+}
+
+/// The label sets that two series of metric `name` of one kind in `source`,
+/// with different labels there, get from `relabel`: with [`add_labels`] of
+/// `host="H"`, `c{host="a"}` and `c{exported_host="a"}` (see the module
+/// docs). A source that adds labels reports these as
+/// [`duplicated_series`](DataSource::duplicated_series). Sorted and
+/// deduplicated.
+pub fn collisions(
+    source: &dyn DataSource,
+    name: &str,
+    relabel: impl Fn(&mut Labels),
+) -> Vec<BTreeMap<String, String>> {
+    let mut out = Vec::new();
+    for mut listing in [
+        source.counter_labels(name),
+        source.gauge_labels(name),
+        source.histogram_labels(name),
+        source.gauge_histogram_labels(name),
+    ] {
+        // A source may list one label set more than once (one per file
+        // that holds it); only distinct sets can collide.
+        listing.sort();
+        listing.dedup();
+        let mut seen = std::collections::HashSet::new();
+        for set in listing {
+            let mut labels = Labels { inner: set };
+            relabel(&mut labels);
+            if let Some(set) = seen.replace(labels.inner) {
+                out.push(set);
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// [`add_labels`] on a plain map.
@@ -292,6 +341,15 @@ impl LabeledSource {
                 labels.inner
             })
             .collect()
+    }
+
+    /// [`collisions`] of `name` under this source's relabelling; empty when
+    /// this adds nothing.
+    fn collisions(&self, name: &str) -> Vec<BTreeMap<String, String>> {
+        if self.extra.inner.is_empty() && self.mark.is_none() {
+            return Vec::new();
+        }
+        collisions(self.inner.as_ref(), name, |labels| self.relabel(labels))
     }
 
     fn translate(&self, filter: &Labels) -> Option<Labels> {
@@ -625,8 +683,14 @@ impl DataSource for LabeledSource {
         self.relabel_listing(self.inner.gauge_histogram_labels(name))
     }
 
+    /// The source's own, relabelled, and the label sets that two series of
+    /// `name` of one kind get from the relabelling ([`Self::collisions`]).
     fn duplicated_series(&self, name: &str) -> Vec<BTreeMap<String, String>> {
-        self.relabel_listing(self.inner.duplicated_series(name))
+        let mut sets = self.relabel_listing(self.inner.duplicated_series(name));
+        sets.extend(self.collisions(name));
+        sets.sort();
+        sets.dedup();
+        sets
     }
 
     fn metric_units(&self, name: &str) -> Vec<Option<String>> {
@@ -733,6 +797,57 @@ mod tests {
                 ("source", "svc")
             ])
         );
+    }
+
+    /// Two series of one kind that the relabelling gives one label set are
+    /// reported as duplicated, under either precedence; series whose labels
+    /// stay apart, or of two kinds, are not.
+    #[test]
+    fn series_made_one_label_set_are_reported() {
+        let mut memory = crate::memory::Memory::new(1000);
+        for own in [
+            &[("host", "a")][..],
+            &[("exported_host", "a")][..],
+            &[("host", "H")][..],
+            &[][..],
+        ] {
+            memory.push_counter_series(
+                "c",
+                Counter {
+                    labels: labels(own),
+                    timestamps: vec![1_000_000_000],
+                    values: vec![1].into(),
+                    windows: None,
+                },
+            );
+        }
+        // A gauge with the labels of a counter is another series.
+        memory.push_gauge_series(
+            "c",
+            crate::types::Gauge {
+                labels: labels(&[("exported_host", "a"), ("host", "H")]),
+                timestamps: vec![1_000_000_000],
+                values: vec![1].into(),
+                windows: None,
+            },
+        );
+        let memory: Arc<dyn DataSource> = Arc::new(memory);
+        let extra = labels(&[("host", "H")]);
+        let set = |pairs: &[(&str, &str)]| labels(pairs).inner;
+
+        // `c{host="H"}` becomes `{host="H", exported_host="H"}`, apart from
+        // `c{}`; the other two collide.
+        let recording = LabeledSource::new(memory.clone(), extra.clone());
+        assert_eq!(
+            recording.duplicated_series("c"),
+            vec![set(&[("exported_host", "a"), ("host", "H")])]
+        );
+        // Under `Series`, `c{host="H"}` keeps its host and `c{}` gets it.
+        let series = LabeledSource::new(memory.clone(), extra).with_precedence(Precedence::Series);
+        assert_eq!(series.duplicated_series("c"), vec![set(&[("host", "H")])]);
+        // Adding nothing changes nothing.
+        let none = LabeledSource::new(memory, Labels::default());
+        assert!(none.duplicated_series("c").is_empty());
     }
 
     /// Marked, a series keeps its own value of a key the recording carries,
