@@ -10,10 +10,12 @@
 //! the interval past its last row), the source with a point there that
 //! holds the point (a gauge read) or covers its window (a range function)
 //! and has a later latest row at or before it, then rows past it in its
-//! run, answers instead. Deterministic cases where an earlier
-//! version answered differently, and seeded random fixtures with holes,
-//! cadence changes, cadences from 250 ms to 15 s, a faster second table, a
-//! series absent for a while.
+//! run, answers instead. For `rate`, `irate` and `increase`, a source with
+//! no row of the series after the range's end holds every point past its
+//! last row (where it has a point, it is held alone). Deterministic cases
+//! where an earlier version answered differently, and seeded random
+//! fixtures with holes, cadence changes, cadences from 250 ms to 15 s, a
+//! faster second table, a series absent for a while.
 #![cfg(feature = "write")]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -261,6 +263,17 @@ struct Q {
     counter: bool,
 }
 
+impl Q {
+    /// Whether a member's points past its last row are held for the
+    /// series' spacing, when no row follows the range's end: `rate`,
+    /// `irate` and `increase`.
+    fn holds_past(&self) -> bool {
+        ["rate(", "irate(", "increase("]
+            .iter()
+            .any(|f| self.text.starts_with(f))
+    }
+}
+
 const QS: &[&str] = &[
     "rate(c[1s])",
     "rate(c[5s])",
@@ -367,8 +380,11 @@ fn reference(
 }
 
 /// One member as the oracle combines it: its points of one series, the
-/// runs of that series' rows, its interval, and the rows.
-type Combined<'a> = (&'a Vec<(u64, f64)>, Vec<(u64, u64)>, u64, Vec<u64>);
+/// runs of that series' rows, its interval, the rows, and whether its last
+/// run holds every time past its last row (a `rate`, `irate` or `increase`
+/// of a series with no row after the range's end, which the member alone
+/// holds past that row for the series' spacing).
+type Combined<'a> = (&'a Vec<(u64, f64)>, Vec<(u64, u64)>, u64, Vec<u64>, bool);
 
 /// The oracle's answer for `q` over `srcs` in `w`, on the per-series path
 /// when `ps`; `union` supplies the sources' uuids, catalog indices and
@@ -472,36 +488,43 @@ fn reference_within(
                 m.points.get(&l).map(|p| {
                     let (lo, hi) = read_span(q, w, m.iv);
                     let rows = bounded(&m.rows[cpu], lo, hi, m.iv, reach);
-                    (p, runs(&rows), m.iv, rows)
+                    let held = q.holds_past() && !m.rows[cpu].iter().any(|&r| r > hi);
+                    (p, runs(&rows), m.iv, rows, held)
                 })
             })
             .collect();
         let times: BTreeSet<u64> = ms
             .iter()
-            .flat_map(|(p, _, _, _)| p.iter().map(|x| x.0))
+            .flat_map(|(p, _, _, _, _)| p.iter().map(|x| x.0))
             .collect();
         let mut pts = vec![];
         for t in times {
             let te = t;
             let at = |p: &Vec<(u64, f64)>| p.iter().find(|x| x.0 == t).map(|x| x.1);
-            let run = |rs: &[(u64, u64)], iv: u64| {
-                rs.iter().find(|r| r.0 <= te && te <= r.1 + iv).copied()
+            let run = |rs: &[(u64, u64)], iv: u64, held: bool| {
+                let last = rs.len().checked_sub(1);
+                rs.iter()
+                    .enumerate()
+                    .find(|&(i, r)| r.0 <= te && (te <= r.1 + iv || (held && Some(i) == last)))
+                    .map(|(_, r)| *r)
             };
             let win = |iv: u64| match q.range {
                 Some(r) if !q.irate => r,
                 Some(_) => step_ns,
                 None => step_ns.max(iv),
             };
-            let covers = |(p, rs, iv, _): &&Combined<'_>| {
+            let covers = |(p, rs, iv, _, held): &&Combined<'_>| {
                 at(p).is_some()
-                    && run(rs, *iv)
+                    && run(rs, *iv, *held)
                         .is_some_and(|r| te.checked_sub(win(*iv)).is_some_and(|s| s >= r.0))
             };
-            let holds = |(p, rs, iv, _): &&Combined<'_>| at(p).is_some() && run(rs, *iv).is_some();
+            let holds = |(p, rs, iv, _, held): &&Combined<'_>| {
+                at(p).is_some() && run(rs, *iv, *held).is_some()
+            };
             let latest = |rows: &[u64]| rows.iter().copied().filter(|&r| r <= te).max();
             let newer = |i: usize| -> usize {
                 let m = &ms[i];
-                let Some(last) = run(&m.1, m.2).map(|r| r.1).filter(|&last| last < te) else {
+                let Some(last) = run(&m.1, m.2, m.4).map(|r| r.1).filter(|&last| last < te) else {
                     return i;
                 };
                 let mut best = (i, (last, false));
@@ -514,7 +537,7 @@ fn reference_within(
                     let Some(row) = latest(&o.3).filter(|_| answers) else {
                         continue;
                     };
-                    let key = (row, run(&o.1, o.2).is_some_and(|r| r.1 > te));
+                    let key = (row, run(&o.1, o.2, o.4).is_some_and(|r| r.1 > te));
                     if key > best.1 {
                         best = (j, key);
                     }
