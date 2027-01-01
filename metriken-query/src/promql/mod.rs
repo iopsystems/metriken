@@ -1290,9 +1290,8 @@ pub(crate) fn extract_filter_labels(matchers: &[Matcher]) -> Labels {
 }
 
 /// An error when `selection` selects a series of metric `name` that more than
-/// one column of one kind holds within one table of `source`, that one
-/// snapshot gave a live store twice, or that a recording's added labels gave
-/// two series of one kind (`metriken_storage::labeled`)
+/// one column of one kind holds within one table of `source`, or that one
+/// snapshot gave a live store twice
 /// ([`DataSource::duplicated_series`]): a read would join their samples
 /// into one series, which no rate, gauge or histogram read gives a correct
 /// answer for. It names the metric and the series' label set.
@@ -1311,10 +1310,8 @@ pub(crate) fn refuse_duplicated(
     Err(joined_series(
         name,
         labels.iter(),
-        "is two or more stored series with one label set (columns of one table, values of \
-         one snapshot, or series that a recording's added labels, moving a series' own value \
-         to exported_<key>, gave one label set), and reading them as one series interleaves \
-         their samples",
+        "is two or more stored series with one label set (columns of one table, or values \
+         of one snapshot), and reading them as one series interleaves their samples",
     ))
 }
 

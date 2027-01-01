@@ -16,18 +16,19 @@
 //! matches the added value, and one naming `exported_<key>` matches the
 //! series' own.
 //!
-//! A series that carries `exported_<key>` but not `<key>` keeps it, so it
-//! gets the labels of one that carried `<key>` with that value and is
-//! otherwise equal: with `host="H"` added, `c{host="a"}` and
-//! `c{exported_host="a"}` both become `c{host="H", exported_host="a"}`.
-//! Moving either would change what a filter on `exported_<key>` finds, or
-//! the labels of series that do not collide. So the two are not kept apart:
-//! [`LabeledSource`], and [`MultiParquetSource`](parquet::MultiParquetSource)
-//! for a file's labels, report their label set as
-//! [`duplicated_series`](DataSource::duplicated_series) ([`collisions`]), as
-//! they do two columns of one label set in one table, and metriken-query
-//! refuses a selector that matches it. The same holds for any two series of one kind
-//! that the relabelling gives one label set, under either [`Precedence`].
+//! Two series can still get one label set. With `host="H"` added,
+//! `c{host="a"}` keeps its value under `exported_host`, and
+//! `c{exported_host="a"}` keeps its own, so both are
+//! `c{host="H", exported_host="a"}`; under [`Precedence::Series`], so are
+//! `c{}`, which is given the recording's `host`, and `c{host="H"}`, which
+//! keeps its own. Their labels are left so: another prefix would change
+//! what a filter on `exported_<key>` finds, or depend on which other series
+//! a read matched. A counter stream tells them apart by its
+//! [`source`](CounterStream::source), which records which added keys each
+//! series carried, so metriken-query reads each `rate`, `irate` and
+//! `increase` from its own rows. A query whose result holds both gets two
+//! series of one label set (`ParquetBuilder::bytes_labeled`), or an error
+//! that asks to aggregate them (an archive); an aggregate counts both.
 //!
 //! Under [`Precedence::Series`] a series keeps its own value of a key it
 //! carries, and the recording's value of that key is not added: a template
@@ -43,7 +44,7 @@ use std::sync::Arc;
 use crate::histogram_stream::HistogramStream;
 use crate::labels::Labels;
 use crate::source::{ColumnPosition, CounterColumnRef, DataSource};
-use crate::types::{ColumnChunk, CounterStream, Counters, Gauges};
+use crate::types::{child_id, ColumnChunk, CounterStream, Counters, Gauges};
 use crate::{parquet, scan};
 
 /// The prefix a series' own value of an added key moves under.
@@ -71,68 +72,62 @@ pub enum Precedence {
 
 /// `labels` with `extra` added under `precedence`.
 pub fn add_labels_with(labels: &mut Labels, extra: &Labels, precedence: Precedence) {
-    match precedence {
-        Precedence::Recording => add_labels(labels, extra),
-        Precedence::Series => {
-            for (k, v) in &extra.inner {
-                labels.inner.entry(k.clone()).or_insert_with(|| v.clone());
-            }
-        }
+    add_labels_from(labels, extra, precedence, 0);
+}
+
+/// [`add_labels_with`], and `source` (a
+/// [`CounterStream::source`](crate::types::CounterStream::source)) with one
+/// bit appended per key of `extra`: whether the series carried that key
+/// when it was added. Two series that the relabelling gives one label set
+/// were changed differently (see the module docs), so they get different
+/// values; each series' value depends only on its own labels. Wrapping, as
+/// [`child_id`](crate::types::child_id) is.
+pub(crate) fn add_labels_from(
+    labels: &mut Labels,
+    extra: &Labels,
+    precedence: Precedence,
+    source: u64,
+) -> u64 {
+    let mut id = source;
+    for (k, v) in &extra.inner {
+        let carried = match precedence {
+            Precedence::Recording => move_own(labels, k, v),
+            Precedence::Series => match labels.inner.entry(k.clone()) {
+                std::collections::btree_map::Entry::Occupied(_) => true,
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    e.insert(v.clone());
+                    false
+                }
+            },
+        };
+        id = child_id(id, usize::from(carried), 2);
     }
+    id
 }
 
 /// `labels` with `extra` added: a key the series already carries keeps its
 /// own value under `exported_<key>` (see the module docs).
 pub fn add_labels(labels: &mut Labels, extra: &Labels) {
     for (k, v) in &extra.inner {
-        let Some(own) = labels.inner.insert(k.clone(), v.clone()) else {
-            continue;
-        };
-        // Move `own` to `exported_<k>`, and whatever was there one prefix
-        // further, as far as the chain goes.
-        let mut moving = own;
-        let mut key = format!("{EXPORTED_PREFIX}{k}");
-        while let Some(displaced) = labels.inner.insert(key.clone(), moving) {
-            moving = displaced;
-            key = format!("{EXPORTED_PREFIX}{key}");
-        }
+        move_own(labels, k, v);
     }
 }
 
-/// The label sets that two series of metric `name` of one kind in `source`,
-/// with different labels there, get from `relabel`: with [`add_labels`] of
-/// `host="H"`, `c{host="a"}` and `c{exported_host="a"}` (see the module
-/// docs). A source that adds labels reports these as
-/// [`duplicated_series`](DataSource::duplicated_series). Sorted and
-/// deduplicated.
-pub fn collisions(
-    source: &dyn DataSource,
-    name: &str,
-    relabel: impl Fn(&mut Labels),
-) -> Vec<BTreeMap<String, String>> {
-    let mut out = Vec::new();
-    for mut listing in [
-        source.counter_labels(name),
-        source.gauge_labels(name),
-        source.histogram_labels(name),
-        source.gauge_histogram_labels(name),
-    ] {
-        // A source may list one label set more than once (one per file
-        // that holds it); only distinct sets can collide.
-        listing.sort();
-        listing.dedup();
-        let mut seen = std::collections::HashSet::new();
-        for set in listing {
-            let mut labels = Labels { inner: set };
-            relabel(&mut labels);
-            if let Some(set) = seen.replace(labels.inner) {
-                out.push(set);
-            }
-        }
+/// `k` set to `v` on `labels`, a value it had moved to `exported_<k>`, and
+/// whether it had one.
+fn move_own(labels: &mut Labels, k: &str, v: &str) -> bool {
+    let Some(own) = labels.inner.insert(k.to_string(), v.to_string()) else {
+        return false;
+    };
+    // Move `own` to `exported_<k>`, and whatever was there one prefix
+    // further, as far as the chain goes.
+    let mut moving = own;
+    let mut key = format!("{EXPORTED_PREFIX}{k}");
+    while let Some(displaced) = labels.inner.insert(key.clone(), moving) {
+        moving = displaced;
+        key = format!("{EXPORTED_PREFIX}{key}");
     }
-    out.sort();
-    out.dedup();
-    out
+    true
 }
 
 /// [`add_labels`] on a plain map.
@@ -324,10 +319,20 @@ impl LabeledSource {
     }
 
     fn relabel(&self, labels: &mut Labels) {
-        add_labels_with(labels, &self.extra, self.precedence);
+        self.relabel_from(labels, 0);
+    }
+
+    /// [`Self::relabel`], and the series' `source` extended with how its
+    /// labels were changed ([`add_labels_from`]; under `Series`, one bit
+    /// more for whether it carried the mark's key). `source` as given when
+    /// this adds nothing.
+    fn relabel_from(&self, labels: &mut Labels, source: u64) -> u64 {
+        let mut id = add_labels_from(labels, &self.extra, self.precedence, source);
         if let (Some((k, v)), Precedence::Series) = (&self.mark, self.precedence) {
-            labels.inner.insert(k.clone(), v.clone());
+            let carried = labels.inner.insert(k.clone(), v.clone()).is_some();
+            id = child_id(id, usize::from(carried), 2);
         }
+        id
     }
 
     fn relabel_listing(
@@ -341,15 +346,6 @@ impl LabeledSource {
                 labels.inner
             })
             .collect()
-    }
-
-    /// [`collisions`] of `name` under this source's relabelling; empty when
-    /// this adds nothing.
-    fn collisions(&self, name: &str) -> Vec<BTreeMap<String, String>> {
-        if self.extra.inner.is_empty() && self.mark.is_none() {
-            return Vec::new();
-        }
-        collisions(self.inner.as_ref(), name, |labels| self.relabel(labels))
     }
 
     fn translate(&self, filter: &Labels) -> Option<Labels> {
@@ -455,7 +451,7 @@ impl DataSource for LabeledSource {
             .inner
             .counter_streams(name, &inner_filter, start_ns, end_ns)?;
         for s in &mut streams {
-            self.relabel(&mut s.labels);
+            s.source = self.relabel_from(&mut s.labels, s.source);
             if self.interval.is_some() {
                 s.interval = self.interval;
             }
@@ -480,7 +476,7 @@ impl DataSource for LabeledSource {
             self.inner
                 .resident_counter_streams(name, &inner_filter, start_ns, end_ns)?;
         for s in &mut streams {
-            self.relabel(&mut s.labels);
+            s.source = self.relabel_from(&mut s.labels, s.source);
             if self.interval.is_some() {
                 s.interval = self.interval;
             }
@@ -528,7 +524,7 @@ impl DataSource for LabeledSource {
             .inner
             .counter_scan(name, &inner_filter, start_ns, end_ns)?;
         for s in &mut scan.series {
-            self.relabel(&mut s.labels);
+            s.source = self.relabel_from(&mut s.labels, s.source);
             if self.interval.is_some() {
                 s.interval = self.interval;
             }
@@ -708,14 +704,8 @@ impl DataSource for LabeledSource {
         self.relabel_listing(self.inner.gauge_histogram_labels(name))
     }
 
-    /// The source's own, relabelled, and the label sets that two series of
-    /// `name` of one kind get from the relabelling ([`Self::collisions`]).
     fn duplicated_series(&self, name: &str) -> Vec<BTreeMap<String, String>> {
-        let mut sets = self.relabel_listing(self.inner.duplicated_series(name));
-        sets.extend(self.collisions(name));
-        sets.sort();
-        sets.dedup();
-        sets
+        self.relabel_listing(self.inner.duplicated_series(name))
     }
 
     fn metric_units(&self, name: &str) -> Vec<Option<String>> {
@@ -788,6 +778,81 @@ mod tests {
         }
     }
 
+    /// Two series that the relabelling gives one label set get different
+    /// `CounterStream::source`s, under either precedence, in every counter
+    /// read; each series' value is the same whichever others the read
+    /// matches, and a source that adds nothing leaves it as it was.
+    #[test]
+    fn series_made_one_label_set_get_their_own_source() {
+        let mut memory = crate::memory::Memory::new(1000);
+        for own in [
+            &[("host", "a")][..],
+            &[("exported_host", "a")][..],
+            &[("host", "H")][..],
+            &[][..],
+        ] {
+            memory.push_counter_series(
+                "c",
+                Counter {
+                    labels: labels(own),
+                    timestamps: vec![1_000_000_000],
+                    values: vec![1].into(),
+                    windows: None,
+                },
+            );
+        }
+        let memory: Arc<dyn DataSource> = Arc::new(memory);
+        let extra = labels(&[("host", "H")]);
+        type Read = fn(&LabeledSource, &Labels) -> Vec<(BTreeMap<String, String>, u64)>;
+        let reads: [Read; 2] = [
+            |s, f| {
+                s.counter_streams("c", f, 0, u64::MAX)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|s| (s.labels.inner, s.source))
+                    .collect()
+            },
+            |s, f| {
+                s.resident_counter_streams("c", f, 0, u64::MAX)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|s| (s.labels.inner, s.source))
+                    .collect()
+            },
+        ];
+        let sources = [
+            LabeledSource::new(memory.clone(), extra.clone()),
+            LabeledSource::new(memory.clone(), extra.clone()).with_precedence(Precedence::Series),
+        ];
+        for (source, pair) in sources.iter().zip([
+            labels(&[("exported_host", "a"), ("host", "H")]).inner,
+            labels(&[("host", "H")]).inner,
+        ]) {
+            for read in reads {
+                let all = read(source, &Labels::default());
+                assert_eq!(all.len(), 4);
+                let ids: Vec<u64> = all
+                    .iter()
+                    .filter(|(l, _)| *l == pair)
+                    .map(|(_, id)| *id)
+                    .collect();
+                assert_eq!(ids.len(), 2, "{all:?}");
+                assert_ne!(ids[0], ids[1]);
+                // Read alone, a series has the value it has beside the others.
+                for (set, id) in &all {
+                    let alone = read(source, &Labels { inner: set.clone() });
+                    assert!(alone.contains(&(set.clone(), *id)), "{alone:?}");
+                }
+            }
+        }
+        let none = LabeledSource::new(memory, Labels::default());
+        for read in reads {
+            assert!(read(&none, &Labels::default())
+                .iter()
+                .all(|(_, id)| *id == 0));
+        }
+    }
+
     #[test]
     fn a_clashing_key_keeps_the_series_value_under_exported() {
         let extra = labels(&[("host", "lb"), ("source", "svc")]);
@@ -822,57 +887,6 @@ mod tests {
                 ("source", "svc")
             ])
         );
-    }
-
-    /// Two series of one kind that the relabelling gives one label set are
-    /// reported as duplicated, under either precedence; series whose labels
-    /// stay apart, or of two kinds, are not.
-    #[test]
-    fn series_made_one_label_set_are_reported() {
-        let mut memory = crate::memory::Memory::new(1000);
-        for own in [
-            &[("host", "a")][..],
-            &[("exported_host", "a")][..],
-            &[("host", "H")][..],
-            &[][..],
-        ] {
-            memory.push_counter_series(
-                "c",
-                Counter {
-                    labels: labels(own),
-                    timestamps: vec![1_000_000_000],
-                    values: vec![1].into(),
-                    windows: None,
-                },
-            );
-        }
-        // A gauge with the labels of a counter is another series.
-        memory.push_gauge_series(
-            "c",
-            crate::types::Gauge {
-                labels: labels(&[("exported_host", "a"), ("host", "H")]),
-                timestamps: vec![1_000_000_000],
-                values: vec![1].into(),
-                windows: None,
-            },
-        );
-        let memory: Arc<dyn DataSource> = Arc::new(memory);
-        let extra = labels(&[("host", "H")]);
-        let set = |pairs: &[(&str, &str)]| labels(pairs).inner;
-
-        // `c{host="H"}` becomes `{host="H", exported_host="H"}`, apart from
-        // `c{}`; the other two collide.
-        let recording = LabeledSource::new(memory.clone(), extra.clone());
-        assert_eq!(
-            recording.duplicated_series("c"),
-            vec![set(&[("exported_host", "a"), ("host", "H")])]
-        );
-        // Under `Series`, `c{host="H"}` keeps its host and `c{}` gets it.
-        let series = LabeledSource::new(memory.clone(), extra).with_precedence(Precedence::Series);
-        assert_eq!(series.duplicated_series("c"), vec![set(&[("host", "H")])]);
-        // Adding nothing changes nothing.
-        let none = LabeledSource::new(memory, Labels::default());
-        assert!(none.duplicated_series("c").is_empty());
     }
 
     /// Marked, a series keeps its own value of a key the recording carries,
