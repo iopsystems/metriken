@@ -1906,6 +1906,16 @@ impl DataSource for GroupSource {
         self.finest_holding(|s| s.counter_names().iter().any(|n| n == name))
             .counter_streams(name, filter, start_ns, end_ns)
     }
+    fn resident_counter_streams(
+        &self,
+        name: &str,
+        filter: &Labels,
+        start_ns: u64,
+        end_ns: u64,
+    ) -> Option<Vec<CounterStream<'static>>> {
+        self.finest_holding(|s| s.counter_names().iter().any(|n| n == name))
+            .resident_counter_streams(name, filter, start_ns, end_ns)
+    }
     fn gauges(&self, name: &str, filter: &Labels, start_ns: u64, end_ns: u64) -> Option<Gauges> {
         self.finest_holding(|s| s.gauge_names().iter().any(|n| n == name))
             .gauges(name, filter, start_ns, end_ns)

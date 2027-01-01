@@ -75,6 +75,16 @@ impl DataSource for Listed {
     ) -> Option<Vec<CounterStream<'s>>> {
         self.inner.counter_streams(name, filter, start_ns, end_ns)
     }
+    fn resident_counter_streams(
+        &self,
+        name: &str,
+        filter: &Labels,
+        start_ns: u64,
+        end_ns: u64,
+    ) -> Option<Vec<CounterStream<'static>>> {
+        self.inner
+            .resident_counter_streams(name, filter, start_ns, end_ns)
+    }
     fn counter_column_refs(&self) -> Vec<metriken_storage::CounterColumnRef> {
         self.inner.counter_column_refs()
     }

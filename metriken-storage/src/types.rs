@@ -311,6 +311,18 @@ pub fn child_id(inner: u64, i: usize, n: usize) -> u64 {
     inner.wrapping_mul(n as u64).wrapping_add(i as u64)
 }
 
+/// Each series of `counters` as a stream ([`CounterStream::from`]), none
+/// for `None`: the
+/// [`resident_counter_streams`](crate::DataSource::resident_counter_streams)
+/// of a source whose streams leave `interval` and `source` unset.
+pub fn resident_streams(counters: Option<Counters>) -> Vec<CounterStream<'static>> {
+    counters
+        .into_iter()
+        .flat_map(|c| c.series)
+        .map(CounterStream::from)
+        .collect()
+}
+
 impl<'a> From<Counter> for CounterStream<'a> {
     fn from(c: Counter) -> Self {
         let windowed = c.windows.is_some();

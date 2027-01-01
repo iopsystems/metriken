@@ -406,6 +406,31 @@ impl DataSource for LabeledSource {
         (!streams.is_empty()).then_some(streams)
     }
 
+    /// The inner source's, relabelled and given this interval as
+    /// [`counter_streams`](DataSource::counter_streams) gives them.
+    fn resident_counter_streams(
+        &self,
+        name: &str,
+        filter: &Labels,
+        start_ns: u64,
+        end_ns: u64,
+    ) -> Option<Vec<CounterStream<'static>>> {
+        let Some(inner_filter) = self.translate(filter) else {
+            return Some(Vec::new());
+        };
+        let mut streams =
+            self.inner
+                .resident_counter_streams(name, &inner_filter, start_ns, end_ns)?;
+        for s in &mut streams {
+            self.relabel(&mut s.labels);
+            if self.interval.is_some() {
+                s.interval = self.interval;
+            }
+        }
+        streams.retain(|s| self.keeps(&s.labels, filter));
+        Some(streams)
+    }
+
     fn counter_column_refs(&self) -> Vec<CounterColumnRef> {
         let mut refs = self.inner.counter_column_refs();
         for r in &mut refs {

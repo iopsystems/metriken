@@ -182,6 +182,19 @@ impl DataSource for UnionSource {
         self.owners[i].counter_streams(name, filter, start_ns, end_ns)
     }
 
+    fn resident_counter_streams(
+        &self,
+        name: &str,
+        filter: &Labels,
+        start_ns: u64,
+        end_ns: u64,
+    ) -> Option<Vec<crate::CounterStream<'static>>> {
+        let Some(&i) = self.counter_index.get(name) else {
+            return Some(Vec::new());
+        };
+        self.owners[i].resident_counter_streams(name, filter, start_ns, end_ns)
+    }
+
     fn counter_scan(
         &self,
         name: &str,
