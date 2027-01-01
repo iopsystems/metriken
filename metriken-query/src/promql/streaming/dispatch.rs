@@ -334,31 +334,43 @@ fn rate_reach(ctx: &Ctx<'_>, name: &str) -> u64 {
 /// footer statistics say its column is null throughout; a source using the
 /// default `counter_streams` reads every row of the matched series in the
 /// window.
-fn next_samples(
+fn next_samples<'l>(
     source: &dyn DataSource,
     name: &str,
     filter: &crate::labels::Labels,
     (lo, hi): (u64, u64),
     after_ns: u64,
-    want: &std::collections::HashSet<&crate::labels::Labels>,
-) -> std::collections::HashMap<crate::labels::Labels, crate::types::CounterSample> {
-    let mut found = std::collections::HashMap::new();
+    series: impl ExactSizeIterator<Item = (u64, &'l crate::labels::Labels)>,
+) -> Vec<Option<crate::types::CounterSample>> {
+    let mut found: Vec<Option<crate::types::CounterSample>> = Vec::new();
+    found.resize_with(series.len(), || None);
     let Some((after, until)) = next_bounds(source, (lo, hi), after_ns) else {
         return found;
     };
+    // `None`: a source that gives two series one label set and one
+    // `CounterStream::source`, which cannot be told apart.
+    let mut want: std::collections::HashMap<(u64, &crate::labels::Labels), Option<usize>> =
+        std::collections::HashMap::with_capacity(series.len());
+    for (i, key) in series.enumerate() {
+        want.entry(key)
+            .and_modify(|at| *at = None)
+            .or_insert(Some(i));
+    }
+    let mut left = want.values().flatten().count();
     let mut from = after + 1;
     let mut width = ((source.counter_interval(name) * 1e9) as u64)
         .max(1)
         .saturating_mul(16);
-    while from <= until && found.len() < want.len() {
+    while from <= until && left > 0 {
         let to = after.saturating_add(width).min(until);
         if let Some(streams) = source.counter_streams(name, filter, from, to) {
             for mut stream in streams {
-                if !want.contains(&stream.labels) || found.contains_key(&stream.labels) {
+                let Some(&Some(i)) = want.get(&(stream.source, &stream.labels)) else {
                     continue;
-                }
-                if let Some(first) = stream.samples.next() {
-                    found.insert(stream.labels, first);
+                };
+                if found[i].is_none() {
+                    found[i] = stream.samples.next();
+                    left -= usize::from(found[i].is_some());
                 }
             }
         }
@@ -369,29 +381,6 @@ fn next_samples(
         width = width.saturating_mul(2);
     }
     found
-}
-
-/// The label sets of `series` that occur once, which is what
-/// [`next_samples`] is asked for. Its samples are keyed by labels, so of two
-/// series with one label set (two unlabelled files of a
-/// `MultiParquetSource`) the first listed would take whichever's sample came
-/// first, and a series that has ended would interpolate to the other's next
-/// sample. Such a series gets no next sample, as one with no row after the
-/// range's end does. Distinct label sets cost nothing more than the set.
-fn once<'l>(
-    series: impl Iterator<Item = &'l crate::labels::Labels>,
-) -> std::collections::HashSet<&'l crate::labels::Labels> {
-    let mut want = std::collections::HashSet::new();
-    let mut repeated = Vec::new();
-    for labels in series {
-        if !want.insert(labels) {
-            repeated.push(labels);
-        }
-    }
-    for labels in repeated {
-        want.remove(labels);
-    }
-    want
 }
 
 /// The bounds [`next_samples`] reads between: rows after the first and at
@@ -418,12 +407,11 @@ fn next_for_scan(
     if next_bounds(source, span, after_ns).is_none() {
         return vec![None; scan.series.len()];
     }
-    let want = once(scan.series.iter().map(|s| &s.labels));
-    let mut next = next_samples(source, name, filter, span, after_ns, &want);
-    scan.series
-        .iter()
-        .map(|s| {
-            next.remove(&s.labels).map(|x| crate::batch_rate::Sample {
+    let series = scan.series.iter().map(|s| (s.source, &s.labels));
+    next_samples(source, name, filter, span, after_ns, series)
+        .into_iter()
+        .map(|x| {
+            x.map(|x| crate::batch_rate::Sample {
                 ts: x.ts,
                 value: x.value,
                 window: x.window,
@@ -3706,10 +3694,10 @@ where
             // a raw read ends at the range's end.
             if ctx.rate_mode == RateMode::Grid {
                 let (from, span) = ctx.next_from();
-                let want = once(streams.iter().map(|s| &s.labels));
-                let mut next = next_samples(from, metric_name, filter, span, ctx.end_ns, &want);
-                for stream in &mut streams {
-                    if let Some(after) = next.remove(&stream.labels) {
+                let series = streams.iter().map(|s| (s.source, &s.labels));
+                let next = next_samples(from, metric_name, filter, span, ctx.end_ns, series);
+                for (stream, after) in streams.iter_mut().zip(next) {
+                    if let Some(after) = after {
                         let samples =
                             std::mem::replace(&mut stream.samples, Box::new(std::iter::empty()));
                         stream.samples = Box::new(samples.chain(std::iter::once(after)));
@@ -5727,43 +5715,39 @@ fn group_increase_rows(
         .saturating_sub(range_ns.saturating_add(reach.saturating_mul(2)))
         .max(m.lo);
     let to = end_ns.min(m.hi);
-    let mut series: Vec<(crate::labels::Labels, Vec<crate::types::CounterSample>)> = match (from
-        <= to)
-        .then(|| m.source.counter_streams(name, &selection.filter, from, to))
-        .flatten()
-    {
-        Some(streams) => streams
-            .into_iter()
-            .filter(|s| selection.selects(&s.labels))
-            .map(|s| {
-                let samples = s
-                    .samples
-                    .filter(|x| (m.lo..=m.hi).contains(&x.ts))
-                    .collect();
-                (s.labels, samples)
-            })
-            .collect(),
-        None => Vec::new(),
-    };
-    let labels: Vec<crate::labels::Labels> = series.iter().map(|(l, _)| l.clone()).collect();
-    let want = once(labels.iter());
-    let mut next = next_samples(
+    let mut series: Vec<(u64, crate::labels::Labels, Vec<crate::types::CounterSample>)> =
+        match (from <= to)
+            .then(|| m.source.counter_streams(name, &selection.filter, from, to))
+            .flatten()
+        {
+            Some(streams) => streams
+                .into_iter()
+                .filter(|s| selection.selects(&s.labels))
+                .map(|s| {
+                    let samples = s
+                        .samples
+                        .filter(|x| (m.lo..=m.hi).contains(&x.ts))
+                        .collect();
+                    (s.source, s.labels, samples)
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+    let next = next_samples(
         m.source.as_ref(),
         name,
         &selection.filter,
         (m.lo, m.hi),
         end_ns,
-        &want,
+        series.iter().map(|(source, l, _)| (*source, l)),
     );
-    for (labels, samples) in series.iter_mut() {
-        if let Some(s) = next.remove(labels) {
-            samples.push(s);
-        }
+    for ((_, _, samples), next) in series.iter_mut().zip(next) {
+        samples.extend(next);
     }
     super::group_increase::MemberRows {
         epoch: m.epoch.clone(),
         interval_ns,
-        series,
+        series: series.into_iter().map(|(_, l, s)| (l, s)).collect(),
     }
 }
 
@@ -5848,6 +5832,7 @@ mod interval_tests {
             windowed: false,
             float: false,
             interval: Some(interval),
+            source: 0,
             samples: Box::new(samples.into_iter()),
         }
     }

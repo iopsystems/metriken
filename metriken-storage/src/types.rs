@@ -286,7 +286,17 @@ pub struct CounterStream<'a> {
     /// The row spacing, in seconds, of the table it is read from, where a
     /// source knows it (`LabeledSource::with_interval`).
     pub interval: Option<f64>,
+    /// Which of a composed source's children it is read from ([`child_id`]),
+    /// the same in every read of that source; 0 from a source of its own.
+    pub source: u64,
     pub samples: Box<dyn Iterator<Item = CounterSample> + 'a>,
+}
+
+/// The [`CounterStream::source`] of a series that child `i` of `n` gives as
+/// `inner`: different for every child, and for every series a nested
+/// composition tells apart.
+pub fn child_id(inner: u64, i: usize, n: usize) -> u64 {
+    inner.wrapping_mul(n as u64).wrapping_add(i as u64)
 }
 
 impl<'a> From<Counter> for CounterStream<'a> {
@@ -313,6 +323,7 @@ impl<'a> From<Counter> for CounterStream<'a> {
             windowed,
             float,
             interval: None,
+            source: 0,
             samples: Box::new(samples),
         }
     }

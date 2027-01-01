@@ -910,6 +910,7 @@ mod tests {
                     labels,
                     windowed: false,
                     interval: None,
+                    source: 0,
                 })
                 .collect();
             Some(CounterScan::new(series, Box::new(NoChunks)))
