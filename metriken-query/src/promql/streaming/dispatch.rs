@@ -318,17 +318,25 @@ fn rate_reach(ctx: &Ctx<'_>, name: &str) -> u64 {
     crate::batch_rate::interval_reach(ctx.source.counter_interval(name))
 }
 
-/// The first sample after `after_ns` of each series of counter `name` in
-/// `want`, read from `source` within `span` (inclusive), by labels: what a
-/// grid `rate`/`irate` point between a series' last row at or before a
-/// range's end and that end interpolates to, so that the point has the
+/// The first sample after `after_ns` of each of `series` of counter `name`,
+/// in its order, read from `source` within `span` (inclusive): what a grid
+/// `rate`/`irate`/`increase` point between a series' last row at or before
+/// a range's end and that end interpolates to, so that the point has the
 /// value it has in a longer range.
+///
+/// A series is named by its `CounterStream::source` and its labels, as the
+/// read that gave it named it: two series of one label set from two
+/// children of a composed source (two unlabelled files of a
+/// `MultiParquetSource`, two recordings of a `RecordingsSource`) each get
+/// their own child's sample, and neither gets a series' that the query's
+/// read did not give (one whose first row is after the range's end). Two of
+/// `series` that share both get none, as a series with no later row.
 ///
 /// The read is in windows ending 16, 32, 64, ... of the counter's interval
 /// after `after_ns`, or after the start of `span` when that is later, each
-/// starting after the last, until every series in `want` has a sample or a
+/// starting after the last, until each of `series` has a sample or a
 /// window reaches the span's end or the source's last row; a series with no row
-/// before then has none. A series in `want` with no row in that part of the
+/// before then has none. A series with no row in that part of the
 /// span makes the read go to that bound. A window pulls one sample from the
 /// stream of each series still without one. `SegmentedSource` opens a series'
 /// segments in a window in order until one yields a row, skipping those whose
@@ -404,7 +412,7 @@ fn next_for_scan(
     after_ns: u64,
 ) -> Vec<Option<crate::batch_rate::Sample>> {
     // Without this, a range that ends at the source's last row still hashes
-    // every series' labels twice to find nothing.
+    // every series' labels to find nothing.
     if next_bounds(source, span, after_ns).is_none() {
         return vec![None; scan.series.len()];
     }
@@ -5661,7 +5669,7 @@ where
             let (Some(&first), Some(&last)) = (times.first(), times.last()) else {
                 continue;
             };
-            let mut rows: Vec<super::group_increase::MemberRows> = ranked
+            let rows: Vec<super::group_increase::MemberRows> = ranked
                 .iter()
                 .map(|&(interval_ns, m)| {
                     let mut rows = group_increase_rows(
