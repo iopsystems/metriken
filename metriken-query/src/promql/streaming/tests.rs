@@ -526,3 +526,635 @@ fn raw_rate_of_a_slow_table_keeps_its_first_point() {
     let series = raw_points(&engine, "irate(slow[5m])", 1005.0, 1060.0);
     assert_eq!(series[0][0], (1010.0, 10.0), "{series:?}");
 }
+
+/// An instant query at a time, or a range query from, to and by.
+#[derive(Clone, Copy)]
+pub(crate) enum Ask {
+    At(f64),
+    Over(f64, f64, f64),
+}
+
+/// Where the rows of [`assert_queries_ending_past_the_last_nanosecond_return`]
+/// start, in seconds.
+pub(crate) const ROWS_FROM: f64 = 1.7e9;
+
+/// Times are nanoseconds in a `u64`, which ends at about 1.8446744074e10 s.
+/// A query that ends past that (at 1e12 s, a time in milliseconds passed as
+/// seconds) has its end saturated to the last nanosecond, and a step cursor
+/// that saturated there too never passed the end. `run` runs a query of
+/// gauge `g` and counter `c`, each a minute of rows from 1.7e9 s (inside a
+/// 580-year window that ends at the last nanosecond, so an instant query
+/// reads them); this asserts each query returns, at and past the last
+/// nanosecond. A refusal (a subquery of too many points) is a return; a
+/// panic is not.
+///
+/// Every query runs on its own thread, and this waits a bounded time for
+/// all of them, so a query that never returns fails the test rather than
+/// hanging the run.
+pub(crate) fn assert_queries_ending_past_the_last_nanosecond_return(
+    run: impl Fn(&'static str, Ask) + Send + Sync + 'static,
+) {
+    let run = Arc::new(run);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut pending = std::collections::BTreeSet::new();
+    for q in [
+        "g",
+        "sum(g)",
+        "max_over_time(g[580y])",
+        "deriv(g[580y])",
+        "deriv(g[1m])",
+        "idelta(g[580y])",
+        "predict_linear(g[580y], 60)",
+        "rate(c[1m])",
+        "rate(c[580y])",
+        "max_over_time(rate(c[1m])[1m:5s])",
+        "max_over_time(rate(c[1m])[580y:580y])",
+        "rate(c[1m:5s])",
+        "irate(c[580y:580y])",
+        "deriv(g[1m:5s])",
+    ] {
+        for at in [1e12, 1.8446744074e10, 1.85e10] {
+            for ask in [
+                Ask::At(at),
+                Ask::Over(at - 600.0, at, 60.0),
+                Ask::Over(ROWS_FROM, at, (at - ROWS_FROM) / 100.0),
+            ] {
+                let what = match ask {
+                    Ask::At(at) => format!("{q} at {at}"),
+                    Ask::Over(start, end, step) => format!("{q} over {start}..{end} by {step}"),
+                };
+                pending.insert(what.clone());
+                let (run, tx) = (run.clone(), tx.clone());
+                std::thread::spawn(move || {
+                    let returned =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(q, ask)));
+                    let _ = tx.send((what, returned.is_ok()));
+                });
+            }
+        }
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut failed = Vec::new();
+    while !pending.is_empty() {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let Ok((what, returned)) = rx.recv_timeout(left) else {
+            break;
+        };
+        pending.remove(&what);
+        if !returned {
+            failed.push(format!("{what}: panicked"));
+        }
+    }
+    failed.extend(
+        pending
+            .into_iter()
+            .map(|what| format!("{what}: did not return")),
+    );
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+#[test]
+fn a_query_ending_past_the_last_nanosecond_returns() {
+    let mut source = Memory::new(1000);
+    gauge_rows(&mut source, "g", &[], ROWS_FROM, 1.0, 60, 10);
+    let timestamps: Vec<u64> = (0..60u64)
+        .map(|k| (ROWS_FROM as u64 + k) * 1_000_000_000)
+        .collect();
+    source.add_counter(
+        "c",
+        Counter {
+            labels: Labels::default(),
+            values: (0..60u64).map(|k| k * 10).collect(),
+            timestamps,
+            windows: None,
+        },
+    );
+    let engine = QueryEngine::new(Arc::new(source));
+    assert_queries_ending_past_the_last_nanosecond_return(move |q, ask| {
+        let _ = match ask {
+            Ask::At(at) => engine.query(q, Some(at)),
+            Ask::Over(start, end, step) => engine.query_range(q, start, end, step),
+        };
+    });
+}
+
+/// A parquet file of gauge `g`, `n` rows a second from `from` s, the k-th
+/// row `3k`.
+fn gauge_parquet(from: u64, n: u64) -> Vec<u8> {
+    use std::collections::HashMap;
+
+    use arrow::array::{ArrayRef, Int64Array, UInt64Array};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
+    use parquet::arrow::ArrowWriter;
+
+    let g = Field::new("g", DataType::Int64, true).with_metadata(HashMap::from([
+        ("metric".to_string(), "g".to_string()),
+        ("metric_type".to_string(), "gauge".to_string()),
+    ]));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("timestamp", DataType::UInt64, false),
+        g,
+    ]));
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(UInt64Array::from(
+            (0..n)
+                .map(|k| (from + k) * 1_000_000_000)
+                .collect::<Vec<_>>(),
+        )),
+        Arc::new(Int64Array::from(
+            (0..n as i64).map(|k| 3 * k).collect::<Vec<_>>(),
+        )),
+    ];
+    let mut buf = Vec::new();
+    let mut w = ArrowWriter::try_new(&mut buf, schema.clone(), None).unwrap();
+    w.write(&RecordBatch::try_new(schema, columns).unwrap())
+        .unwrap();
+    w.close().unwrap();
+    buf
+}
+
+fn instant_value(bytes: Vec<u8>, q: &str, at: f64) -> f64 {
+    let reader = crate::ParquetBuilder::new().bytes(bytes).build().unwrap();
+    match reader.query(q, Some(at)).unwrap() {
+        QueryResult::Vector { result, .. } => {
+            assert_eq!(result.len(), 1, "{q} at {at}: {result:?}");
+            result[0].value.1
+        }
+        other => panic!("{q} at {at}: {other:?}"),
+    }
+}
+
+/// `deriv` over a window whose samples are more than 2^63 ns before the
+/// evaluation time gives the value it gave before (each `x` is 2^64 ns too
+/// large, by the same amount, so the slope stays near 3), not the one an
+/// unsigned difference gives (about 0.012).
+#[test]
+fn deriv_over_more_than_292_years_keeps_its_value() {
+    let bytes = gauge_parquet(30_000_000, 60);
+    let slope = instant_value(bytes.clone(), "deriv(g[584y])", 1.8446744073e10);
+    assert_eq!(slope, 2.9841354729994287);
+    assert_eq!(instant_value(bytes, "deriv(g[1m])", 30_000_059.0), 3.0);
+}
+
+/// `predict_linear` at a time past 2^63 ns (about 9.2233720369e9 s), over
+/// samples from before it, gives a value rather than panicking on a signed
+/// subtraction that overflows (a debug build); the window need not reach
+/// back 292 years. Where every sample is more than 2^63 ns back, the value is
+/// the one it gave before.
+#[test]
+fn predict_linear_at_a_time_past_2_63_ns_returns() {
+    // Rows 7.6e9 s (241 years) before a time past 2^63 ns: the signed
+    // subtraction overflowed.
+    let v = instant_value(
+        gauge_parquet(1_700_000_000, 60),
+        "predict_linear(g[580y], 60)",
+        9.3e9,
+    );
+    assert!(!v.is_nan(), "{v}");
+    // Rows 9.27e9 s before the time, past 2^63 ns: the value before.
+    let v = instant_value(
+        gauge_parquet(30_000_000, 60),
+        "predict_linear(g[580y], 60)",
+        9.3e9,
+    );
+    assert_eq!(v, -147642653.02044517);
+}
+
+/// A range of 585 years or more, which does not fit in a `u64` of
+/// nanoseconds, reaches back past time 0 as a shorter one that does is, and
+/// does not wrap to about 21 days; nor does a subquery's step.
+#[test]
+fn a_range_or_step_of_585_years_or_more_does_not_wrap() {
+    let bytes = gauge_parquet(1_000_000_000, 60);
+    let at = 1.8e10;
+    for q in [
+        "max_over_time(g[570y])",
+        "max_over_time(g[585y])",
+        "max_over_time(g[600y])",
+        "max_over_time(g[585y:1y])",
+    ] {
+        assert_eq!(instant_value(bytes.clone(), q, at), 177.0, "{q}");
+    }
+    assert_eq!(
+        instant_value(bytes.clone(), "count_over_time(g[585y])", at),
+        60.0
+    );
+    // A step of 585 years puts the subquery's only time at or before `at`
+    // at 0, outside a 570-year window; wrapped, its times were 21 days
+    // apart and one held the rows' last value.
+    let reader = crate::ParquetBuilder::new().bytes(bytes).build().unwrap();
+    match reader
+        .query("max_over_time(g[570y:585y])", Some(at))
+        .unwrap()
+    {
+        QueryResult::Vector { result, .. } => assert!(result.is_empty(), "{result:?}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// An offset that moves a range's start past the last nanosecond, and its
+/// end not, is a range that starts after it ends: nothing is read, where the
+/// start was taken as time 0 and every step from there evaluated. The
+/// engine gives such a range an empty result before evaluation, so this
+/// evaluates past it.
+#[test]
+fn an_offset_moving_the_start_past_the_last_nanosecond_reads_nothing() {
+    let mut source = Memory::new(1000);
+    gauge_rows(&mut source, "g", &[], ROWS_FROM, 1.0, 60, 10);
+    let mut expr = promql_parser::parser::parse("deriv(g[580y] offset -1y)").unwrap();
+    crate::promql::name_selectors(&mut expr);
+    let result = super::dispatch::try_streaming(
+        &source,
+        None,
+        &expr,
+        1e12,
+        1.7e9,
+        1e6,
+        &crate::QueryOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(count_points(&result), 0, "{result:?}");
+}
+
+/// A source of gauge `g` (the k-th row `3k`) and counter `c` (the k-th row
+/// `10k²`, so a rate over part of its rows is not a rate over all of them),
+/// `n` rows `every` seconds apart from `from` s.
+fn gauge_and_counter(from: u64, every: u64, n: u64) -> QueryEngine {
+    let timestamps: Vec<u64> = (0..n).map(|k| (from + k * every) * 1_000_000_000).collect();
+    let mut source = Memory::new(every * 1000);
+    source.add_gauge(
+        "g",
+        Gauge {
+            labels: Labels::default(),
+            values: (0..n as i64).map(|k| 3 * k).collect::<Vec<_>>().into(),
+            timestamps: timestamps.clone(),
+            windows: None,
+        },
+    );
+    source.add_counter(
+        "c",
+        Counter {
+            labels: Labels::default(),
+            values: (0..n).map(|k| 10 * k * k).collect(),
+            timestamps,
+            windows: None,
+        },
+    );
+    QueryEngine::new(Arc::new(source))
+}
+
+/// An instant query's one value, or `None` for an empty vector.
+fn instant(engine: &QueryEngine, q: &str, at: f64) -> Option<f64> {
+    match engine.query(q, Some(at)).unwrap() {
+        QueryResult::Vector { result, .. } => {
+            assert!(result.len() <= 1, "{q} at {at}: {result:?}");
+            result.first().map(|s| s.value.1)
+        }
+        other => panic!("{q} at {at}: {other:?}"),
+    }
+}
+
+/// Each function reads a range of 585 years, which does not fit in a `u64`
+/// of nanoseconds, as one of 570 years: both reach back past time 0. Wrapped,
+/// 585 years is about 21 days, which holds none of these rows (`g`) or only
+/// the last 21 days of them (`c`), so each group of call sites that converts
+/// a range (the gauge functions, `absent_over_time`, the counter functions
+/// and the subqueries of each kind) is read here.
+#[test]
+fn every_function_over_585_years_reads_back_past_time_0() {
+    let bytes = gauge_parquet(1_000_000_000, 60);
+    let at = 1.8e10;
+    for f in ["delta", "deriv", "changes", "idelta", "resets"] {
+        let q = |r: &str| format!("{f}(g[{r}])");
+        assert_eq!(
+            instant_value(bytes.clone(), &q("585y"), at),
+            instant_value(bytes.clone(), &q("570y"), at),
+            "{f}"
+        );
+    }
+    assert_eq!(
+        instant_value(bytes.clone(), "predict_linear(g[585y], 60)", at),
+        instant_value(bytes.clone(), "predict_linear(g[570y], 60)", at),
+    );
+    let reader = crate::ParquetBuilder::new().bytes(bytes).build().unwrap();
+    match reader.query("absent_over_time(g[585y])", Some(at)).unwrap() {
+        QueryResult::Vector { result, .. } => assert!(result.is_empty(), "{result:?}"),
+        other => panic!("{other:?}"),
+    }
+
+    // A row a day for 60 days, read at the last one.
+    let day = 86_400;
+    let engine = gauge_and_counter(1_000_000_000, day, 60);
+    let at = (1_000_000_000 + 59 * day) as f64;
+    for (long, short) in [
+        ("rate(c[585y])", "rate(c[570y])"),
+        ("increase(c[585y])", "increase(c[570y])"),
+        ("rate(c[585y:10d])", "rate(c[570y:10d])"),
+        ("increase(c[585y:10d])", "increase(c[570y:10d])"),
+        ("deriv(g[585y:10d])", "deriv(g[570y:10d])"),
+        ("max_over_time(g[585y:10d])", "max_over_time(g[570y:10d])"),
+    ] {
+        let want = instant(&engine, short, at);
+        assert!(want.is_some(), "{short}");
+        assert_eq!(instant(&engine, long, at), want, "{long}");
+    }
+}
+
+/// A subquery of 585 years with the query's step of 1 ns has more points
+/// per series than the cap, and is refused. The cap counted at least
+/// `range / step + 1` points, which overflowed for a range saturated to the
+/// last nanosecond: a panic in a debug build, and in a release build no
+/// cap, so the query held memory without bound.
+#[test]
+fn a_subquery_of_585_years_at_a_step_of_1_ns_is_refused() {
+    let engine = gauge_and_counter(1_700_000_000, 1, 60);
+    for q in [
+        "rate(c[585y:])",
+        "increase(c[585y:])",
+        "irate(c[585y:])",
+        "deriv(g[585y:])",
+        "max_over_time(g[585y:])",
+    ] {
+        for (start, end) in [(1_700_000_000.0, 1_700_000_000.000_001), (0.0, 0.0)] {
+            let r = engine.query_range(q, start, end, 1e-9);
+            // `max_over_time`'s subquery at 0..0 has one point, before the
+            // first time it reads.
+            let empty = q.starts_with("max_over_time") && start == 0.0;
+            assert!(
+                match r {
+                    Err(crate::QueryError::Unsupported(_)) => !empty,
+                    Ok(QueryResult::Matrix { ref result, .. }) => empty && result.is_empty(),
+                    _ => false,
+                },
+                "{q} over {start}..{end}: {r:?}"
+            );
+        }
+    }
+}
+
+/// A parquet file of gauge `g` (the k-th row `3k`) and counter `c` (the
+/// k-th row `10k²`), a row every `every` s for `n` rows from row `first`
+/// after `from` s.
+#[cfg(feature = "archive")]
+fn rows_parquet(from: u64, every: u64, first: u64, n: u64) -> Vec<u8> {
+    use std::collections::HashMap;
+
+    use arrow::array::{ArrayRef, Int64Array, UInt64Array};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
+    use parquet::arrow::ArrowWriter;
+
+    let field = |name: &str, kind: &str, ty| {
+        Field::new(name, ty, true).with_metadata(HashMap::from([
+            ("metric".to_string(), name.to_string()),
+            ("metric_type".to_string(), kind.to_string()),
+        ]))
+    };
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("timestamp", DataType::UInt64, false),
+        field("g", "gauge", DataType::Int64),
+        field("c", "counter", DataType::UInt64),
+    ]));
+    let days = first..first + n;
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(UInt64Array::from(
+            days.clone()
+                .map(|k| (from + k * every) * 1_000_000_000)
+                .collect::<Vec<_>>(),
+        )),
+        Arc::new(Int64Array::from(
+            days.clone().map(|k| 3 * k as i64).collect::<Vec<_>>(),
+        )),
+        Arc::new(UInt64Array::from(
+            days.map(|k| 10 * k * k).collect::<Vec<_>>(),
+        )),
+    ];
+    let mut buf = Vec::new();
+    let mut w = ArrowWriter::try_new(&mut buf, schema.clone(), None).unwrap();
+    w.write(&RecordBatch::try_new(schema, columns).unwrap())
+        .unwrap();
+    w.close().unwrap();
+    buf
+}
+
+/// A range of 585 years reads as one of 570 years through a segmented
+/// reader's batched rate scan, an archive, and an archive's group of two
+/// recordings of one process (whose `increase` sums its members' parts of
+/// the window); and `absent_over_time` in raw mode, whose window is the
+/// range, finds the rows. Wrapped, 585 years is about 21 days, which holds
+/// the last 21 of these 60 daily rows.
+#[cfg(feature = "archive")]
+#[test]
+fn a_range_of_585_years_reads_back_past_time_0_from_every_source() {
+    use std::collections::BTreeMap;
+
+    use metriken_storage::{ArchiveReader, BufferPool, InMemorySource};
+
+    use crate::MetricsSource;
+
+    const FROM: u64 = 1_000_000_000;
+    const DAY: u64 = 86_400;
+    let recording = |every: u64, first: u64, n: u64| {
+        let labels = BTreeMap::from([("source".to_string(), "a".to_string())]);
+        let mut metadata = labels.clone();
+        metadata.insert("producer_epoch".to_string(), "e1".to_string());
+        InMemorySource {
+            name: "a".to_string(),
+            labels,
+            metadata,
+            complete: true,
+            tables: vec![("t".to_string(), vec![rows_parquet(FROM, every, first, n)])],
+        }
+    };
+    let segmented = crate::SegmentedParquetReader::open_bytes_with_pool(
+        vec![rows_parquet(FROM, DAY, 0, 60)],
+        BufferPool::new(16 << 20),
+    )
+    .unwrap();
+    let archive =
+        ArchiveReader::from_in_memory(vec![recording(DAY, 0, 60)], None, BufferPool::new(16 << 20))
+            .unwrap();
+    let group = ArchiveReader::from_in_memory(
+        vec![recording(DAY, 0, 40), recording(DAY, 30, 30)],
+        None,
+        BufferPool::new(16 << 20),
+    )
+    .unwrap();
+    let at = (FROM + 59 * DAY) as f64;
+    let points = |source: &dyn MetricsSource, q: &str, opts: &crate::QueryOptions| match source
+        .query_range_opts(q, at, at, 60.0, opts)
+    {
+        Ok(QueryResult::Matrix { result, .. }) => result
+            .into_iter()
+            .flat_map(|m| m.values)
+            .collect::<Vec<_>>(),
+        other => panic!("{q}: {other:?}"),
+    };
+    let grid = crate::QueryOptions::default();
+    let raw = crate::QueryOptions::with_rate_mode(crate::RateMode::Raw);
+    let sources: [(&str, &dyn MetricsSource); 3] = [
+        ("segmented", &segmented),
+        ("archive", &archive),
+        ("group", &group),
+    ];
+    for (name, source) in sources {
+        for f in ["rate", "increase"] {
+            for opts in [&grid, &raw] {
+                let want = points(source, &format!("{f}(c[570y])"), opts);
+                assert!(!want.is_empty(), "{name}: {f}");
+                let got = points(source, &format!("{f}(c[585y])"), opts);
+                assert_eq!(got, want, "{name}: {f}");
+            }
+        }
+        for opts in [&grid, &raw] {
+            let got = points(source, "absent_over_time(g[585y])", opts);
+            assert!(got.is_empty(), "{name}: {got:?}");
+        }
+    }
+
+    // A month past the last row, a raw window of 585 years still holds
+    // rows; wrapped to 21 days it held none, and the metric was absent.
+    let later = at + 30.0 * DAY as f64;
+    for (name, source) in sources {
+        let r = source.query_range_opts("absent_over_time(g[585y])", later, later, 60.0, &raw);
+        assert!(
+            matches!(&r, Ok(QueryResult::Matrix { result, .. }) if result.is_empty()),
+            "{name}: {r:?}"
+        );
+    }
+}
+
+/// A gauge histogram function walks its evaluation times without
+/// collecting them: over 0..1.7e9 s at a step of 1 ns, 1.7e18 times, the
+/// collection overflowed a `Vec`'s capacity and panicked, and a shorter
+/// range took 8 bytes a step. The walk also goes straight to a part's next
+/// row when no row is held, so this range, whose only rows are a minute
+/// from 1.7e9 s, evaluates the few times at its end. Each query runs on its
+/// own thread and this waits a bounded time for it.
+#[test]
+fn a_gauge_histogram_function_at_a_nanosecond_step_walks_its_times() {
+    use crate::types::{Histogram, HistogramSnapshot};
+
+    let mut source = Memory::new(1000);
+    let timestamps: Vec<u64> = (0..60u64)
+        .map(|k| (ROWS_FROM as u64 + k) * 1_000_000_000)
+        .collect();
+    source.push_gauge_histogram_series(
+        "gh",
+        Histogram {
+            labels: Labels::default(),
+            config: ::histogram::Config::new(4, 16).unwrap(),
+            snapshots: timestamps
+                .iter()
+                .map(|_| HistogramSnapshot {
+                    index: vec![1, 3],
+                    count: vec![5, 9],
+                })
+                .collect(),
+            timestamps,
+        },
+    );
+    let engine = Arc::new(QueryEngine::new(Arc::new(source)));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let queries = [
+        "histogram_count(gh)",
+        "histogram_sum(gh)",
+        "histogram_quantile(0.5, gh)",
+    ];
+    for q in queries {
+        // The first point is the one a range of one point at the rows'
+        // start has.
+        let want = match engine.query_range(q, ROWS_FROM, ROWS_FROM, 1.0) {
+            Ok(QueryResult::Matrix { result, .. }) => result[0].values[0],
+            other => panic!("{q}: {other:?}"),
+        };
+        let (engine, tx) = (engine.clone(), tx.clone());
+        std::thread::spawn(move || {
+            let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                engine.query_range(q, 0.0, ROWS_FROM, 1e-9)
+            }));
+            let _ = tx.send((q, want, got));
+        });
+    }
+    for _ in queries {
+        let (q, want, got) = rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("every query returns within a minute");
+        let Ok(Ok(QueryResult::Matrix { result, .. })) = got else {
+            panic!("{q}: {:?}", got.map(|r| r.map(|_| ())));
+        };
+        assert_eq!(result.len(), 1, "{q}: {result:?}");
+        let values = &result[0].values;
+        assert!(!values.is_empty(), "{q}: no point");
+        assert_eq!(values[0], want, "{q}");
+        assert!(
+            values.iter().all(|&(t, _)| t >= ROWS_FROM),
+            "{q}: {values:?}"
+        );
+    }
+}
+
+/// Over a group of two recordings of one process, 60 days of daily rows
+/// and the last 10 days hourly, a point reads its members' windows, so a
+/// range of 585 years reads as one of 570 years there too. No member covers
+/// the range, so the finest answers, the hourly one. A window wrapped to 21
+/// days is covered by the daily member, which then answered instead.
+#[cfg(feature = "archive")]
+#[test]
+fn a_range_of_585_years_reads_back_past_time_0_over_a_group_of_two_intervals() {
+    use std::collections::BTreeMap;
+
+    use metriken_storage::{ArchiveReader, BufferPool, InMemorySource};
+
+    use crate::MetricsSource;
+
+    const FROM: u64 = 1_000_000_000;
+    const DAY: u64 = 86_400;
+    const HOUR: u64 = 3_600;
+    let recording = |every: u64, first: u64, n: u64| {
+        let labels = BTreeMap::from([("source".to_string(), "a".to_string())]);
+        let mut metadata = labels.clone();
+        metadata.insert("producer_epoch".to_string(), "e1".to_string());
+        InMemorySource {
+            name: "a".to_string(),
+            labels,
+            metadata,
+            complete: true,
+            tables: vec![("t".to_string(), vec![rows_parquet(FROM, every, first, n)])],
+        }
+    };
+    let group = ArchiveReader::from_in_memory(
+        vec![recording(DAY, 0, 61), recording(HOUR, 50 * 24, 241)],
+        None,
+        BufferPool::new(16 << 20),
+    )
+    .unwrap();
+    let at = (FROM + 60 * DAY) as f64;
+    let points =
+        |q: &str, opts: &crate::QueryOptions| match group.query_range_opts(q, at, at, 60.0, opts) {
+            Ok(QueryResult::Matrix { result, .. }) => result
+                .into_iter()
+                .flat_map(|m| m.values)
+                .collect::<Vec<_>>(),
+            other => panic!("{q}: {other:?}"),
+        };
+    let grid = crate::QueryOptions::default();
+    let raw = crate::QueryOptions::with_rate_mode(crate::RateMode::Raw);
+    for f in [
+        "rate(c",
+        "increase(c",
+        "max_over_time(g",
+        "min_over_time(g",
+        "count_over_time(g",
+        "deriv(g",
+        "delta(g",
+    ] {
+        for opts in [&grid, &raw] {
+            let want = points(&format!("{f}[570y])"), opts);
+            assert!(!want.is_empty(), "{f}");
+            let got = points(&format!("{f}[585y])"), opts);
+            assert_eq!(got, want, "{f} {opts:?}");
+        }
+    }
+}

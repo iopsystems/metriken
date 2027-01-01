@@ -1397,6 +1397,17 @@ mod tests {
         series: &[(&[(&str, &str)], u64)],
         rows: u64,
     ) -> Vec<u8> {
+        typed_table_from(name, metric_type, series, rows, 0)
+    }
+
+    /// [`typed_table`] with its rows `from` seconds later.
+    fn typed_table_from(
+        name: &str,
+        metric_type: &str,
+        series: &[(&[(&str, &str)], u64)],
+        rows: u64,
+        from: u64,
+    ) -> Vec<u8> {
         use arrow::array::{ArrayRef, Int64Array, UInt64Array};
         use arrow::datatypes::{DataType, Field, Schema};
         use arrow::record_batch::RecordBatch;
@@ -1405,7 +1416,7 @@ mod tests {
 
         let mut fields = vec![Field::new("timestamp", DataType::UInt64, false)];
         let mut columns: Vec<ArrayRef> = vec![Arc::new(UInt64Array::from(
-            (1..=rows).map(|i| i * S).collect::<Vec<_>>(),
+            (1..=rows).map(|i| (from + i) * S).collect::<Vec<_>>(),
         ))];
         for (i, (labels, per_second)) in series.iter().enumerate() {
             let mut meta = HashMap::new();
@@ -1460,6 +1471,32 @@ mod tests {
 
     fn archive(recordings: Vec<InMemorySource>) -> ArchiveReader {
         ArchiveReader::from_in_memory(recordings, None, BufferPool::new(16 << 20)).unwrap()
+    }
+
+    /// A query of an archive that ends at or past the last nanosecond a
+    /// `u64` holds returns (see the assertion's own documentation).
+    #[test]
+    fn a_query_ending_past_the_last_nanosecond_returns() {
+        use crate::promql::streaming::tests::{
+            assert_queries_ending_past_the_last_nanosecond_return, Ask, ROWS_FROM,
+        };
+        let from = ROWS_FROM as u64;
+        let reader = archive(vec![recording(
+            &[("source", "a")],
+            vec![
+                (
+                    "c",
+                    typed_table_from("c", "counter", &[(&[], 10)], 60, from),
+                ),
+                ("g", typed_table_from("g", "gauge", &[(&[], 3)], 60, from)),
+            ],
+        )]);
+        assert_queries_ending_past_the_last_nanosecond_return(move |q, ask| {
+            let _ = match ask {
+                Ask::At(at) => reader.query(q, Some(at)),
+                Ask::Over(start, end, step) => reader.query_range(q, start, end, step),
+            };
+        });
     }
 
     #[test]

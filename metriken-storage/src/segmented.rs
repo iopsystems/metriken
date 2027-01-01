@@ -2314,11 +2314,14 @@ impl SegmentedScan<'_> {
                 return Err(ScanError);
             }
         };
-        let plan = &self.plans[&seg];
-        let mut read_cols: Vec<u32> = Vec::new();
+        // In column order: the rate path sums a grid point's members in the
+        // order it receives them, so the order must not change from one read
+        // to the next.
+        let mut read_cols: Vec<(u32, &ColPlan)> =
+            self.plans[&seg].iter().map(|(col, p)| (*col, p)).collect();
+        read_cols.sort_unstable_by_key(|(col, _)| *col);
         let mut cols: Vec<usize> = Vec::new();
-        for (col, p) in plan {
-            read_cols.push(*col);
+        for (col, p) in &read_cols {
             cols.push(*col as usize);
             cols.extend(p.begin.map(|c| c as usize));
             cols.extend(p.width.map(|c| c as usize));
@@ -2333,35 +2336,29 @@ impl SegmentedScan<'_> {
                 let occupant = columns.occupant.and_then(|c| columns.u64s(batch, c));
                 read_cols
                     .iter()
-                    .map(|col| {
-                        let p = &plan[col];
-                        match (p.wide, occupant) {
-                            (Some(s), _) if p.long.is_empty() => RowSeries::One(s as u32),
-                            (_, Some(occ)) => RowSeries::PerRow(
-                                (0..batch.num_rows())
-                                    .map(|r| {
-                                        (!arrow::array::Array::is_null(occ, r))
-                                            .then(|| p.long.get(&occ.value(r)))
-                                            .flatten()
-                                            .map_or(u32::MAX, |s| *s as u32)
-                                    })
-                                    .collect(),
-                            ),
-                            _ => RowSeries::PerRow(Vec::new()),
-                        }
+                    .map(|(_, p)| match (p.wide, occupant) {
+                        (Some(s), _) if p.long.is_empty() => RowSeries::One(s as u32),
+                        (_, Some(occ)) => RowSeries::PerRow(
+                            (0..batch.num_rows())
+                                .map(|r| {
+                                    (!arrow::array::Array::is_null(occ, r))
+                                        .then(|| p.long.get(&occ.value(r)))
+                                        .flatten()
+                                        .map_or(u32::MAX, |s| *s as u32)
+                                })
+                                .collect(),
+                        ),
+                        _ => RowSeries::PerRow(Vec::new()),
                     })
                     .collect()
             })
             .collect();
         let cols = read_cols
             .iter()
-            .map(|col| {
-                let p = &plan[col];
-                ScanColumn {
-                    values: *col as usize,
-                    begin: p.begin.map(|c| c as usize),
-                    width: p.width.map(|c| c as usize),
-                }
+            .map(|(col, p)| ScanColumn {
+                values: *col as usize,
+                begin: p.begin.map(|c| c as usize),
+                width: p.width.map(|c| c as usize),
             })
             .collect();
         Ok(Some(ScanSegment {
@@ -2805,5 +2802,74 @@ mod internal_tests {
         assert_eq!(listed, source.histogram_labels("latency"));
         assert_eq!(listed.len(), 2);
         assert!(listed.iter().all(|l| l.contains_key("__run__")));
+    }
+
+    /// A counter segment of `n` wide columns, one per value of label `id`,
+    /// in schema order, with `rows` rows a second apart.
+    fn segment_wide_counter(name: &str, n: usize, rows: u64) -> Vec<u8> {
+        let mut fields = vec![Field::new("timestamp", DataType::UInt64, false)];
+        for i in 0..n {
+            let mut meta = HashMap::new();
+            meta.insert("metric".to_string(), name.to_string());
+            meta.insert("metric_type".to_string(), "counter".to_string());
+            meta.insert("id".to_string(), i.to_string());
+            fields.push(
+                Field::new(format!("{name}__{i}"), DataType::UInt64, true).with_metadata(meta),
+            );
+        }
+        let schema = Arc::new(Schema::new(fields));
+        let kv = vec![KeyValue {
+            key: "sampling_interval_ms".to_string(),
+            value: Some("1000".to_string()),
+        }];
+        let props = WriterProperties::builder()
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_key_value_metadata(Some(kv))
+            .build();
+        let mut buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buf, schema.clone(), Some(props)).unwrap();
+        let ts: Vec<u64> = (1..=rows).map(|t| t * 1_000_000_000).collect();
+        let mut columns: Vec<ArrayRef> = vec![Arc::new(UInt64Array::from(ts)) as ArrayRef];
+        for i in 0..n as u64 {
+            let values: Vec<u64> = (1..=rows).map(|t| t * (i + 1)).collect();
+            columns.push(Arc::new(UInt64Array::from(values)) as ArrayRef);
+        }
+        let batch = RecordBatch::try_new(schema, columns).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        buf
+    }
+
+    /// The counter scan hands a segment's columns over in column order: the
+    /// batched rate path sums a grid point's members in the order it
+    /// receives them, so an order that changes from one read to the next
+    /// changes the last bits of a sum.
+    #[test]
+    fn the_counter_scan_reads_a_segments_columns_in_column_order() {
+        let segments = vec![
+            segment_wide_counter("c", 200, 4),
+            segment_wide_counter("c", 200, 4),
+        ];
+        let source = SegmentedSource::open_with_pool(
+            Arc::new(InMemorySegments::new(segments)),
+            BufferPool::new(1 << 26),
+        )
+        .unwrap();
+        let mut scan = source
+            .scan_counters("c", &Labels::default(), 0, u64::MAX)
+            .expect("c scans");
+        let mut read = 0;
+        while let Some(chunk) = scan.next_chunk(1).expect("no read error") {
+            for segment in &chunk.segments {
+                let values: Vec<usize> = segment.cols.iter().map(|c| c.values).collect();
+                assert_eq!(values.len(), 200, "every column is read");
+                assert!(
+                    values.is_sorted_by(|a, b| a < b),
+                    "columns in column order: {values:?}"
+                );
+                read += 1;
+            }
+        }
+        assert_eq!(read, 2);
     }
 }

@@ -27,9 +27,10 @@ use std::sync::Arc;
 use crate::display::BucketReducer;
 use crate::labels::Labels;
 use crate::promql::streaming::conflicts::{Conflicts, Reading, Row, SourceName};
+use crate::promql::streaming::per_source::EpochEdges;
 use crate::promql::streaming::{
-    derive_group_labels, scalar_point, AggOp, BinOp, GroupBy, LabeledPoints, Point, RateEdges,
-    SPACING_PROBE,
+    derive_group_labels, held_past, scalar_point, typical_spacing, AggOp, BinOp, GroupBy,
+    LabeledPoints, Point, RateEdges, SPACING_PROBE,
 };
 use crate::scan::LaterRows;
 use crate::types::CounterValue;
@@ -142,6 +143,9 @@ pub(crate) struct UnionMember {
     /// Its source as a conflict names it, and the source's first row; `None`
     /// for a series whose rows are not compared.
     pub source: Option<(SourceName, u64)>,
+    /// Where its member, one producer epoch of its source, meets the
+    /// source's other epochs ([`SeriesRate::within_epoch`]).
+    pub epoch: EpochEdges,
 }
 
 /// The window a point at `t` reads: `[t - range, t]` for `rate`, one step
@@ -664,6 +668,9 @@ pub(crate) struct SeriesRate {
     /// The series' first sample after the range's end, pushed once its scan
     /// has no more rows ([`take_next`](Self::take_next)).
     next: Option<Sample>,
+    /// Where the series' producer epoch meets its source's others
+    /// ([`within_epoch`](Self::within_epoch)).
+    epoch: EpochEdges,
 }
 
 /// An edge's interpolated cumulative and, when real reads describe it, its
@@ -693,12 +700,20 @@ impl SeriesRate {
             last_edge: None,
             ended_early: false,
             next: None,
+            epoch: EpochEdges::default(),
         }
     }
 
     /// With `next`, the series' first sample after the range's end.
     pub fn with_next(mut self, next: Option<Sample>) -> Self {
         self.next = next;
+        self
+    }
+
+    /// The series is one producer epoch's, meeting its source's others at
+    /// `epoch`, as for `CounterGridRate::within_epoch`.
+    pub fn within_epoch(mut self, epoch: EpochEdges) -> Self {
+        self.epoch = epoch;
         self
     }
 
@@ -774,18 +789,13 @@ impl SeriesRate {
 
     fn settle(&mut self, grid: &Grid, series: usize, sink: &mut dyn Sink) {
         self.settled = true;
-        let mut spacings: Vec<u64> = self
-            .probe
-            .windows(2)
-            .map(|w| w[1].ts - w[0].ts)
-            .take(SPACING_PROBE - 1)
-            .collect();
-        spacings.sort_unstable();
-        self.typical = spacings
-            .get(spacings.len() / 2)
-            .copied()
-            .unwrap_or(1)
-            .max(1);
+        self.typical = typical_spacing(
+            self.probe
+                .windows(2)
+                .map(|w| w[1].ts - w[0].ts)
+                .take(SPACING_PROBE - 1)
+                .collect(),
+        );
         if self.probe.len() < 2 || grid.step_ns == 0 {
             self.done = true;
             self.probe = Vec::new();
@@ -856,12 +866,19 @@ impl SeriesRate {
                 None => continue,
             };
             // Past the last sample, as `CounterGridRate` does: held when that
-            // sample is within the typical spacing of the range's end,
-            // nothing otherwise.
+            // sample is within the typical spacing of the range's end and the
+            // series' producer epoch is not followed by another, nothing
+            // otherwise.
             let (at, from) = match self.last_ts.filter(|last| exhausted && t > *last) {
                 None => (t, left),
                 Some(last)
-                    if self.pulled >= 2 && grid.end_ns.saturating_sub(last) <= self.typical =>
+                    if held_past(
+                        self.epoch.before_restart,
+                        self.pulled,
+                        last,
+                        grid.end_ns,
+                        self.typical,
+                    ) =>
                 {
                     (last, last.saturating_sub(t - left))
                 }
@@ -882,7 +899,12 @@ impl SeriesRate {
                     None => continue,
                 }
             } else {
-                from
+                crate::promql::streaming::epoch_start(
+                    self.epoch,
+                    self.first_ts,
+                    from,
+                    self.reach_ns,
+                )
             };
             self.trim(from);
             if let Some(mut p) = self.point(at, from).map(|p| match grid.increase {
@@ -1527,9 +1549,15 @@ pub(crate) fn grid_rates(
         .series
         .iter()
         .zip(next)
-        .map(|(s, next)| {
+        .enumerate()
+        .map(|(i, (s, next))| {
             let reach = s.interval.map_or(request.reach_ns, interval_reach);
-            SeriesRate::new(s.windowed, request.start_ns, reach).with_next(next)
+            let epoch = request
+                .union
+                .map_or_else(EpochEdges::default, |u| u.series[i].epoch);
+            SeriesRate::new(s.windowed, request.start_ns, reach)
+                .with_next(next)
+                .within_epoch(epoch)
         })
         .collect();
     let scanned: Vec<Labels> = std::mem::take(&mut scan.series)

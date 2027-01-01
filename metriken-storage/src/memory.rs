@@ -672,7 +672,8 @@ pub fn extract_name_labels(
 fn slice_range(timestamps: &[u64], start_ns: u64, end_ns: u64) -> std::ops::Range<usize> {
     let lo = timestamps.partition_point(|&ts| ts < start_ns);
     let hi = timestamps.partition_point(|&ts| ts <= end_ns);
-    lo..hi
+    // Empty, not reversed, when the start is after the end.
+    lo..hi.max(lo)
 }
 
 impl DataSource for Memory {
@@ -958,6 +959,28 @@ mod tests {
             }
         }
         m
+    }
+
+    /// A read whose start is after its end holds no row, and does not
+    /// panic: it slices each series from its start's row back to its end's.
+    #[test]
+    fn a_read_that_starts_after_it_ends_is_empty() {
+        let mut m = linked(1, 60);
+        let none = Labels::default();
+        let ts: Vec<u64> = (1..=60).collect();
+        m.push_gauge_series(
+            "g",
+            Gauge {
+                labels: none.clone(),
+                timestamps: ts.clone(),
+                values: ts.iter().map(|&t| t as i64).collect::<Vec<_>>().into(),
+                windows: None,
+            },
+        );
+        assert!(m.gauges("g", &none, 1, 60).is_some());
+        assert!(m.gauges("g", &none, 60, 1).is_none());
+        assert!(m.counters("h_overflow", &none, 60, 1).is_none());
+        assert!(m.histogram_stream("h", &none, 60, 1).is_none());
     }
 
     /// A read of `k` linked series visits each overflow counter series once,

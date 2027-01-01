@@ -316,7 +316,18 @@ pub use union::UnionMetricsSource;
 /// `t − r` and is shorter than `r`, and with no sample in `(t − r, t)` such
 /// a window gives no point. `irate(x[r])` ignores `r`: on the grid its
 /// window is one step, and in raw mode it is the gap to the previous
-/// sample. `increase(x[r])` is the increase across the same window as
+/// sample. On the grid, in a source's producer epoch that follows a
+/// restart, a window that starts before the series' first sample in the
+/// epoch starts at that sample, as a `rate`'s does, when that sample is no
+/// more than four of its interval after the epoch's start; so there an
+/// instant (whose step is the source's interval) has a point where a range
+/// over a shorter step has one. The epoch starts at its recorded `from_ts`,
+/// which the recorder and the msgpack converter write as the restarted
+/// process's first row, so in their archives how long the producer was down
+/// does not matter. For a series whose first sample comes later in the
+/// epoch, as at any series' first sample, whether the first step after that
+/// sample has a point depends on the step.
+/// `increase(x[r])` is the increase across the same window as
 /// `rate(x[r])`, interpolated at both ends: the rate times the window's
 /// length, which is `r` except where the window is shorter (the series
 /// starts inside it, or has a gap at its start). Unlike Prometheus, it does
@@ -335,13 +346,24 @@ pub use union::UnionMetricsSource;
 /// however far after it is: a point between a series' last sample in the
 /// range and the range's end has the value it has inside a longer range.
 /// When no sample follows the range's end (the recording ends, the series
-/// stops for good, or a scope's span or the source's producer epoch ends
-/// first), a point past the series' last sample is held
+/// stops for good, or a scope's span ends first), a point past the series'
+/// last sample is held
 /// only when that sample is within the series' typical spacing of the
-/// range's end: the rate over the same span, ending at that sample. A
+/// range's end: the rate (or the increase) over the same span, ending at
+/// that sample. An `increase` over a process group of several members is
+/// held when any member with no sample after the range's end would be
+/// held past its own last sample, even where another member reads on after
+/// a hole over the end, and is then the increase over the window ending at
+/// the latest sample any member has at or before the range's end; so where the members end at different times (a finer one
+/// after a coarser one), a held `increase` is not the held `rate`, which
+/// is the coarser member's, times the window's length. A
 /// series whose last sample is further from the end has no points past it,
 /// so there a point can differ between a range ending just after the last
-/// sample and a longer one.
+/// sample and a longer one. A series of a producer epoch that another of
+/// its source follows (the producer restarted) is not held past its last
+/// sample in the epoch, whatever the range's end: a range that ends after
+/// the restart reads that sample as the series' last in the epoch, and an
+/// instant or a range that ends before the restart gives what it gives.
 ///
 /// * [`Grid`](RateMode::Grid) (default): points at each grid tick
 ///   `t = floor(start/step)·step + k·step`. The grid phase is fixed to the
@@ -400,6 +422,11 @@ pub struct QueryOptions {
     /// When set, an `irate`'s window is the gap to the preceding timestamp,
     /// so the uniform grid is the case where those gaps are all equal; a
     /// `rate`'s window is its `[range]`.
+    ///
+    /// Give the timestamps in increasing order. Out of order, a gauge (`g`,
+    /// `sum(g)`), `time()` and `max_over_time` keep the order given; `rate`
+    /// gives no point at a timestamp before one given earlier; a gauge
+    /// histogram function sorts them and evaluates each once.
     pub eval_timestamps: Option<std::sync::Arc<[u64]>>,
     /// Compute `rate`/`irate`/`increase` from one sample stream per series rather than
     /// in one pass over a segmented reader's columns. For samples in
@@ -536,6 +563,13 @@ pub trait MetricsSource: Send + Sync {
     /// Execute a PromQL range query with explicit [`QueryOptions`] (e.g. a
     /// non-default [`RateMode`]). This is the method concrete sources implement;
     /// the non-`_opts` and display variants delegate to it.
+    ///
+    /// A range whose start is more than 1 µs after its end gives an empty
+    /// matrix, with the bounds taken as the times evaluated (one before 0
+    /// as 0, one past about 1.8446744074e10 s as that time); an archive
+    /// still reports what it checks before evaluating: a query that does
+    /// not parse or names no metric it holds, or a metric of different
+    /// kinds in the recordings it reads.
     fn query_range_opts(
         &self,
         expr: &str,

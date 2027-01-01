@@ -29,14 +29,105 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   comparisons, `and`, `on`, a function of a subquery of it other than
   `rate`, `irate` and `increase`, …) are refused, with an error that
   suggests `sum(rate(c[1m]))` instead.
-- **Fixed:** of two series with the same labels (two unlabelled files of a
-  `ParquetBuilder`, or two recordings of one label set), the one that has
-  ended no longer takes the other's next sample. In metriken-query 0.50.2
-  through 0.54.1, `rate`, `irate` and `increase` of it after its last row
-  (and `*_over_time` of those) were interpolated towards the other series'
-  values, by billions per second where the two counted from far apart,
-  depending on the order of the files. Series that share a label set now
-  get no sample after the range's end, as a series with no later row does.
+- **Fixed:** near a producer's restart, an instant `rate` or `irate` of a
+  selector could have a value for a series that a range query over the
+  same time had none for, so a sum such as `sum(rate(c[1m]))` there was
+  too high (about 1.8 times the range's value for two similar hosts, one
+  of them restarting). Before the restart, the series
+  was held past its last row up to the restart, as at the end of a
+  recording; it no longer is, in an instant or a range that ends before
+  the restart. After the restart, `irate`'s one-step window (an instant's
+  step is the source's interval) starts at the series' first row in the
+  new epoch when it would start before it, if that row is no more than
+  four of its interval after the epoch's start, which in a recorded
+  archive is the restarted process's first row, however long it was down.
+  This also gives a range `irate` a point in the first step after a
+  restart where it had none, so `sum(irate(c[1m]))` and a subquery of
+  `irate` can change there. In metriken-query 0.42.0 through 0.54.1.
+- **Fixed:** a query that ends at or past about 1.8446744074e10 s (the
+  year 2554, where nanoseconds in a `u64` end), such as one given a time
+  in milliseconds where seconds are expected, now returns. A range query
+  whose steps passed that time, and an instant query of a range function
+  whose window held rows (`idelta(g[580y])` at 1e12), ran without end. In
+  metriken-query 0.24.0 through 0.54.1 for a gauge (`g`, `sum(g)`),
+  `idelta`, `avg_over_time` and `deriv` (an instant `deriv` from 0.37.0);
+  in 0.51.0 through 0.54.1 for the other `*_over_time` functions but
+  `absent_over_time`, and for a `*_over_time` function of a subquery; in
+  0.54.0 and 0.54.1 for `absent_over_time`, `delta`, `changes`, `resets`
+  and `predict_linear`.
+- **Fixed:** `deriv` and `predict_linear` at a time past 9.2233720369e9 s,
+  over samples from before it, no longer panic in a debug build. A release
+  build gives the value it gave before.
+- **Fixed:** a grid `increase` over a process group of several members
+  (copies or dumps of a recording, or a source whose producer restarted)
+  is now held past the group's last row as `rate` over one source is:
+  while a member with no row after the range's end has its last row
+  within its typical spacing of that end, and no later producer epoch of
+  its source follows it (another member may read on after a hole over the
+  end), at the increase over the window ending at the group's last row
+  before the end. An instant
+  query just after a recording's last row lost such series, and a range
+  ending there had no points after the last row, so
+  `sum(increase(c[1m]))` there was too low or empty (for two hosts, one
+  of them restarted, it fell to the other host's increase). Results at
+  and before a group's last row are unchanged. In metriken-query 0.51.0
+  through 0.54.1.
+- **Fixed:** a range of 585 years or more, longer than nanoseconds in a
+  `u64` hold, wrapped to a much shorter one (585 years to 21 days):
+  `idelta(g[585y])` and `max_over_time(g[585y])` at 1.8e10 were empty
+  where `[570y]` had a value. Such a range now reaches back past time 0. A
+  subquery's range and step wrapped the same way: `max_over_time(g[585y:1y])`
+  was empty, and `max_over_time(g[570y:585y])` had a value where it has
+  none. In metriken-query 0.24.0 through 0.54.1 for a selector's range (in
+  0.24.0 as an error that the metric was not found; `max_over_time(g[585y])`
+  from 0.51.0, which first has it), and in 0.51.0 through 0.54.1 for a
+  subquery.
+- **Fixed:** a range query whose start is more than 1 µs after its end is
+  empty. The query is not evaluated, so a refusal (`c is a counter: ...`)
+  is no longer reported; an archive still reports what it checks before
+  evaluating: a query that does not parse or names no metric it holds, or
+  a metric of different kinds in the recordings it reads. Over a
+  `MemoryStore` such a
+  range of a gauge (`g`, `sum(g)`), or of a function whose range does not
+  reach back to the end (`rate(c[1s])`, `irate(c[5s])` or `deriv(g[5s])`
+  from 1700000050 to 1700000010), panicked, in metriken-query 0.26.0 (the
+  earliest run) through 0.54.1 (`max_over_time(g[5s])` from 0.51.0, which
+  first has it); a
+  gauge histogram function gave a point at the start, in 0.42.0 through
+  0.54.1; and a negative `offset` that moved the start past about
+  1.8446744074e10 s, as `deriv(g[580y] offset -1y)` from 1e12 to 1.7e9,
+  evaluated every step from time 0, in 0.54.0 and 0.54.1.
+- **Fixed:** a gauge histogram function at explicit evaluation timestamps
+  (`QueryOptions::with_eval_timestamps`) out of order panicked in a debug
+  build; a release build gave no value at a time before an earlier one.
+  The timestamps are now evaluated in order and once each. In
+  metriken-query 0.42.0 through 0.54.1 (a release build run at 0.54.1).
+- **Fixed:** `histogram_count`, `histogram_sum`, `histogram_mean` and
+  `histogram_quantile` of a gauge histogram over a range at a very fine
+  step, such as 0 to 1.7e9 s at a step of 1e-9 s, panicked ("capacity
+  overflow"): every evaluation time was collected before a row was read,
+  which for a shorter range took 8 bytes a step (80 MB for ten seconds at
+  a step of 1 µs). The times are now walked one at a time, and a stretch
+  with no row held is skipped to the next row, so that range gives its
+  points at 1.7e9 s at once. In metriken-query 0.42.0, which first reads a
+  gauge histogram, through 0.54.1 (both run).
+
+### metriken-storage (unreleased)
+
+- **Fixed:** `memory::Memory`'s reads (`counters`, `gauges` and the
+  histogram reads) of a range whose start is after its end are empty. A
+  series with a row between the two panicked on a reversed slice. In
+  metriken-storage 0.1.0 through 0.15.3.
+- **Fixed:** the batched counter scan of a segmented table hands each
+  segment's columns over in column order. The order changed from query to
+  query, and metriken-query sums a grid point's members in the order it
+  receives them, so a sum or average over many series, such as
+  `sum(irate(c[5s]))`, could differ in its last bits each time it was
+  evaluated, in one process too (by up to 1.5e-15 of the value, over 5,000
+  series). A comparison of two such sums, such as
+  `sum(irate(a[5s])) == sum(irate(b[5s]))`, could gain or lose points. The
+  values of a single series did not vary. In metriken-storage 0.1.0 through
+  0.15.3.
 
 ### metriken-query 0.54.1
 

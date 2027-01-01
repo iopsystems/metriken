@@ -164,6 +164,7 @@ fn make_ctx<'a>(
     Ctx {
         source,
         next_source: None,
+        epoch: per_source::EpochEdges::default(),
         groups,
         start_ns,
         end_ns: crate::promql::range_end_ns(end),
@@ -552,6 +553,9 @@ struct Ctx<'a> {
     /// ([`next_samples`]), and within what span; `None` for `source`, over
     /// all its rows.
     next_source: Option<(&'a dyn DataSource, (u64, u64))>,
+    /// Where `source`, one producer epoch of its source, meets the source's
+    /// other epochs ([`CounterGridRate::within_epoch`]).
+    epoch: per_source::EpochEdges,
     /// The process groups of more than one member among the sources, which
     /// each leaf reads per member and combines ([`per_source`]); `None` when
     /// there are none, and in the context a member is read in.
@@ -629,6 +633,7 @@ impl<'a> Ctx<'a> {
         Ctx {
             source,
             next_source: None,
+            epoch: per_source::EpochEdges::default(),
             groups: None,
             start_ns: self.start_ns,
             end_ns: self.end_ns,
@@ -724,7 +729,7 @@ fn scan_rates(
     }
     let range = matches!(call.func.name, "rate" | "increase");
     let range_ns = match call.args.args.first().map(|a| &**a) {
-        Some(Expr::MatrixSelector(sel)) => sel.range.as_nanos() as u64,
+        Some(Expr::MatrixSelector(sel)) => crate::time::duration_nanos(sel.range),
         _ => return None,
     };
     // What a part's read starts at: as `grid_request` computes it over that
@@ -777,6 +782,7 @@ fn scan_rates(
                         before: Vec::new(),
                         after: Vec::new(),
                         source: None,
+                        epoch: per_source::EpochEdges::default(),
                     });
                 }
                 scans.push(scan);
@@ -818,6 +824,7 @@ fn scan_rates(
                     let labels: Vec<crate::labels::Labels> =
                         scan.series.iter().map(|s| s.labels.clone()).collect();
                     let tap = Tap::new(m.raw.clone(), m.lo, m.hi);
+                    let epoch = m.epoch_edges(members);
                     let (mut before, mut after) =
                         tap.context_rows(true, name, filter, (from, request.end_ns), &labels);
                     for s in &mut scan.series {
@@ -845,6 +852,7 @@ fn scan_rates(
                                     m.first_ns
                                 },
                             )),
+                            epoch,
                         });
                     }
                     scans.push(scan);
@@ -909,7 +917,7 @@ fn grid_request<'c, 'g>(
         return None;
     }
     let filter = selection.filter;
-    let range_ns = sel.range.as_nanos() as u64;
+    let range_ns = crate::time::duration_nanos(sel.range);
     // `rate` and `increase` are over their `[range]`; `irate` over one step.
     let range = matches!(call.func.name, "rate" | "increase");
     let (lookback, span_ns) = if range {
@@ -2446,10 +2454,10 @@ where
         ));
     }
     let agg = over_time_agg(call)?;
-    let range_ns = sq.range.as_nanos() as u64;
+    let range_ns = crate::time::duration_nanos(sq.range);
     let step_ns = sq
         .step
-        .map(|d| d.as_nanos() as u64)
+        .map(crate::time::duration_nanos)
         .filter(|s| *s > 0)
         .unwrap_or(if ctx.step_ns > 0 {
             ctx.step_ns
@@ -2457,17 +2465,22 @@ where
             1_000_000_000
         });
     // The first multiple of the step after the first window's start.
-    let inner_start = (ctx.start_ns.saturating_sub(range_ns) / step_ns + 1).saturating_mul(step_ns);
+    let inner_start = (ctx.start_ns.saturating_sub(range_ns) / step_ns)
+        .saturating_add(1)
+        .saturating_mul(step_ns);
     // An enclosing subquery's look-ahead does not count.
     let cap_end = ctx.end_ns.saturating_sub(ctx.ahead_ns);
-    let per_series = cap_end.saturating_sub(inner_start) / step_ns + 1;
+    let per_series = (cap_end.saturating_sub(inner_start) / step_ns).saturating_add(1);
     if per_series > MAX_SUBQUERY_POINTS {
         return Err(QueryError::Unsupported(format!(
             "this subquery evaluates {per_series} points per series, more than \
              {MAX_SUBQUERY_POINTS}; use a larger subquery step or a shorter range"
         )));
     }
-    refuse_long_look_ahead(ctx, ctx.end_ns.saturating_sub(inner_start) / step_ns + 1)?;
+    refuse_long_look_ahead(
+        ctx,
+        (ctx.end_ns.saturating_sub(inner_start) / step_ns).saturating_add(1),
+    )?;
     if let Some(name) = histogram_call_besides_quantile(&sq.expr) {
         return Err(QueryError::Unsupported(format!(
             "{name} is not evaluated inside a subquery; histogram_quantile is"
@@ -2490,6 +2503,7 @@ where
     let inner = Ctx {
         source: ctx.source,
         next_source: ctx.next_source,
+        epoch: ctx.epoch,
         groups: ctx.groups,
         start_ns: inner_start.saturating_sub(lookback),
         end_ns: ctx.end_ns,
@@ -2817,10 +2831,10 @@ where
         "deriv" => InnerKind::Raw,
         _ => classify(ctx.source, &sq.expr, name)?,
     };
-    let range_ns = sq.range.as_nanos() as u64;
+    let range_ns = crate::time::duration_nanos(sq.range);
     let step_ns = sq
         .step
-        .map(|d| d.as_nanos() as u64)
+        .map(crate::time::duration_nanos)
         .filter(|s| *s > 0)
         .unwrap_or(if ctx.step_ns > 0 {
             ctx.step_ns
@@ -2837,7 +2851,7 @@ where
     let inner_start = if counter_rate {
         first_window.saturating_sub(step_ns) / step_ns
     } else {
-        first_window / step_ns + 1
+        (first_window / step_ns).saturating_add(1)
     }
     .saturating_mul(step_ns);
     // The last multiple of the step at or before the query's end; for
@@ -2867,15 +2881,19 @@ where
     // subquery's own look-ahead may evaluate past its grid wherever the
     // query starts (an instant at time 0 has a grid of one point).
     let cap_end = inner_end_of(end_ns.saturating_sub(ctx.ahead_ns));
-    let per_series =
-        (cap_end.saturating_sub(inner_start) / step_ns + 1).max(range_ns / step_ns + 1);
+    let per_series = (cap_end.saturating_sub(inner_start) / step_ns)
+        .saturating_add(1)
+        .max((range_ns / step_ns).saturating_add(1));
     if per_series > MAX_SUBQUERY_POINTS {
         return Err(QueryError::Unsupported(format!(
             "this subquery evaluates {per_series} points per series, more than \
              {MAX_SUBQUERY_POINTS}; use a larger subquery step or a shorter range"
         )));
     }
-    refuse_long_look_ahead(ctx, inner_end.saturating_sub(inner_start) / step_ns + 1)?;
+    refuse_long_look_ahead(
+        ctx,
+        (inner_end.saturating_sub(inner_start) / step_ns).saturating_add(1),
+    )?;
     if let Some(name) = histogram_call_besides_quantile(&sq.expr) {
         return Err(QueryError::Unsupported(format!(
             "{name} is not evaluated inside a subquery; histogram_quantile is"
@@ -3127,6 +3145,7 @@ impl InnerOver<'_> {
         let inner = Ctx {
             source: ctx.source,
             next_source: ctx.next_source,
+            epoch: ctx.epoch,
             groups: ctx.groups,
             start_ns: from.saturating_sub(self.lookback),
             end_ns,
@@ -3637,7 +3656,7 @@ where
         .ok_or_else(|| QueryError::ParseError("Matrix selector missing name".to_string()))?;
     let selection = Selection::new(Some(metric_name), &sel.vs.matchers);
     let filter = &selection.filter;
-    let range_ns = sel.range.as_nanos() as u64;
+    let range_ns = crate::time::duration_nanos(sel.range);
     // A windowed function's point at `t` reads `[t - range, t]`. Raw reads
     // as `raw_read_back` says.
     let data_start = match ctx.rate_mode {
@@ -3732,6 +3751,7 @@ where
                         );
                         let rate = if range { rate.over_range(reach) } else { rate };
                         let rate = if increase { rate.over_increase() } else { rate };
+                        let rate = rate.within_epoch(ctx.epoch, reach);
                         // Explicit timestamps replace the grid, so a value
                         // lands on a slow source's real reading instead of
                         // being interpolated to a grid point that source
@@ -4018,7 +4038,7 @@ where
         .as_deref()
         .ok_or_else(|| QueryError::ParseError("Matrix selector missing name".to_string()))?;
     let selection = Selection::new(Some(metric_name), &sel.vs.matchers);
-    let range_ns = sel.range.as_nanos() as u64;
+    let range_ns = crate::time::duration_nanos(sel.range);
     // A point at `t` reads `[t - range, t]`; raw reads as `raw_read_back`
     // says.
     let data_start = match ctx.rate_mode {
@@ -4074,7 +4094,7 @@ where
             "absent_over_time takes one matrix selector, as in absent_over_time(x[5m])".to_string(),
         ));
     };
-    let range_ns = sel.range.as_nanos() as u64;
+    let range_ns = crate::time::duration_nanos(sel.range);
     let sources: Vec<&dyn DataSource> = match ctx.groups {
         None => vec![ctx.source],
         Some(groups) => groups
@@ -5328,7 +5348,15 @@ where
             let Some(end) = back(ctx.end_ns) else {
                 return Ok(shifted_empty(leaf));
             };
-            moved.start_ns = back(ctx.start_ns).unwrap_or(0);
+            // A start moved before time 0 reads from 0; one moved past the
+            // last nanosecond is after the end, which holds no time.
+            moved.start_ns = match i128::from(ctx.start_ns) - shift.offset_ns {
+                t if t < 0 => 0,
+                t => match ns(t) {
+                    Some(t) if t <= end => t,
+                    _ => return Ok(shifted_empty(leaf)),
+                },
+            };
             moved.end_ns = end;
             moved.eval_timestamps = ctx
                 .eval_timestamps
@@ -5428,7 +5456,7 @@ impl<'e> Leaf<'e> {
         match self {
             Leaf::Call(call) => {
                 let range = match range_arg(call) {
-                    Some(Expr::MatrixSelector(sel)) => sel.range.as_nanos() as u64,
+                    Some(Expr::MatrixSelector(sel)) => crate::time::duration_nanos(sel.range),
                     _ => 0,
                 };
                 match (call.func.name, raw) {
@@ -5633,13 +5661,93 @@ where
             let (Some(&first), Some(&last)) = (times.first(), times.last()) else {
                 continue;
             };
-            let rows = ranked
+            let mut rows: Vec<super::group_increase::MemberRows> = ranked
                 .iter()
                 .map(|&(interval_ns, m)| {
-                    group_increase_rows(m, name, &selection, (first, last), range_ns, interval_ns)
+                    let mut rows = group_increase_rows(
+                        m,
+                        name,
+                        &selection,
+                        (first, last),
+                        range_ns,
+                        interval_ns,
+                    );
+                    rows.before_restart = m.epoch_edges(members.iter().copied()).before_restart;
+                    rows
                 })
                 .collect();
-            out.extend(super::group_increase::increase(rows, &times, range_ns));
+            // Whether a series is held is decided from these rows. One
+            // held at a row before the first time is evaluated there, so
+            // its window starts earlier than these rows: each member reads
+            // it again, from where an instant there would, up to where its
+            // first read starts. Those rows give only its held points, at
+            // the times these rows give no point; its other points come
+            // from these rows alone, as without a hold.
+            let mut holds = super::group_increase::holds(&rows, ctx.end_ns);
+            let early: std::collections::HashMap<crate::labels::Labels, u64> = holds
+                .iter()
+                .filter(|(_, &at)| at < first)
+                .map(|(labels, &at)| (labels.clone(), at))
+                .collect();
+            holds.retain(|labels, _| !early.contains_key(labels));
+            let mut held_rows: Vec<super::group_increase::MemberRows> = Vec::new();
+            if let Some(&at) = early.values().min() {
+                for (&(interval_ns, m), member) in ranked.iter().zip(rows.iter()) {
+                    let mut series: Vec<(crate::labels::Labels, Vec<crate::types::CounterSample>)> =
+                        member
+                            .series
+                            .iter()
+                            .filter(|(labels, _)| early.contains_key(labels))
+                            .cloned()
+                            .collect();
+                    let read_from = group_increase_from(m, first, range_ns, interval_ns);
+                    let from = group_increase_from(m, at, range_ns, interval_ns);
+                    if from < read_from {
+                        for (_, labels, mut before) in
+                            group_increase_streams(m, name, &selection, from, read_from - 1)
+                        {
+                            let Some(&held) = early.get(&labels) else {
+                                continue;
+                            };
+                            let start = group_increase_from(m, held, range_ns, interval_ns);
+                            before.retain(|x| x.ts >= start);
+                            if before.is_empty() {
+                                continue;
+                            }
+                            match series.iter_mut().find(|(l, _)| *l == labels) {
+                                Some((_, samples)) => {
+                                    before.append(samples);
+                                    *samples = before;
+                                }
+                                None => series.push((labels, before)),
+                            }
+                        }
+                    }
+                    held_rows.push(super::group_increase::MemberRows {
+                        epoch: member.epoch.clone(),
+                        interval_ns: member.interval_ns,
+                        before_restart: member.before_restart,
+                        series,
+                    });
+                }
+            }
+            let mut series = super::group_increase::increase(rows, &times, range_ns, &holds, false);
+            if !early.is_empty() {
+                let held =
+                    super::group_increase::increase(held_rows, &times, range_ns, &early, true);
+                for (labels, points) in held.into_iter().filter(|(_, p)| !p.is_empty()) {
+                    match series.iter_mut().find(|(l, _)| *l == labels) {
+                        Some((_, have)) => {
+                            let at: std::collections::HashSet<u64> =
+                                have.iter().map(|p| p.t).collect();
+                            have.extend(points.into_iter().filter(|p| !at.contains(&p.t)));
+                            have.sort_by_key(|p| p.t);
+                        }
+                        None => series.push((labels, points)),
+                    }
+                }
+            }
+            out.extend(series);
             continue;
         }
         // Every member is read over the whole range: a grid point
@@ -5654,6 +5762,7 @@ where
             // one of them.
             let member = Ctx {
                 next_source: Some((m.source.as_ref(), (m.lo, m.hi))),
+                epoch: m.epoch_edges(members.iter().copied()),
                 ..ctx.over(&tap)
             };
             let series = collect(leaf.build(&member)?);
@@ -5693,15 +5802,60 @@ fn group_increase_range(ctx: &Ctx<'_>, leaf: Leaf<'_>) -> Option<u64> {
         return None;
     }
     match call.args.args.first().map(|a| &**a) {
-        Some(Expr::MatrixSelector(sel)) => Some(sel.range.as_nanos() as u64),
+        Some(Expr::MatrixSelector(sel)) => Some(crate::time::duration_nanos(sel.range)),
         _ => None,
     }
 }
 
+/// Where member `m`'s rows are read from for a group `increase` over
+/// `[range]` at `start_ns` (or from `start_ns` on): the `[range]` and two
+/// reaches before it, within its span.
+fn group_increase_from(
+    m: &per_source::Member,
+    start_ns: u64,
+    range_ns: u64,
+    interval_ns: u64,
+) -> u64 {
+    let reach = crate::batch_rate::interval_reach(interval_ns as f64 / 1e9);
+    start_ns
+        .saturating_sub(range_ns.saturating_add(reach.saturating_mul(2)))
+        .max(m.lo)
+}
+
+/// Member `m`'s samples of each series of counter `name` that `selection`
+/// selects, from `from` to `to` and within its span.
+fn group_increase_streams(
+    m: &per_source::Member,
+    name: &str,
+    selection: &Selection,
+    from: u64,
+    to: u64,
+) -> Vec<(u64, crate::labels::Labels, Vec<crate::types::CounterSample>)> {
+    let to = to.min(m.hi);
+    match (from <= to)
+        .then(|| m.source.counter_streams(name, &selection.filter, from, to))
+        .flatten()
+    {
+        Some(streams) => streams
+            .into_iter()
+            .filter(|s| selection.selects(&s.labels))
+            .map(|s| {
+                let samples = s
+                    .samples
+                    .filter(|x| (m.lo..=m.hi).contains(&x.ts))
+                    .collect();
+                (s.source, s.labels, samples)
+            })
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
 /// Member `m`'s samples of counter `name` for a group `increase` over
-/// `[range]` evaluated from `start_ns` to `end_ns`: its rows within its
-/// span from the start less the `[range]` and two reaches to the end, and
-/// each series' first row after the end (`next_samples`).
+/// `[range]` evaluated from `start_ns` to `end_ns`: its rows from
+/// [`group_increase_from`] to the end, and each series' first row after
+/// the end (`next_samples`). Whether another epoch follows it is set by
+/// the caller, which knows the other members.
 fn group_increase_rows(
     m: &per_source::Member,
     name: &str,
@@ -5710,29 +5864,8 @@ fn group_increase_rows(
     range_ns: u64,
     interval_ns: u64,
 ) -> super::group_increase::MemberRows {
-    let reach = crate::batch_rate::interval_reach(interval_ns as f64 / 1e9);
-    let from = start_ns
-        .saturating_sub(range_ns.saturating_add(reach.saturating_mul(2)))
-        .max(m.lo);
-    let to = end_ns.min(m.hi);
-    let mut series: Vec<(u64, crate::labels::Labels, Vec<crate::types::CounterSample>)> =
-        match (from <= to)
-            .then(|| m.source.counter_streams(name, &selection.filter, from, to))
-            .flatten()
-        {
-            Some(streams) => streams
-                .into_iter()
-                .filter(|s| selection.selects(&s.labels))
-                .map(|s| {
-                    let samples = s
-                        .samples
-                        .filter(|x| (m.lo..=m.hi).contains(&x.ts))
-                        .collect();
-                    (s.source, s.labels, samples)
-                })
-                .collect(),
-            None => Vec::new(),
-        };
+    let from = group_increase_from(m, start_ns, range_ns, interval_ns);
+    let mut series = group_increase_streams(m, name, selection, from, end_ns);
     let next = next_samples(
         m.source.as_ref(),
         name,
@@ -5747,6 +5880,7 @@ fn group_increase_rows(
     super::group_increase::MemberRows {
         epoch: m.epoch.clone(),
         interval_ns,
+        before_restart: false,
         series: series.into_iter().map(|(_, l, s)| (l, s)).collect(),
     }
 }
