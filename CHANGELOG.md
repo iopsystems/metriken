@@ -143,6 +143,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   metriken-query 0.50.2 through 0.54.1 for `rate` and `irate`, and 0.51.0
   (which first evaluates `increase`, and that subquery) through 0.54.1 for
   `increase` and the subquery (run with two files).
+- **Fixed:** of two series of one recording that differ only in that one
+  carries `host="a"` and the other `exported_host="a"`, with `host="H"`
+  added to the recording's series (an archive recording's `host` label, or
+  `ParquetBuilder::bytes_labeled`), both got the labels
+  `{host="H", exported_host="a"}`, and a query gave two series with that
+  label set. In 0.54.1, with 10 s rows and the second counter at twice the
+  first, `irate(c[1m])` at 1304.5 s gave 100.5 and 204.6, where the two
+  read apart give 100.5 and 201.0. The same holds for any key a recording
+  adds. A selector that matches such a label set is now refused with the
+  error for two columns of one label set in one table, which now names
+  this cause too; the recording's other series, and the labels of every
+  series, are unchanged. In metriken-query 0.37.0 through 0.54.1 for an
+  archive's labels, and 0.43.0 through 0.54.1 for
+  `ParquetBuilder::bytes_labeled` (which, in 0.42.2, panicked on such a
+  file in a debug build).
 
 ### metriken-storage (unreleased)
 
@@ -156,6 +171,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   series in metriken-query the next row of another child's series of the
   same labels, or, where the read gives both series, give neither a next
   row.
+- **Fixed:** `labeled::LabeledSource` and `parquet::MultiParquetSource`
+  report, in `duplicated_series`, a label set that two of a source's
+  series of one kind get from the labels they add: with `host="H"` added,
+  `c{host="a"}` keeps its value as `exported_host` and
+  `c{exported_host="a"}` keeps its own, so both are
+  `{host="H", exported_host="a"}`. The new `labeled::collisions` finds
+  them. The labels of every series are unchanged. In metriken-storage
+  0.3.0 through 0.15.3 for `LabeledSource`, and 0.6.0 through 0.15.3 for
+  `MultiParquetSource`.
 - **Fixed:** `memory::Memory`'s reads (`counters`, `gauges` and the
   histogram reads) of a range whose start is after its end are empty. A
   series with a row between the two panicked on a reversed slice. In
