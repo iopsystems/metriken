@@ -264,6 +264,10 @@ enum Shape {
     /// The first file alone and the others in a `MultiParquetSource`, both
     /// in a `RecordingsSource`, under labels of its own.
     Nested,
+    /// The first half of the files in one `MultiParquetSource` and the
+    /// others in another, both in a `RecordingsSource`: two files inside
+    /// one inner child.
+    Halves,
 }
 
 /// The files composed as `shape`, each unlabelled file given `host="<its
@@ -303,6 +307,10 @@ fn composed(shape: Shape, files: &[File], apart: bool) -> UnionMetricsSource {
             ])),
             Labels::from(&[("job", "x")][..]),
         )),
+        Shape::Halves => Arc::new(RecordingsSource::new(vec![
+            multi(0..files.len() / 2),
+            multi(files.len() / 2..files.len()),
+        ])),
     };
     UnionMetricsSource::new(vec![UnionChild::from_source(source)])
 }
@@ -381,6 +389,25 @@ fn cases() -> Vec<(&'static str, Vec<File>)> {
     ]
 }
 
+/// Each case of [`cases`] with two files, twice: `A, B, A', B'`, where
+/// `A'` and `B'` count from twice `A`'s and `B`'s bases. Composed as
+/// [`Shape::Halves`], `A` and `B` share one inner child and `A'` and `B'`
+/// the other, so each file's source id needs both its inner child's id and
+/// its own index in it.
+fn paired_cases() -> Vec<(&'static str, Vec<File>)> {
+    cases()
+        .into_iter()
+        .filter(|(_, files)| files.len() == 2)
+        .map(|(case, files)| {
+            let again = files.iter().map(|f| File {
+                base: 2 * f.base,
+                ..*f
+            });
+            (case, files.iter().copied().chain(again).collect())
+        })
+        .collect()
+}
+
 /// Instants, 1.5 s apart from 1284.5 s (so at 1299.5 s), and at 1291 and
 /// 1330 s.
 fn instants() -> Vec<f64> {
@@ -399,8 +426,17 @@ const RANGES: [(f64, f64, f64); 3] = [
 /// `rate`, `irate` and `increase` over two files of one label set are the
 /// points the same files give labelled apart, in both orders.
 fn two_series_of_one_label_set_keep_their_own_next_rows(shape: Shape) {
+    let compared = compare(shape, cases());
+    // Not vacuous: times with points, of 7 cases, 2 orders, 3 functions
+    // and 62 instants and 3 ranges each.
+    assert!(compared > 7_000, "{compared}");
+}
+
+/// How many times with points `shape` over `cases` gave, each equal to the
+/// points of the files labelled apart.
+fn compare(shape: Shape, cases: Vec<(&'static str, Vec<File>)>) -> usize {
     let mut compared = 0;
-    for (case, files) in cases() {
+    for (case, files) in cases {
         for swap in [false, true] {
             let mut files = files.clone();
             if swap {
@@ -427,9 +463,7 @@ fn two_series_of_one_label_set_keep_their_own_next_rows(shape: Shape) {
             }
         }
     }
-    // Not vacuous: times with points, of 7 cases, 2 orders, 3 functions
-    // and 62 instants and 3 ranges each.
-    assert!(compared > 7_000, "{compared}");
+    compared
 }
 
 #[test]
@@ -445,4 +479,12 @@ fn recordings_source_scan_keeps_the_next_rows_of_one_label_set_apart() {
 #[test]
 fn nested_composition_keeps_the_next_rows_of_one_label_set_apart() {
     two_series_of_one_label_set_keep_their_own_next_rows(Shape::Nested);
+}
+
+#[test]
+fn two_files_inside_one_inner_child_keep_their_next_rows_apart() {
+    let compared = compare(Shape::Halves, paired_cases());
+    // Not vacuous: times with points, of 6 cases, 2 orders, 3 functions
+    // and 62 instants and 3 ranges each.
+    assert!(compared > 6_000, "{compared}");
 }
