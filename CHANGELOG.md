@@ -119,8 +119,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unlike a panic cannot be caught; `rate(c[1m])` alone returned. It took
   16 bytes for each group and each 1024 grid points before it read a row.
   It now allocates only for the stretches of the grid that its points
-  reach, so that range gives its 1000 points at once, in a range query and
-  in `query_range_display`. In metriken-query 0.34.3, which first computes
+  reach, so that query returns at once, as a range query and in
+  `query_range_display`. In metriken-query 0.34.3, which first computes
   such an aggregate in one pass, through 0.54.1 (0.34.3, 0.35.0 and 0.54.1
   run; over an archive from 0.35.0, the earliest run with one);
   `increase`, which 0.34.3 does not support, at 0.54.1 too.

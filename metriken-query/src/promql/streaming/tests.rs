@@ -1162,12 +1162,12 @@ fn a_range_of_585_years_reads_back_past_time_0_over_a_group_of_two_intervals() {
 /// A batched aggregate of a rate over an archive allocates for the blocks
 /// of its grid that points reach, not for every block: over 0..1.7e9 s at a
 /// step of 1 ns, 1.7e18 grid points, it took 16 bytes for each group and
-/// each 1024 grid points before it read a row (26 PB here), and the failed
-/// allocation aborted the process. The rows, a minute from 1.7e9 s, give
-/// the 1000 points from 1.7e9 s to the end of the range, which an `f64`
-/// reads as a microsecond past 1.7e9 s. A grouped display read of the same
-/// range fed each group's reducer block by block, over each of 1.7e15
-/// blocks. Each query runs on its own thread and this waits a bounded time
+/// each 1024 grid points before it read a row (about 27 PB here), and the
+/// failed allocation aborted the process. The rows, a minute from 1.7e9 s,
+/// give the 1000 points from 1.7e9 s to the end of the range, which is read
+/// 1 µs past the end given (`RANGE_SLACK_NS`). A grouped display read of
+/// the same range fed each group's reducer block by block, over each of
+/// 1.7e15 blocks. Each query runs on its own thread and this waits a bounded time
 /// for it.
 #[cfg(feature = "archive")]
 #[test]
