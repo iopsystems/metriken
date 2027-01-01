@@ -1239,3 +1239,193 @@ fn a_batched_aggregate_at_a_nanosecond_step_allocates_for_the_points_it_reaches(
         assert_eq!(display, [1000], "{q}");
     }
 }
+
+/// A process group whose members each hold counter `c` in two tables, one
+/// series in each (`k="a"` and `k="b"`), joined by `UnionSource`, which
+/// gives the second table's series a `CounterStream::source` of its own.
+/// `rate`, `irate` and `increase` over it are the points the same members
+/// give with both series in one table, where both have source 0: each
+/// series finds its own next row after the range's end, by its source and
+/// its labels, through the group's `Tap` and the group `increase`.
+mod group_series_of_two_tables {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use metriken_storage::labeled::LabeledSource;
+    use metriken_storage::union::{UnionChild, UnionSource};
+
+    use crate::labels::Labels;
+    use crate::memory::Memory;
+    use crate::promql::streaming::conflicts::{Recorded, SourceName};
+    use crate::promql::streaming::per_source::{GroupSource, Member, Part, SourceGroups};
+    use crate::promql::{QueryEngine, QueryResult};
+    use crate::types::Counter;
+    use crate::{DataSource, QueryOptions};
+
+    const S: u64 = 1_000_000_000;
+
+    /// A member's rows: every `step` seconds from `from` to `to`.
+    type Span = (u64, u64, u64);
+
+    /// `c{k}` at `t`: rising by 100 a second from `base`, unevenly.
+    fn value(base: u64, t: u64) -> u64 {
+        base + 100 * t + 5 * (t % 7) + 20 * ((t / 10) % 3)
+    }
+
+    /// One table of the series `c{k=<k>}` for each `(k, base)` of `series`.
+    fn table((from, to, step): Span, series: &[(&str, u64)]) -> Arc<dyn DataSource> {
+        let mut memory = Memory::new(step * 1000);
+        let ts: Vec<u64> = (from..=to).step_by(step as usize).collect();
+        for &(k, base) in series {
+            memory.add_counter(
+                "c",
+                Counter {
+                    labels: Labels::from(&[("k", k)][..]),
+                    timestamps: ts.iter().map(|t| t * S).collect(),
+                    values: ts
+                        .iter()
+                        .map(|&t| value(base, t))
+                        .collect::<Vec<_>>()
+                        .into(),
+                    windows: None,
+                },
+            );
+        }
+        Arc::new(LabeledSource::new(Arc::new(memory), Labels::default()).with_interval(step as f64))
+    }
+
+    const SERIES: [(&str, u64); 2] = [("a", 1_000_000), ("b", 9_000_000)];
+
+    /// A group of one member a span, each member's series in two tables
+    /// (`apart`) or in one.
+    fn engine(spans: &[Span], apart: bool) -> QueryEngine {
+        let conflicts: Arc<_> = Default::default();
+        let members: Vec<Member> = spans
+            .iter()
+            .enumerate()
+            .map(|(m, &span)| {
+                let inner: Arc<dyn DataSource> = if apart {
+                    Arc::new(
+                        UnionSource::try_new(
+                            SERIES
+                                .iter()
+                                .map(|s| UnionChild::from_source(table(span, &[*s])))
+                                .collect(),
+                        )
+                        .unwrap(),
+                    )
+                } else {
+                    table(span, &SERIES)
+                };
+                let raw: Arc<dyn DataSource> = Arc::new(LabeledSource::new(
+                    inner,
+                    Labels::from(&[("host", "h")][..]),
+                ));
+                Member {
+                    source: Arc::new(Recorded::new(
+                        Arc::clone(&raw),
+                        SourceName {
+                            position: m,
+                            name: format!("s{m}"),
+                        },
+                        Arc::clone(&conflicts),
+                    )),
+                    raw,
+                    lo: 0,
+                    hi: u64::MAX,
+                    uuid: Some(format!("u{m}")),
+                    catalog_index: m,
+                    position: m,
+                    first_ns: span.0 * S,
+                    epoch: Some("e".into()),
+                }
+            })
+            .collect();
+        let whole = members.iter().map(|m| Arc::clone(&m.source)).collect();
+        let source = Arc::new(GroupSource::new(
+            whole,
+            members.clone(),
+            Arc::clone(&conflicts),
+        ));
+        QueryEngine::with_groups(
+            source,
+            SourceGroups {
+                parts: vec![Part::Group(members)],
+                conflicts,
+            },
+        )
+    }
+
+    /// Each series' points, by its labels, sorted.
+    type Points = BTreeMap<Vec<(String, String)>, Vec<(f64, f64)>>;
+
+    fn points(result: QueryResult) -> Points {
+        let QueryResult::Matrix { result, .. } = result else {
+            panic!("{result:?}");
+        };
+        result
+            .into_iter()
+            .map(|r| {
+                let mut labels: Vec<_> = r.metric.into_iter().collect();
+                labels.sort();
+                (labels, r.values)
+            })
+            .collect()
+    }
+
+    /// Ranges that end on a row, between rows, and at one point.
+    const RANGES: [(f64, f64, f64); 5] = [
+        (1290.0, 1299.0, 1.0),
+        (1250.5, 1335.5, 2.5),
+        (1304.5, 1304.5, 1.0),
+        (1291.0, 1291.0, 1.0),
+        (1200.0, 1318.0, 7.0),
+    ];
+
+    fn compare(queries: &[&str]) {
+        let mut compared = 0;
+        for (case, spans) in [
+            ("one member", vec![(1000, 1600, 10)]),
+            ("two members", vec![(1000, 1600, 10), (1003, 1600, 5)]),
+            ("a handover", vec![(1000, 1300, 5), (1290, 1600, 10)]),
+        ] {
+            let (apart, together) = (engine(&spans, true), engine(&spans, false));
+            for &query in queries {
+                for per_series_rates in [false, true] {
+                    let opts = QueryOptions {
+                        per_series_rates,
+                        ..Default::default()
+                    };
+                    for (from, to, step) in RANGES {
+                        let want = points(
+                            together
+                                .query_range_opts(query, from, to, step, &opts)
+                                .unwrap(),
+                        );
+                        let got = points(
+                            apart
+                                .query_range_opts(query, from, to, step, &opts)
+                                .unwrap(),
+                        );
+                        assert_eq!(
+                            got, want,
+                            "{case}: {query} from {from} to {to}, per_series_rates={per_series_rates}"
+                        );
+                        compared += want.values().map(Vec::len).sum::<usize>();
+                    }
+                }
+            }
+        }
+        assert!(compared > 500, "{compared}");
+    }
+
+    #[test]
+    fn rate_of_a_group_keeps_each_tables_next_rows() {
+        compare(&["rate(c[1m])", "irate(c[1m])", "sum(rate(c[1m]))"]);
+    }
+
+    #[test]
+    fn increase_of_a_group_keeps_each_tables_next_rows() {
+        compare(&["increase(c[1m])", "increase(c{k=\"b\"}[1m])"]);
+    }
+}
