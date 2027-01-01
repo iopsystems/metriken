@@ -329,9 +329,12 @@ pub(crate) fn increase(
                     }
                     gap = false;
                 }
-                // A window ending after a stretch no member read: the
-                // counter's increase across it to the value at `t`.
-                if gap {
+                // A window ending after a stretch no member read, or
+                // answered only by a member past its last row (which
+                // clamps there): the counter's increase across it to the
+                // value at `t`, as at another member's lone row after a
+                // hole.
+                if last.is_some_and(|l| l.1 < t) {
                     if let (Some(l), Some((m, run))) = (last, answerer(t)) {
                         let track = tracks[m].as_ref().expect("holds");
                         let (p, raw_p, cum_p, _) = track.at(run, t);
@@ -454,6 +457,21 @@ mod tests {
         let both = vec![member("e", 1, &fine), member("e", 10, &coarse)];
         assert_eq!(at(both, 50, 50), Some(50.0));
         assert_eq!(at(vec![member("e", 1, &fine)], 50, 50), Some(50.0));
+    }
+
+    /// The stretch from one member's last row to another's lone row after
+    /// a hole is counted: a counter equal to its second, read every 5 s to
+    /// 60 s and every 5 s to 45 s and at 64 s, counts 60 over `[4, 64]`,
+    /// where the first member, held past its last row, clamps there.
+    #[test]
+    fn a_lone_row_after_a_hole_counts_the_stretch_before_it() {
+        let every5 = |to: u64| (0..=to).step_by(5).map(|t| (t, t)).collect::<Vec<_>>();
+        let mut lone = every5(45);
+        lone.push((64, 64));
+        let both = || vec![member("e", 5, &every5(60)), member("e", 5, &lone)];
+        assert_eq!(at(both(), 64, 60), Some(60.0));
+        // Held past it, the point is the one at the lone row.
+        assert_eq!(until(both(), 66, 60, 66), Some(60.0));
     }
 
     /// A reset that falls between two members' rows is not counted: 100 to

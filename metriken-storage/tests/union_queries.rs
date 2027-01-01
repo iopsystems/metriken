@@ -2098,6 +2098,56 @@ fn an_increase_over_copies_is_held_for_the_series_spacing() {
     assert_eq!(held, (1..=7).collect::<Vec<_>>(), "held instants");
 }
 
+/// A grid `increase` over a group counts the stretch from one member's
+/// last row to another member's lone row after a hole. A counter rising
+/// 1000 a second, of one process recorded by one source every 5 s to
+/// 10:05:00 and another every 5 s to 10:04:00 and once more at 10:05:04,
+/// has `increase(c[1m])` 60000 at 10:05:04, as its `rate` of 1000 a
+/// second gives, and at the instants held after it: at instants, and in a
+/// range from 10:02 at a 1 s step to each of those instants, on the
+/// batched and the per-series path, where every point is 60000.
+#[test]
+fn a_group_increase_at_a_lone_row_after_a_hole_counts_the_stretch_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let z = at(10, 0, 0);
+    let member = |rows: Vec<u64>| spec(&[("host", "a")], &[("e1", z)], rows, cycles);
+    let mut lone = rows(z, at(10, 4, 0), 5 * S);
+    lone.push(at(10, 5, 4));
+    let reader = archive(
+        dir.path(),
+        "lone",
+        &[member(rows(z, at(10, 5, 0), 5 * S)), member(lone)],
+    );
+    let (query, last) = ("increase(cpu_cycles[1m])", at(10, 5, 4));
+    let rate = instant_by_labels(&reader, "rate(cpu_cycles[1m])", last);
+    assert_eq!(rate.values().map(|v| v.1).collect::<Vec<_>>(), [1000.0]);
+    let mut held = 0;
+    for k in 0..=12 {
+        let end = last + k * 500 * MS;
+        let what = format!("{} ms after the lone row", k * 500);
+        let instant = instant_by_labels(&reader, query, end);
+        if k == 0 {
+            assert_eq!(instant.len(), 1, "{what}: instant");
+        }
+        for (_, v) in instant.values() {
+            assert_eq!(*v, 60000.0, "{what}: instant");
+        }
+        held += instant.len();
+        for path in [Path_::Batched, Path_::PerSeries] {
+            let got = by_labels(&reader, query, (at(10, 2, 0), end, 1.0), path);
+            let points = got.values().next().expect("a series");
+            assert!(
+                points.iter().any(|p| ns(p.0) == last),
+                "{what} ({path:?}): no point at the lone row"
+            );
+            for p in points {
+                assert_eq!(p.1, 60000.0, "{what} ({path:?}): at {}", p.0);
+            }
+        }
+    }
+    assert!(held > 1, "{held} held instants");
+}
+
 /// A grid `increase` over a group, held past the group's last row, is the
 /// increase over the window ending at that row however long after the row
 /// it is evaluated: at instants and at the same time in a range starting a
