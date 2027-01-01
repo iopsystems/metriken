@@ -502,6 +502,33 @@ mod tests {
         );
     }
 
+    /// With no row held, the walk resumes at the first time at or after the
+    /// earliest next row of any part: nothing is held before 10 s, nor from
+    /// 12 s to 19 s, and each row is held a second. Over a grid and over a
+    /// list of the same times, so a skip one time too far, a list's seek
+    /// that passes a time equal to the row's, or a resume at the latest
+    /// part's next row instead of the earliest's each drops a point.
+    #[test]
+    fn a_gap_resumes_at_the_next_row_of_any_part() {
+        let one = |at: u64| (stream(vec![(0, at, snap(&[(1, at / S)]))], 1), S);
+        let points: Vec<u64> = (0..=30).map(|t| t * S).collect();
+        for eval in [None, Some(&points[..])] {
+            let got = reduce(
+                vec![one(10 * S), one(20 * S)],
+                Reduce::Count,
+                GroupBy::Include(&[]),
+                &times(0, 30 * S, S, eval),
+                "free",
+            );
+            assert_eq!(
+                got[0].values,
+                [(10.0, 10.0), (11.0, 10.0), (20.0, 20.0), (21.0, 20.0)],
+                "times as a {}",
+                if eval.is_some() { "list" } else { "grid" }
+            );
+        }
+    }
+
     /// Two equal states in a row read as that state twice, not as an empty
     /// delta; a state that shrinks in one bucket and grows in another reads
     /// as the new state, not as the growth alone.
