@@ -976,6 +976,15 @@ thread_local! {
     /// built.
     pub(crate) static LONGEST_INNER_GRID: std::cell::Cell<u64> =
         const { std::cell::Cell::new(0) };
+    /// The inner points past the last one a subquery's inner evaluation
+    /// needs ([`InnerOver::evaluate`]) that it read, on this thread.
+    pub(crate) static INNER_POINTS_PAST_GRID: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+    /// The grid points at which a bare counter selector inside a subquery
+    /// was evaluated ([`build_unheld_counter`], [`build_adjusted_counter`]),
+    /// on this thread.
+    pub(crate) static BARE_COUNTER_POINTS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// Records an inner evaluation from `start_ns` to `end_ns` at `step_ns`
@@ -2803,7 +2812,8 @@ fn refused_sum_of_pair(outer: &str) -> QueryError {
 /// interval of a counter it names when that is longer, and drops the
 /// points there, so its last point is what it is in a longer one; the
 /// adjusted evaluation, and the one that stands in for a failed
-/// look-ahead, do not.
+/// look-ahead, do not. Of the points there, only each series' first is
+/// read ([`InnerOver::evaluate`]).
 ///
 /// - `rate` and `increase` are what they are over a selector
 ///   ([`CounterGridRate`]): the values interpolated to `t − range` and `t`,
@@ -3116,7 +3126,9 @@ fn adjust(series: &mut [InnerSeries], next: &mut [Option<InnerPoint>], values: V
 /// in it is read, and how far past its last point it is evaluated, its
 /// points there dropped (a step, or the longest interval of a counter it
 /// names when that is longer, in whole steps), so an evaluation's last
-/// point is what it is in a longer one; whether a subquery nested in it
+/// point is what it is in a longer one (each series' points are read up
+/// to its first there, so a producer that makes its points as they are
+/// read makes no more); whether a subquery nested in it
 /// looks past its grid ([`Ctx::look_ahead`]); and the last of its points
 /// that counts toward a nested subquery's [`MAX_SUBQUERY_POINTS`], those
 /// after it being a look-ahead.
@@ -3179,10 +3191,16 @@ impl InnerOver<'_> {
                 .filter_map(|ls| {
                     let (mut ts, mut vs, mut fs) = (Vec::new(), Vec::new(), Vec::new());
                     let mut past = false;
+                    // The points past `to` are evaluated only so the
+                    // points up to it are what they are in a longer
+                    // evaluation: the first says the series has points
+                    // there, and the rest are not read.
                     for p in ls.iter.filter(|p| !p.timing && p.t >= from) {
                         if p.t > to {
+                            #[cfg(test)]
+                            INNER_POINTS_PAST_GRID.with(|n| n.set(n.get() + 1));
                             past = true;
-                            continue;
+                            break;
                         }
                         ts.push(p.t);
                         vs.push(p.v);
@@ -4789,39 +4807,48 @@ where
 /// increase so far ([`CounterValues::Adjusted`]), where every series has a
 /// point at every inner point. Two series of one label set with points
 /// together are refused by the evaluation that says where the points are,
-/// so a sum here adds one series' value and others' that stay flat.
+/// so a sum here adds one series' value and others' that stay flat. The
+/// series of a label set are merged as their points are read, each sum
+/// taken in the order the series come, and a point is interpolated where
+/// one it sums is.
 fn sum_same_labels(series: SeriesSet<'_>) -> SeriesSet<'_> {
     let mut order: Vec<crate::labels::Labels> = Vec::new();
-    let mut by: std::collections::HashMap<crate::labels::Labels, Vec<Point>> =
+    let mut by: std::collections::HashMap<crate::labels::Labels, Vec<_>> =
         std::collections::HashMap::new();
     for ls in series {
-        let points: Vec<Point> = ls.iter.collect();
         match by.get_mut(&ls.labels) {
-            Some(acc) => {
-                let mut extra = Vec::new();
-                for p in points {
-                    match acc.binary_search_by_key(&p.t, |q| q.t) {
-                        Ok(i) => {
-                            acc[i].v += p.v;
-                            acc[i].interpolated |= p.interpolated;
-                        }
-                        Err(_) => extra.push(p),
-                    }
-                }
-                acc.extend(extra);
-                acc.sort_by_key(|p| p.t);
-            }
+            Some(acc) => acc.push(ls.iter.peekable()),
             None => {
                 order.push(ls.labels.clone());
-                by.insert(ls.labels, points);
+                by.insert(ls.labels, vec![ls.iter.peekable()]);
             }
         }
     }
     order
         .into_iter()
         .map(|labels| {
-            let points = by.remove(&labels).expect("listed");
-            LabeledSeries::new(labels, points.into_iter())
+            let mut parts = by.remove(&labels).expect("listed");
+            let points = std::iter::from_fn(move || {
+                let t = parts
+                    .iter_mut()
+                    .filter_map(|p| p.peek().map(|q| q.t))
+                    .min()?;
+                let mut sum: Option<Point> = None;
+                for part in &mut parts {
+                    let Some(p) = part.next_if(|q| q.t == t) else {
+                        continue;
+                    };
+                    match &mut sum {
+                        Some(acc) => {
+                            acc.v += p.v;
+                            acc.interpolated |= p.interpolated;
+                        }
+                        None => sum = Some(p),
+                    }
+                }
+                sum
+            });
+            LabeledSeries::new(labels, points)
         })
         .collect()
 }
@@ -5162,13 +5189,46 @@ fn series_of(
     })
 }
 
-/// The grid of `ctx`'s points: from its start to its end, a step apart.
-fn grid_points(ctx: &Ctx<'_>) -> Vec<u64> {
-    match ctx.step_ns {
-        0 => vec![ctx.start_ns],
-        step => (ctx.start_ns..=ctx.end_ns)
-            .step_by(usize::try_from(step).unwrap_or(usize::MAX))
-            .collect(),
+/// The grid of `ctx`'s points: from its start to its end, a step apart
+/// (its start alone for a step of 0). Its points are produced as they are
+/// read, so a caller that reads only those up to a time, as a subquery's
+/// inner evaluation does past its grid ([`InnerOver`]), evaluates no more.
+#[derive(Clone, Copy)]
+struct Grid {
+    start_ns: u64,
+    end_ns: u64,
+    step_ns: u64,
+}
+
+impl Grid {
+    fn of(ctx: &Ctx<'_>) -> Grid {
+        Grid {
+            start_ns: ctx.start_ns,
+            end_ns: ctx.end_ns,
+            step_ns: ctx.step_ns,
+        }
+    }
+
+    /// The grid's first point at or after `t`, if any.
+    fn at_or_after(&self, t: u64) -> Option<u64> {
+        let point = match (self.step_ns, t.checked_sub(self.start_ns)) {
+            (0, d) => return matches!(d, None | Some(0)).then_some(self.start_ns),
+            (_, None | Some(0)) => self.start_ns,
+            (step, Some(d)) => self
+                .start_ns
+                .checked_add(d.div_ceil(step).checked_mul(step)?)?,
+        };
+        (point <= self.end_ns).then_some(point)
+    }
+
+    /// The grid's first point after `t`, if any.
+    fn after(&self, t: u64) -> Option<u64> {
+        self.at_or_after(t.checked_add(1)?)
+    }
+
+    /// The grid's points in order.
+    fn points(self) -> impl Iterator<Item = u64> {
+        std::iter::successors(self.at_or_after(self.start_ns), move |t| self.after(*t))
     }
 }
 
@@ -5181,7 +5241,9 @@ fn grid_points(ctx: &Ctx<'_>) -> Vec<u64> {
 /// members of a process group are taken in rank order, each outside the
 /// runs of those before it, so a series runs on where one copy of a
 /// process stops and another goes on, and over a run its values are one
-/// member's. An integer value above 2^53 is rounded.
+/// member's. An integer value above 2^53 is rounded. The points are
+/// produced as they are read, and the grid's points before the first row,
+/// in a gap or past the last row are skipped, not visited.
 fn build_unheld_counter<'a, 'expr>(
     ctx: &Ctx<'a>,
     sel: &'expr parser::VectorSelector,
@@ -5191,20 +5253,29 @@ fn build_unheld_counter<'a, 'expr>(
 where
     'expr: 'a,
 {
-    let grid = grid_points(ctx);
+    let grid = Grid::of(ctx);
     let mut series: SeriesSet<'a> = Vec::new();
     for set in counter_sets(ctx, sel, metric_name, read, true)? {
         for (labels, cs) in series_of(ctx, set, metric_name, read)? {
-            let points: Vec<Point> = grid
-                .iter()
-                .filter_map(|t| {
-                    cs.raw_at(*t).map(|(v, interpolated)| Point {
-                        interpolated,
-                        ..Point::at(*t, v)
-                    })
-                })
-                .collect();
-            series.push(LabeledSeries::new(labels, points.into_iter()));
+            let mut next = grid.at_or_after(grid.start_ns);
+            let points = std::iter::from_fn(move || loop {
+                let t = next?;
+                #[cfg(test)]
+                BARE_COUNTER_POINTS.with(|n| n.set(n.get() + 1));
+                match cs.raw_at(t) {
+                    Some((v, interpolated)) => {
+                        next = grid.after(t);
+                        return Some(Point {
+                            interpolated,
+                            ..Point::at(t, v)
+                        });
+                    }
+                    // No value up to the next row: none before the first
+                    // row or in a gap, and none at all past the last.
+                    None => next = cs.row_after(t).and_then(|r| grid.at_or_after(r)),
+                }
+            });
+            series.push(LabeledSeries::new(labels, points));
         }
     }
     Ok(Built::Series {
@@ -5219,7 +5290,8 @@ where
 /// increase so far ([`per_source::counter_series`]) at every point of the
 /// grid, from the rows [`build_unheld_counter`] reads, so a restart adds
 /// nothing and copies of one process count once. Series of one label set
-/// from several parts are summed.
+/// from several parts are summed, in the order the parts are read. The
+/// points are produced as they are read.
 fn build_adjusted_counter<'a, 'expr>(
     ctx: &Ctx<'a>,
     sel: &'expr parser::VectorSelector,
@@ -5229,18 +5301,19 @@ fn build_adjusted_counter<'a, 'expr>(
 where
     'expr: 'a,
 {
-    let grid = grid_points(ctx);
+    let grid = Grid::of(ctx);
     let mut order: Vec<crate::labels::Labels> = Vec::new();
-    let mut summed: std::collections::HashMap<crate::labels::Labels, Vec<f64>> =
-        std::collections::HashMap::new();
+    let mut parts: std::collections::HashMap<
+        crate::labels::Labels,
+        Vec<per_source::CounterSeries>,
+    > = std::collections::HashMap::new();
     for set in counter_sets(ctx, sel, metric_name, read, false)? {
         for (labels, cs) in series_of(ctx, set, metric_name, read)? {
-            let values = grid.iter().map(|t| cs.increase_at(*t));
-            match summed.get_mut(&labels) {
-                Some(acc) => acc.iter_mut().zip(values).for_each(|(a, v)| *a += v),
+            match parts.get_mut(&labels) {
+                Some(acc) => acc.push(cs),
                 None => {
                     order.push(labels.clone());
-                    summed.insert(labels, values.collect());
+                    parts.insert(labels, vec![cs]);
                 }
             }
         }
@@ -5248,13 +5321,15 @@ where
     let series: SeriesSet<'a> = order
         .into_iter()
         .map(|labels| {
-            let values = summed.remove(&labels).expect("listed");
-            let points: Vec<Point> = grid
-                .iter()
-                .zip(values)
-                .map(|(t, v)| Point::at(*t, v))
-                .collect();
-            LabeledSeries::new(labels, points.into_iter())
+            let parts = parts.remove(&labels).expect("listed");
+            let points = grid.points().map(move |t| {
+                #[cfg(test)]
+                BARE_COUNTER_POINTS.with(|n| n.set(n.get() + 1));
+                let mut parts = parts.iter();
+                let first = parts.next().map_or(0.0, |cs| cs.increase_at(t));
+                Point::at(t, parts.fold(first, |v, cs| v + cs.increase_at(t)))
+            });
+            LabeledSeries::new(labels, points)
         })
         .collect();
     Ok(Built::Series {

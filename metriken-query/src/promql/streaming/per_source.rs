@@ -2188,6 +2188,11 @@ impl CounterSeries {
         Some((self.raw[k] + (self.raw[k + 1] - self.raw[k]) * frac, true))
     }
 
+    /// The time of the first row after `t`, if any.
+    pub(crate) fn row_after(&self, t: u64) -> Option<u64> {
+        self.ts.get(self.ts.partition_point(|r| *r <= t)).copied()
+    }
+
     /// The series' own increase so far at `t`: 0 up to its first row,
     /// interpolated between two rows the data runs on between, flat across a
     /// gap and after the last row.

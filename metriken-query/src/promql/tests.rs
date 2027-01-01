@@ -12144,3 +12144,74 @@ fn a_series_that_starts_past_the_end_is_not_in_the_result() {
         assert!(points.iter().all(|p| p.1 == want), "{q}: {points:?}");
     }
 }
+
+/// The inner evaluation of `rate`, `irate`, `increase` and `deriv` of a
+/// subquery runs past its last point, a step or the longest interval of a
+/// counter it names, so that point is what it is in a longer query; it
+/// evaluates and reads no more than the first point there of each series.
+/// With one row a day, `rate(c[1m:100ms])` evaluated all 864,000 inner
+/// points of a day past the grid. Each evaluation still evaluates its
+/// lookback before the grid (here a day, the source's interval, in
+/// 864,000 points it drops) and its grid and look-ahead (at most two
+/// ranges), one point at a time.
+#[test]
+fn a_subquery_evaluates_one_inner_point_past_its_grid() {
+    const DAY: u64 = 86_400;
+    // Points of 100 ms in a day, and in the range of a minute.
+    const DAY_POINTS: u64 = DAY * 10;
+    const RANGE_POINTS: u64 = 600;
+    let mut source = Memory::new(DAY * 1000);
+    let days: Vec<u64> = (10..=40).collect();
+    source.add_counter(
+        "c",
+        Counter {
+            labels: Labels::default(),
+            timestamps: days.iter().map(|d| d * DAY * 1_000_000_000).collect(),
+            values: days.iter().map(|d| d * DAY * 1000).collect(),
+            windows: None,
+        },
+    );
+    let engine = QueryEngine::new(Arc::new(source));
+    use crate::promql::streaming::dispatch::{
+        BARE_COUNTER_POINTS, INNERMOST_EVALUATIONS, INNER_POINTS_PAST_GRID,
+    };
+    for (q, want) in [
+        ("rate(c[1m:100ms])", Some(1000.0)),
+        ("increase(c[1m:100ms])", Some(60_000.0)),
+        ("irate(c[1m:100ms])", Some(1000.0)),
+        // The slope of the values as stored, held between rows: not the
+        // rate, at a row.
+        ("deriv(c[1m:100ms])", None),
+        ("rate(sum(c)[1m:100ms])", Some(1000.0)),
+    ] {
+        INNER_POINTS_PAST_GRID.with(|n| n.set(0));
+        BARE_COUNTER_POINTS.with(|n| n.set(0));
+        INNERMOST_EVALUATIONS.with(|n| n.set(0));
+        let result = engine
+            .query(q, Some((20 * DAY) as f64 + 0.5))
+            .unwrap_or_else(|e| panic!("{q}: {e}"));
+        let QueryResult::Vector { result, .. } = result else {
+            panic!("{q}: {result:?}");
+        };
+        assert_eq!(result.len(), 1, "{q}: {result:?}");
+        if let Some(want) = want {
+            assert!(
+                (result[0].value.1 - want).abs() < 1e-6 * want,
+                "{q}: {result:?}"
+            );
+        }
+        let evaluations = INNERMOST_EVALUATIONS.with(|n| n.get()) as u64;
+        let past = INNER_POINTS_PAST_GRID.with(|n| n.get());
+        assert!(
+            past <= evaluations,
+            "{q}: {past} inner points past the grid read in {evaluations} evaluations"
+        );
+        let points = BARE_COUNTER_POINTS.with(|n| n.get());
+        let most = evaluations * (DAY_POINTS + 2 * RANGE_POINTS + 10);
+        assert!(
+            points <= most,
+            "{q}: the counter evaluated at {points} points in {evaluations} \
+             evaluations, more than {most}"
+        );
+    }
+}
