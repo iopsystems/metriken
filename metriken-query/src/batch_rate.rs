@@ -21,7 +21,8 @@
 //! earlier than a read that ends it at the last segment, so the two can
 //! differ the same way.
 
-use std::collections::VecDeque;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use crate::display::BucketReducer;
@@ -1332,28 +1333,81 @@ pub(crate) const BLOCK: usize = 1024;
 /// Accumulators per group and grid point. A group's accumulators are
 /// allocated in blocks of [`BLOCK`] grid points, a block when a point first
 /// reaches it, so a group with points in a short stretch holds that
-/// stretch.
+/// stretch. Nothing is allocated for the blocks no point reaches, so a grid
+/// of many more points than are emitted (a fine step over a long range)
+/// costs what its points do.
 pub(crate) struct Grouped<A> {
     op: AggOp,
     group_of: Vec<usize>,
     labels: Vec<Labels>,
-    blocks: Vec<Vec<Option<Box<[A]>>>>,
+    blocks: Vec<Blocks<A>>,
     grid_len: usize,
+}
+
+/// One group's blocks, by block index.
+struct Blocks<A> {
+    /// The index of `hot`, the block last written; `usize::MAX`, which no
+    /// block has (an index is at most `usize::MAX / BLOCK`), for none.
+    hot_at: usize,
+    /// The block last written, kept out of `rest` so that the points of one
+    /// block, which a group's members emit in turn, find it without a
+    /// lookup.
+    hot: Box<[A]>,
+    rest: BTreeMap<usize, Box<[A]>>,
+}
+
+impl<A> Default for Blocks<A> {
+    fn default() -> Self {
+        Self {
+            hot_at: usize::MAX,
+            hot: Box::default(),
+            rest: BTreeMap::new(),
+        }
+    }
+}
+
+impl<A: Accum> Blocks<A> {
+    /// Every block, in `rest`.
+    fn settle(&mut self) {
+        if self.hot_at != usize::MAX {
+            self.rest.insert(
+                std::mem::replace(&mut self.hot_at, usize::MAX),
+                std::mem::take(&mut self.hot),
+            );
+        }
+    }
+
+    /// Block `b` of a grid of `grid_len` points, made the hot block:
+    /// allocated if no point reached it yet. For a block other than the hot
+    /// one.
+    fn refill(&mut self, b: usize, grid_len: usize) -> &mut [A] {
+        self.settle();
+        let block = self.rest.remove(&b).unwrap_or_else(|| {
+            let len = BLOCK.min(grid_len - b * BLOCK);
+            vec![A::default(); len].into_boxed_slice()
+        });
+        self.hot_at = b;
+        self.hot = block;
+        &mut self.hot
+    }
+
+    /// The blocks in order of index.
+    fn into_sorted(mut self) -> BTreeMap<usize, Box<[A]>> {
+        self.settle();
+        self.rest
+    }
 }
 
 impl<A: Accum> Grouped<A> {
     /// Accumulators for groups `labels`, where series `s` (an index into
     /// what this sink is fed) belongs to group `group_of[s]`.
     pub fn new(op: AggOp, labels: Vec<Labels>, group_of: Vec<usize>, grid: &Grid) -> Self {
-        let grid_len = grid.len();
         Self {
             op,
             group_of,
-            blocks: (0..labels.len())
-                .map(|_| (0..grid_len.div_ceil(BLOCK)).map(|_| None).collect())
-                .collect(),
+            blocks: (0..labels.len()).map(|_| Blocks::default()).collect(),
             labels,
-            grid_len,
+            grid_len: grid.len(),
         }
     }
 
@@ -1361,16 +1415,17 @@ impl<A: Accum> Grouped<A> {
     pub fn merge(&mut self, other: Grouped<A>) {
         let op = self.op;
         for (mine, theirs) in self.blocks.iter_mut().zip(other.blocks) {
-            for (mine, theirs) in mine.iter_mut().zip(theirs) {
-                let Some(theirs) = theirs else {
-                    continue;
-                };
-                let Some(mine) = mine else {
-                    *mine = Some(theirs);
-                    continue;
-                };
-                for (a, b) in mine.iter_mut().zip(theirs.iter()) {
-                    a.merge(op, b);
+            mine.settle();
+            for (b, theirs) in theirs.into_sorted() {
+                match mine.rest.entry(b) {
+                    Entry::Vacant(e) => {
+                        e.insert(theirs);
+                    }
+                    Entry::Occupied(mut e) => {
+                        for (a, b) in e.get_mut().iter_mut().zip(theirs.iter()) {
+                            a.merge(op, b);
+                        }
+                    }
                 }
             }
         }
@@ -1381,9 +1436,19 @@ impl<A: Accum> Grouped<A> {
         self.grid_len.div_ceil(BLOCK)
     }
 
+    /// The first of group `g`'s blocks at or after block `b` that a point
+    /// reached and that was not taken.
+    pub fn next_block(&mut self, g: usize, b: usize) -> Option<usize> {
+        let blocks = &mut self.blocks[g];
+        blocks.settle();
+        blocks.rest.range(b..).next().map(|(b, _)| *b)
+    }
+
     /// Group `g`'s block `b`, taken out of this sink.
     pub fn take_block(&mut self, g: usize, b: usize) -> Option<Box<[A]>> {
-        self.blocks[g][b].take()
+        let blocks = &mut self.blocks[g];
+        blocks.settle();
+        blocks.rest.remove(&b)
     }
 
     /// Each group's points in order, handed to `f` with the group's index;
@@ -1391,10 +1456,7 @@ impl<A: Accum> Grouped<A> {
     fn drain(self, grid: &Grid, mut f: impl FnMut(usize, Point)) -> Vec<Labels> {
         let op = self.op;
         for (g, blocks) in self.blocks.into_iter().enumerate() {
-            for (b, block) in blocks.into_iter().enumerate() {
-                let Some(block) = block else {
-                    continue;
-                };
+            for (b, block) in blocks.into_sorted() {
                 for (i, a) in block.iter().enumerate() {
                     if a.count() > 0 {
                         let k = b * BLOCK + i;
@@ -1453,8 +1515,19 @@ impl<'d> GroupFlush<'d> {
         grid: &Grid,
     ) {
         while self.next[g] < upto {
-            let b = self.next[g];
-            self.next[g] += 1;
+            // The next block a point reached in any part: the blocks between
+            // hold no point, and a fine grid has many more of them than
+            // points.
+            let Some(b) = parts
+                .iter_mut()
+                .filter_map(|part| part.next_block(g, self.next[g]))
+                .min()
+                .filter(|b| *b < upto)
+            else {
+                self.next[g] = upto;
+                break;
+            };
+            self.next[g] = b + 1;
             let mut merged: Option<Box<[Compact]>> = None;
             for part in parts.iter_mut() {
                 let Some(theirs) = part.take_block(g, b) else {
@@ -1521,11 +1594,13 @@ pub(crate) fn points_before(grid: &Grid, t: u64) -> usize {
 impl<A: Accum> Sink for Grouped<A> {
     fn emit(&mut self, series: usize, index: usize, p: Point) {
         let op = self.op;
-        let block = self.blocks[self.group_of[series]][index / BLOCK].get_or_insert_with(|| {
-            let len = BLOCK.min(self.grid_len - index / BLOCK * BLOCK);
-            vec![A::default(); len].into_boxed_slice()
-        });
-        block[index % BLOCK].add(op, &p);
+        let (b, i) = (index / BLOCK, index % BLOCK);
+        let blocks = &mut self.blocks[self.group_of[series]];
+        if blocks.hot_at == b {
+            blocks.hot[i].add(op, &p);
+        } else {
+            blocks.refill(b, self.grid_len)[i].add(op, &p);
+        }
     }
 }
 
@@ -2589,6 +2664,57 @@ mod tests {
             "{got} against {expected}"
         );
         assert_ne!(((0.3 + 0.2) + 0.1f64).to_bits(), expected.to_bits());
+    }
+
+    /// `GroupFlush::feed` leaves a block at or after `upto` alone, though it
+    /// is the next one a point reached: points are still added to it. The
+    /// blocks between are empty, and each part reaches its own.
+    #[test]
+    fn feeding_stops_at_the_block_it_is_given() {
+        let grid = Grid {
+            start_ns: 0,
+            end_ns: 9 * BLOCK as u64,
+            step_ns: 1,
+            span_ns: 1,
+            range: false,
+            increase: false,
+        };
+        let point = Point {
+            t: 0,
+            v: 1.0,
+            bounds: None,
+            edges: None,
+            interpolated: false,
+            timing: false,
+        };
+        let display = GridDisplay {
+            width: None,
+            band: [0.25, 0.75],
+            ops: Vec::new(),
+        };
+        let labels = vec![Labels::default()];
+        let new = || Grouped::<Compact>::new(AggOp::Sum, labels.clone(), vec![0], &grid);
+        let (mut a, mut b) = (new(), new());
+        a.emit(0, 5, point);
+        a.emit(0, 4 * BLOCK, point);
+        b.emit(0, 6 * BLOCK + 1, point);
+        let mut flush = GroupFlush::new(AggOp::Sum, 1, &display);
+        for upto in [1, 3, 4] {
+            flush.feed(0, upto, &mut [&mut a, &mut b], &grid);
+            assert_eq!(flush.fed(), upto);
+        }
+        b.emit(0, 4 * BLOCK, point);
+        a.emit(0, 6 * BLOCK + 1, point);
+        flush.feed(0, 10, &mut [&mut a, &mut b], &grid);
+        let got: Vec<f64> = flush
+            .into_reducers()
+            .remove(0)
+            .finish(Default::default(), 1e-9, &crate::DisplayOptions::default())
+            .points
+            .iter()
+            .map(|p| p.median)
+            .collect();
+        assert_eq!(got, [1.0, 2.0, 2.0]);
     }
 
     thread_local! {

@@ -102,15 +102,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   build; a release build gave no value at a time before an earlier one.
   The timestamps are now evaluated in order and once each. In
   metriken-query 0.42.0 through 0.54.1 (a release build run at 0.54.1).
-- **Fixed:** `histogram_count`, `histogram_sum`, `histogram_mean` and
-  `histogram_quantile` of a gauge histogram over a range at a very fine
-  step, such as 0 to 1.7e9 s at a step of 1e-9 s, panicked ("capacity
-  overflow"): every evaluation time was collected before a row was read,
-  which for a shorter range took 8 bytes a step (80 MB for ten seconds at
-  a step of 1 µs). The times are now walked one at a time, and a stretch
-  with no row held is skipped to the next row, so that range gives its
-  points at 1.7e9 s at once. In metriken-query 0.42.0, which first reads a
-  gauge histogram, through 0.54.1 (both run).
+- **Fixed:** `histogram_count`, `histogram_sum`, `histogram_mean`,
+  `histogram_quantile`, `histogram_quantiles` and `histogram_heatmap` of a
+  gauge histogram over a range at a very fine step, such as 0 to 1.7e9 s
+  at a step of 1e-9 s, panicked ("capacity overflow"): every evaluation
+  time was collected before a row was read, which for a shorter range took
+  8 bytes a step (80 MB for ten seconds at a step of 1 µs). The times are
+  now walked one at a time, and a stretch with no row held is skipped to
+  the next row, so that range gives its points at 1.7e9 s at once. In
+  metriken-query 0.42.0, which first reads a gauge histogram, through
+  0.54.1 (both run).
+- **Fixed:** a `sum`, `avg`, `min`, `max` or `count` of `rate` or `irate`
+  over a segmented reader or an archive at a very fine step, such as
+  `sum(rate(c[1m]))` from 0 to 1.7e9 s at a step of 1e-9 s, aborted the
+  process ("memory allocation of 26562500000000016 bytes failed"), which
+  unlike a panic cannot be caught; `rate(c[1m])` alone returned. It took
+  16 bytes for each group and each 1024 grid points before it read a row.
+  It now allocates only for the stretches of the grid that its points
+  reach, so that query returns at once, as a range query and in
+  `query_range_display`. In metriken-query 0.34.3, which first computes
+  such an aggregate in one pass, through 0.54.1 (0.34.3, 0.35.0 and 0.54.1
+  run; over an archive from 0.35.0, the earliest run with one);
+  `increase` too, from 0.51.0, which first has it (0.51.0 and 0.54.1 run),
+  except over a process group of several members (copies or dumps of a
+  recording, or a source whose producer restarted), where it still
+  collects every evaluation time and panics or aborts at such a step.
 - **Fixed:** of two series with the same labels from two children of one
   source (two unlabelled files of a `ParquetBuilder`, or two recordings of
   one label set in a `RecordingsSource`), a `rate`, `irate` or `increase`
