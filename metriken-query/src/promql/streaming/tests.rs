@@ -1025,10 +1025,81 @@ fn a_range_of_585_years_reads_back_past_time_0_from_every_source() {
     }
 }
 
+/// A gauge histogram function walks its evaluation times without
+/// collecting them: over 0..1.7e9 s at a step of 1 ns, 1.7e18 times, the
+/// collection overflowed a `Vec`'s capacity and panicked, and a shorter
+/// range took 8 bytes a step. The walk also goes straight to a part's next
+/// row when no row is held, so this range, whose only rows are a minute
+/// from 1.7e9 s, evaluates the few times at its end. Each query runs on its
+/// own thread and this waits a bounded time for it.
+#[test]
+fn a_gauge_histogram_function_at_a_nanosecond_step_walks_its_times() {
+    use crate::types::{Histogram, HistogramSnapshot};
+
+    let mut source = Memory::new(1000);
+    let timestamps: Vec<u64> = (0..60u64)
+        .map(|k| (ROWS_FROM as u64 + k) * 1_000_000_000)
+        .collect();
+    source.push_gauge_histogram_series(
+        "gh",
+        Histogram {
+            labels: Labels::default(),
+            config: ::histogram::Config::new(4, 16).unwrap(),
+            snapshots: timestamps
+                .iter()
+                .map(|_| HistogramSnapshot {
+                    index: vec![1, 3],
+                    count: vec![5, 9],
+                })
+                .collect(),
+            timestamps,
+        },
+    );
+    let engine = Arc::new(QueryEngine::new(Arc::new(source)));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let queries = [
+        "histogram_count(gh)",
+        "histogram_sum(gh)",
+        "histogram_quantile(0.5, gh)",
+    ];
+    for q in queries {
+        // The first point is the one a range of one point at the rows'
+        // start has.
+        let want = match engine.query_range(q, ROWS_FROM, ROWS_FROM, 1.0) {
+            Ok(QueryResult::Matrix { result, .. }) => result[0].values[0],
+            other => panic!("{q}: {other:?}"),
+        };
+        let (engine, tx) = (engine.clone(), tx.clone());
+        std::thread::spawn(move || {
+            let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                engine.query_range(q, 0.0, ROWS_FROM, 1e-9)
+            }));
+            let _ = tx.send((q, want, got));
+        });
+    }
+    for _ in queries {
+        let (q, want, got) = rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("every query returns within a minute");
+        let Ok(Ok(QueryResult::Matrix { result, .. })) = got else {
+            panic!("{q}: {:?}", got.map(|r| r.map(|_| ())));
+        };
+        assert_eq!(result.len(), 1, "{q}: {result:?}");
+        let values = &result[0].values;
+        assert!(!values.is_empty(), "{q}: no point");
+        assert_eq!(values[0], want, "{q}");
+        assert!(
+            values.iter().all(|&(t, _)| t >= ROWS_FROM),
+            "{q}: {values:?}"
+        );
+    }
+}
+
 /// Over a group of two recordings of one process, 60 days of daily rows
 /// and the last 10 days hourly, a point reads its members' windows, so a
-/// range of 585 years reads as one of 570 years there too. Wrapped to 21
-/// days, it held only part of the daily member's rows.
+/// range of 585 years reads as one of 570 years there too. No member covers
+/// the range, so the finest answers, the hourly one. A window wrapped to 21
+/// days is covered by the daily member, which then answered instead.
 #[cfg(feature = "archive")]
 #[test]
 fn a_range_of_585_years_reads_back_past_time_0_over_a_group_of_two_intervals() {
