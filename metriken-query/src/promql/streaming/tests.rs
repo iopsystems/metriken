@@ -1158,3 +1158,84 @@ fn a_range_of_585_years_reads_back_past_time_0_over_a_group_of_two_intervals() {
         }
     }
 }
+
+/// A batched aggregate of a rate over an archive allocates for the blocks
+/// of its grid that points reach, not for every block: over 0..1.7e9 s at a
+/// step of 1 ns, 1.7e18 grid points, it took 16 bytes for each group and
+/// each 1024 grid points before it read a row (26 PB here), and the failed
+/// allocation aborted the process. The rows, a minute from 1.7e9 s, give
+/// the 1000 points from 1.7e9 s to the end of the range, which an `f64`
+/// reads as a microsecond past 1.7e9 s. A grouped display read of the same
+/// range fed each group's reducer block by block, over each of 1.7e15
+/// blocks. Each query runs on its own thread and this waits a bounded time
+/// for it.
+#[cfg(feature = "archive")]
+#[test]
+fn a_batched_aggregate_at_a_nanosecond_step_allocates_for_the_points_it_reaches() {
+    use std::collections::BTreeMap;
+
+    use metriken_storage::{ArchiveReader, BufferPool, InMemorySource};
+
+    use crate::MetricsSource;
+
+    let labels = BTreeMap::from([("source".to_string(), "a".to_string())]);
+    let archive = Arc::new(
+        ArchiveReader::from_in_memory(
+            vec![InMemorySource {
+                name: "a".to_string(),
+                labels: labels.clone(),
+                metadata: labels,
+                complete: true,
+                tables: vec![("t".to_string(), vec![rows_parquet(1_700_000_000, 1, 0, 60)])],
+            }],
+            None,
+            BufferPool::new(16 << 20),
+        )
+        .unwrap(),
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    let queries = [
+        "rate(c[1m])",
+        "sum(rate(c[1m]))",
+        "sum by (source) (rate(c[1m]))",
+        "max(irate(c[1m]))",
+    ];
+    for q in queries {
+        let (archive, tx) = (archive.clone(), tx.clone());
+        std::thread::spawn(move || {
+            let points = match archive.query_range(q, 0.0, 1.7e9, 1e-9) {
+                Ok(QueryResult::Matrix { result, .. }) => result
+                    .into_iter()
+                    .map(|m| (m.values.len(), m.values.first().copied()))
+                    .collect::<Vec<_>>(),
+                other => panic!("{q}: {other:?}"),
+            };
+            let display = match archive.query_range_display(
+                q,
+                0.0,
+                1.7e9,
+                1e-9,
+                &crate::DisplayOptions {
+                    budget: 20,
+                    ..Default::default()
+                },
+            ) {
+                Ok(crate::DisplayResult::Series { result, .. }) => {
+                    result.into_iter().map(|s| s.raw_points).collect::<Vec<_>>()
+                }
+                other => panic!("{q}: {other:?}"),
+            };
+            let _ = tx.send((q, points, display));
+        });
+    }
+    drop(tx);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    for _ in queries {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let (q, points, display) = rx
+            .recv_timeout(left)
+            .expect("each query returns within 60 s");
+        assert_eq!(points, [(1000, Some((1.7e9, 10.0)))], "{q}");
+        assert_eq!(display, [1000], "{q}");
+    }
+}
