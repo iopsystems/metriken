@@ -2666,6 +2666,57 @@ mod tests {
         assert_ne!(((0.3 + 0.2) + 0.1f64).to_bits(), expected.to_bits());
     }
 
+    /// `GroupFlush::feed` leaves a block at or after `upto` alone, though it
+    /// is the next one a point reached: points are still added to it. The
+    /// blocks between are empty, and each part reaches its own.
+    #[test]
+    fn feeding_stops_at_the_block_it_is_given() {
+        let grid = Grid {
+            start_ns: 0,
+            end_ns: 9 * BLOCK as u64,
+            step_ns: 1,
+            span_ns: 1,
+            range: false,
+            increase: false,
+        };
+        let point = Point {
+            t: 0,
+            v: 1.0,
+            bounds: None,
+            edges: None,
+            interpolated: false,
+            timing: false,
+        };
+        let display = GridDisplay {
+            width: None,
+            band: [0.25, 0.75],
+            ops: Vec::new(),
+        };
+        let labels = vec![Labels::default()];
+        let new = || Grouped::<Compact>::new(AggOp::Sum, labels.clone(), vec![0], &grid);
+        let (mut a, mut b) = (new(), new());
+        a.emit(0, 5, point);
+        a.emit(0, 4 * BLOCK, point);
+        b.emit(0, 6 * BLOCK + 1, point);
+        let mut flush = GroupFlush::new(AggOp::Sum, 1, &display);
+        for upto in [1, 3, 4] {
+            flush.feed(0, upto, &mut [&mut a, &mut b], &grid);
+            assert_eq!(flush.fed(), upto);
+        }
+        b.emit(0, 4 * BLOCK, point);
+        a.emit(0, 6 * BLOCK + 1, point);
+        flush.feed(0, 10, &mut [&mut a, &mut b], &grid);
+        let got: Vec<f64> = flush
+            .into_reducers()
+            .remove(0)
+            .finish(Default::default(), 1e-9, &crate::DisplayOptions::default())
+            .points
+            .iter()
+            .map(|p| p.median)
+            .collect();
+        assert_eq!(got, [1.0, 2.0, 2.0]);
+    }
+
     thread_local! {
         /// Set by a test to make `SeriesRate::settle` walk from the range's
         /// start, as it did before it started at the first sample.
