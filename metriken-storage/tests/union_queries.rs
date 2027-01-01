@@ -2105,18 +2105,21 @@ fn an_increase_over_copies_is_held_for_the_series_spacing() {
 /// counter rising 1000 a second, of one process recorded by one source
 /// every second to 10:09:05 and another every minute to 10:09:00 (from
 /// 10:00, or from 10:07), has `increase(c[5m])` 300000 at the last row and
-/// 5, 20 and 50 s after it, where the minutely source holds the series.
-/// Two copies of a source with the counter in every 16th of its rows, a
+/// 5, 20 and 50 s after it, where the minutely source holds the series;
+/// and with a counter rising at a varying rate ([`varying`]), the two
+/// sources from 10:00 have the same `increase(c[1m])` at the last row and
+/// 5, 20 and 50 s after it. Two copies of a source with the counter in every 16th of its rows, a
 /// second apart, to 10:09:52, have `increase(c[1m])` 60000 at the last row
 /// and 1, 5 and 15 s after it.
 #[test]
 fn a_held_group_increase_is_the_increase_at_the_last_row() {
     let dir = tempfile::tempdir().unwrap();
     let z = at(10, 0, 0);
-    let linear = |rows: Vec<u64>, every: u64| {
+    let counter = |rows: Vec<u64>, every: u64, linear: bool| {
         spec(&[("host", "a")], &[("e1", z)], rows, move |ts| Read {
             counters: match (ts - z) / S % every {
-                0 => vec![("cpu_cycles", (ts - BASE) / MS)],
+                0 if linear => vec![("cpu_cycles", (ts - BASE) / MS)],
+                0 => vec![("cpu_cycles", 10_000_000_000_000 + varying(ts - BASE, 0.0))],
                 _ => Vec::new(),
             },
             gauges: vec![("g", 1)],
@@ -2124,6 +2127,7 @@ fn a_held_group_increase_is_the_increase_at_the_last_row() {
             window: MS,
         })
     };
+    let linear = |rows: Vec<u64>, every: u64| counter(rows, every, true);
     let fine_to = at(10, 9, 5);
     let coarse = archive(
         dir.path(),
@@ -2131,6 +2135,14 @@ fn a_held_group_increase_is_the_increase_at_the_last_row() {
         &[
             linear(rows(z, fine_to, S), 1),
             linear(rows(z, at(10, 9, 0), MIN), 1),
+        ],
+    );
+    let coarse_varying = archive(
+        dir.path(),
+        "coarse_varying",
+        &[
+            counter(rows(z, fine_to, S), 1, false),
+            counter(rows(z, at(10, 9, 0), MIN), 1, false),
         ],
     );
     let coarse_late = archive(
@@ -2154,7 +2166,15 @@ fn a_held_group_increase_is_the_increase_at_the_last_row() {
             &coarse,
             fine_to,
             "5m",
-            300_000.0,
+            Some(300_000.0),
+            [5, 20, 50],
+        ),
+        (
+            "1 s and 60 s, varying",
+            &coarse_varying,
+            fine_to,
+            "1m",
+            None,
             [5, 20, 50],
         ),
         (
@@ -2162,7 +2182,7 @@ fn a_held_group_increase_is_the_increase_at_the_last_row() {
             &coarse_late,
             fine_to,
             "5m",
-            300_000.0,
+            Some(300_000.0),
             [5, 20, 50],
         ),
         (
@@ -2170,17 +2190,21 @@ fn a_held_group_increase_is_the_increase_at_the_last_row() {
             &copies,
             sparse_to,
             "1m",
-            60_000.0,
+            Some(60_000.0),
             [1, 5, 15],
         ),
     ];
-    for (fixture, reader, last, r, want, after) in cases {
+    for (fixture, reader, last, r, known, after) in cases {
         let query = format!("increase(cpu_cycles[{r}])");
         let at_last = instant_by_labels(reader, &query, last);
         let [(labels, (_, v))] = &at_last.into_iter().collect::<Vec<_>>()[..] else {
             panic!("{fixture}: {query} at the last row: not one series");
         };
-        assert!(close(*v, want), "{fixture}: {query} at the last row: {v}");
+        let want = *v;
+        assert!(
+            known.is_none_or(|k| close(want, k)),
+            "{fixture}: {query} at the last row: {want}"
+        );
         for k in after {
             let t = last + k * S;
             let what = format!("{fixture}: {query} {k} s after the last row");
