@@ -186,13 +186,15 @@ impl Track {
 /// gives), a point past the time it holds at is the increase over the same
 /// span ending there, which may be a later member's row than the held
 /// member's. The members must have each held series' rows from where an
-/// instant at that time reads them. A point that crosses a stretch no
-/// member read is interpolated; no point carries a band.
+/// instant at that time reads them. With `only_held`, only those held
+/// points are given. A point that crosses a stretch no member read is
+/// interpolated; no point carries a band.
 pub(crate) fn increase(
     members: Vec<MemberRows>,
     times: &[u64],
     range_ns: u64,
     holds: &HashMap<Labels, u64>,
+    only_held: bool,
 ) -> Vec<(Labels, Vec<Point>)> {
     let n = members.len();
     let epochs: Vec<Option<String>> = members.iter().map(|m| m.epoch.clone()).collect();
@@ -258,7 +260,7 @@ pub(crate) fn increase(
                     Some(last) if out > last && !read_at(out) => last,
                     _ => out,
                 };
-                if !read_at(t) {
+                if (only_held && t == out) || !read_at(t) {
                     continue;
                 }
                 let from = t.saturating_sub(range_ns);
@@ -385,7 +387,7 @@ mod tests {
     /// The point at `t` of a range ending at `end_s`.
     fn until(members: Vec<MemberRows>, t: u64, range_s: u64, end_s: u64) -> Option<f64> {
         let holds = holds(&members, end_s * S);
-        increase(members, &[t * S], range_s * S, &holds)
+        increase(members, &[t * S], range_s * S, &holds, false)
             .first()?
             .1
             .first()
@@ -433,7 +435,7 @@ mod tests {
         let end = 31 * S + 1;
         let held = holds(&members(), end);
         assert!(held.is_empty(), "held: {held:?}");
-        let got = increase(members(), &[end], 10 * S, &held);
+        let got = increase(members(), &[end], 10 * S, &held, false);
         assert!(got.iter().all(|(_, p)| p.is_empty()), "{got:?}");
     }
 

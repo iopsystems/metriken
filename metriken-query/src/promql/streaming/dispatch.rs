@@ -5669,44 +5669,73 @@ where
             // held at a row before the first time is evaluated there, so
             // its window starts earlier than these rows: each member reads
             // it again, from where an instant there would, up to where its
-            // first read starts.
-            let holds = super::group_increase::holds(&rows, ctx.end_ns);
-            let early: std::collections::HashMap<&crate::labels::Labels, u64> = holds
+            // first read starts. Those rows give only its held points; its
+            // other points come from these rows alone, as without a hold.
+            let mut holds = super::group_increase::holds(&rows, ctx.end_ns);
+            let early: std::collections::HashMap<crate::labels::Labels, u64> = holds
                 .iter()
                 .filter(|(_, &at)| at < first)
-                .map(|(labels, &at)| (labels, at))
+                .map(|(labels, &at)| (labels.clone(), at))
                 .collect();
+            holds.retain(|labels, _| !early.contains_key(labels));
+            let mut held_rows: Vec<super::group_increase::MemberRows> = Vec::new();
             if let Some(&at) = early.values().min() {
-                for (&(interval_ns, m), member) in ranked.iter().zip(rows.iter_mut()) {
+                for (&(interval_ns, m), member) in ranked.iter().zip(rows.iter()) {
+                    let mut series: Vec<(crate::labels::Labels, Vec<crate::types::CounterSample>)> =
+                        member
+                            .series
+                            .iter()
+                            .filter(|(labels, _)| early.contains_key(labels))
+                            .cloned()
+                            .collect();
                     let read_from = group_increase_from(m, first, range_ns, interval_ns);
                     let from = group_increase_from(m, at, range_ns, interval_ns);
-                    if from >= read_from {
-                        continue;
-                    }
-                    for (labels, mut before) in
-                        group_increase_streams(m, name, &selection, from, read_from - 1)
-                    {
-                        let Some(&held) = early.get(&labels) else {
-                            continue;
-                        };
-                        let start = group_increase_from(m, held, range_ns, interval_ns);
-                        before.retain(|x| x.ts >= start);
-                        if before.is_empty() {
-                            continue;
-                        }
-                        match member.series.iter_mut().find(|(l, _)| *l == labels) {
-                            Some((_, samples)) => {
-                                before.append(samples);
-                                *samples = before;
+                    if from < read_from {
+                        for (labels, mut before) in
+                            group_increase_streams(m, name, &selection, from, read_from - 1)
+                        {
+                            let Some(&held) = early.get(&labels) else {
+                                continue;
+                            };
+                            let start = group_increase_from(m, held, range_ns, interval_ns);
+                            before.retain(|x| x.ts >= start);
+                            if before.is_empty() {
+                                continue;
                             }
-                            None => member.series.push((labels, before)),
+                            match series.iter_mut().find(|(l, _)| *l == labels) {
+                                Some((_, samples)) => {
+                                    before.append(samples);
+                                    *samples = before;
+                                }
+                                None => series.push((labels, before)),
+                            }
                         }
+                    }
+                    held_rows.push(super::group_increase::MemberRows {
+                        epoch: member.epoch.clone(),
+                        interval_ns: member.interval_ns,
+                        before_restart: member.before_restart,
+                        series,
+                    });
+                }
+            }
+            let mut series = super::group_increase::increase(rows, &times, range_ns, &holds, false);
+            if !early.is_empty() {
+                let held =
+                    super::group_increase::increase(held_rows, &times, range_ns, &early, true);
+                for (labels, points) in held.into_iter().filter(|(_, p)| !p.is_empty()) {
+                    match series.iter_mut().find(|(l, _)| *l == labels) {
+                        Some((_, have)) => {
+                            let at: std::collections::HashSet<u64> =
+                                have.iter().map(|p| p.t).collect();
+                            have.extend(points.into_iter().filter(|p| !at.contains(&p.t)));
+                            have.sort_by_key(|p| p.t);
+                        }
+                        None => series.push((labels, points)),
                     }
                 }
             }
-            out.extend(super::group_increase::increase(
-                rows, &times, range_ns, &holds,
-            ));
+            out.extend(series);
             continue;
         }
         // Every member is read over the whole range: a grid point

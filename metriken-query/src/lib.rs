@@ -351,9 +351,10 @@ pub use union::UnionMetricsSource;
 /// only when that sample is within the series' typical spacing of the
 /// range's end: the rate (or the increase) over the same span, ending at
 /// that sample. An `increase` over a process group of several members is
-/// held when any member would be held past its own last sample, and is
-/// then the increase over the window ending at the latest sample any
-/// member has; so where the members end at different times (a finer one
+/// held when any member with no sample after the range's end would be
+/// held past its own last sample, even where another member reads on after
+/// a hole over the end, and is then the increase over the window ending at
+/// the latest sample any member has at or before the range's end; so where the members end at different times (a finer one
 /// after a coarser one), a held `increase` is not the held `rate`, which
 /// is the coarser member's, times the window's length. A
 /// series whose last sample is further from the end has no points past it,
