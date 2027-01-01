@@ -14,19 +14,20 @@
 //! hole or its first row), the counter's increase between them is added
 //! where the counter runs on. It starts at the latest end of any counted
 //! piece, or at the window's start if that is later (a member held past a
-//! last row before the window clamps there): only the part of the stretch
-//! in the window is added, taking the increase as linear in time across
-//! it. The counter runs on within one member (across a hole in its rows,
-//! from its reset-adjusted values) and between members of one producer
-//! epoch (copies of one process) as the forward difference: a lower value
-//! there adds nothing, so a disagreement between two reads is not taken
-//! for a reset, and a reset that falls between two members' rows (a
-//! counter that wraps, or a sampler that zeroes on read) is not counted
-//! either. Nothing is added at
-//! the instant one member hands over to another, nor across a restart
-//! (members of two epochs): the counter started again, and the counts
-//! between the last row before the restart and the first after it were
-//! read by neither.
+//! last row before the window clamps there): then only the part in the
+//! window is added, from the next piece's member's increase since the
+//! window's start where it reaches it (as when the window starts in a
+//! stretch nobody answers), or else taking the increase across the
+//! stretch as linear in time. The counter runs on within one member
+//! (across a hole in its rows, from its reset-adjusted values) and between
+//! members of one producer epoch (copies of one process) as the forward
+//! difference: a lower value there adds nothing, so a disagreement between
+//! two reads is not taken for a reset, and a reset that falls between two
+//! members' rows (a counter that wraps, or a sampler that zeroes on read)
+//! is not counted either. Nothing is added at the instant one member hands
+//! over to another, nor across a restart (members of two epochs): the
+//! counter started again, and the counts between the last row before the
+//! restart and the first after it were read by neither.
 
 use std::collections::HashMap;
 
@@ -241,16 +242,28 @@ pub(crate) fn increase(
                     .or_else(|| holder(t))
             };
             // The increase from where the last piece ended to where the
-            // next starts, `(member, time, raw, cumulative)` each, over
-            // the part of it from the window's start `from`: a piece held
-            // past its member's last row ends there, which can be before
-            // `from`, and the increase across the stretch is then taken
-            // as linear in time, as between two rows.
+            // next starts, `(member, time, raw, cumulative)` each, over the
+            // part of it from the window's start `from`. A piece held past
+            // its member's last row ends there, which can be before
+            // `from`: the stretch then starts at `from`, where the next
+            // member reaches it (`cum_from`, its cumulative increase
+            // there, as the window starts in a stretch nobody answers),
+            // or else with the increase across the stretch taken as linear
+            // in time, as between two rows.
             let bridge = |from: u64,
                           (lm, lt, lraw, lcum): (usize, u64, f64, f64),
-                          (m, p, raw_p, cum_p): (usize, u64, f64, f64)|
+                          (m, p, raw_p, cum_p): (usize, u64, f64, f64),
+                          cum_from: Option<f64>|
              -> Option<f64> {
-                if !continues(lm, m) || p <= lt.max(from) {
+                if p <= lt.max(from) {
+                    return None;
+                }
+                if lt < from {
+                    if let Some(cum_from) = cum_from {
+                        return Some(cum_p - cum_from);
+                    }
+                }
+                if !continues(lm, m) {
                     return None;
                 }
                 let added = if lm == m {
@@ -263,6 +276,11 @@ pub(crate) fn increase(
                 } else {
                     added
                 })
+            };
+            // Where a last piece ends before the window, the cumulative
+            // increase at the window's start of `track`, if it reaches it.
+            let cum_from = |track: &Track, l: (usize, u64, f64, f64), from: u64| {
+                (l.1 < from).then(|| track.reached(from)).flatten()
             };
             // Whether a member's run holds `t` and the member has a row at
             // or after it.
@@ -329,7 +347,8 @@ pub(crate) fn increase(
                         }
                     }
                     if let Some(l) = last {
-                        if let Some(added) = bridge(from, l, (m, p, raw_p, cum_p)) {
+                        let reach = cum_from(track, l, from);
+                        if let Some(added) = bridge(from, l, (m, p, raw_p, cum_p), reach) {
                             total += added;
                             interpolated |= gap || l.1 < from;
                         }
@@ -358,7 +377,8 @@ pub(crate) fn increase(
                     if let (Some(l), Some((m, run))) = (last, answerer(t)) {
                         let track = tracks[m].as_ref().expect("holds");
                         let (p, raw_p, cum_p, _) = track.at(run, t);
-                        if let Some(added) = bridge(from, l, (m, p, raw_p, cum_p)) {
+                        let reach = cum_from(track, l, from);
+                        if let Some(added) = bridge(from, l, (m, p, raw_p, cum_p), reach) {
                             total += added;
                             interpolated = true;
                             read = true;
@@ -514,6 +534,25 @@ mod tests {
                 "held past {lone} s"
             );
         }
+    }
+
+    /// Where the member after a stretch bridged from before the window
+    /// reaches the window's start, the stretch is its own increase from
+    /// there: a counter equal to its second to 329 s and rising 10 a second
+    /// after, read every 60 s to 300 s and every second to 240 s, at 329 s
+    /// and from 350 s, counts 200 over `[330, 350]`, where a stretch from
+    /// 300 s taken as linear would count 95.6.
+    #[test]
+    fn a_bridge_from_before_the_window_starts_where_the_next_member_reaches_it() {
+        let c = |t: u64| if t <= 329 { t } else { 329 + 10 * (t - 329) };
+        let coarse: Vec<(u64, u64)> = (0..=300).step_by(60).map(|t| (t, c(t))).collect();
+        let fine: Vec<(u64, u64)> = (0..=240)
+            .chain([329])
+            .chain(350..=360)
+            .map(|t| (t, c(t)))
+            .collect();
+        let both = vec![member("e", 60, &coarse), member("e", 1, &fine)];
+        assert_eq!(at(both, 350, 20), Some(200.0));
     }
 
     /// A reset that falls between two members' rows is not counted: 100 to
