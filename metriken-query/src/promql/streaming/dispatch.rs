@@ -318,48 +318,68 @@ fn rate_reach(ctx: &Ctx<'_>, name: &str) -> u64 {
     crate::batch_rate::interval_reach(ctx.source.counter_interval(name))
 }
 
-/// The first sample after `after_ns` of each series of counter `name` in
-/// `want`, read from `source` within `span` (inclusive), by labels: what a
-/// grid `rate`/`irate` point between a series' last row at or before a
-/// range's end and that end interpolates to, so that the point has the
+/// The first sample after `after_ns` of each of `series` of counter `name`,
+/// in its order, read from `source` within `span` (inclusive): what a grid
+/// `rate`/`irate`/`increase` point between a series' last row at or before
+/// a range's end and that end interpolates to, so that the point has the
 /// value it has in a longer range.
+///
+/// A series is named by its `CounterStream::source` and its labels, as the
+/// read that gave it named it: two series of one label set from two
+/// children of a composed source (two unlabelled files of a
+/// `MultiParquetSource`, two recordings of a `RecordingsSource`) each get
+/// their own child's sample, and neither gets a series' that the query's
+/// read did not give (one whose first row is after the range's end). Two of
+/// `series` that share both get none, as a series with no later row.
 ///
 /// The read is in windows ending 16, 32, 64, ... of the counter's interval
 /// after `after_ns`, or after the start of `span` when that is later, each
-/// starting after the last, until every series in `want` has a sample or a
+/// starting after the last, until each of `series` has a sample or a
 /// window reaches the span's end or the source's last row; a series with no row
-/// before then has none. A series in `want` with no row in that part of the
+/// before then has none. A series with no row in that part of the
 /// span makes the read go to that bound. A window pulls one sample from the
 /// stream of each series still without one. `SegmentedSource` opens a series'
 /// segments in a window in order until one yields a row, skipping those whose
 /// footer statistics say its column is null throughout; a source using the
 /// default `counter_streams` reads every row of the matched series in the
 /// window.
-fn next_samples(
+fn next_samples<'l>(
     source: &dyn DataSource,
     name: &str,
     filter: &crate::labels::Labels,
     (lo, hi): (u64, u64),
     after_ns: u64,
-    want: &std::collections::HashSet<&crate::labels::Labels>,
-) -> std::collections::HashMap<crate::labels::Labels, crate::types::CounterSample> {
-    let mut found = std::collections::HashMap::new();
+    series: impl ExactSizeIterator<Item = (u64, &'l crate::labels::Labels)>,
+) -> Vec<Option<crate::types::CounterSample>> {
+    let mut found: Vec<Option<crate::types::CounterSample>> = Vec::new();
+    found.resize_with(series.len(), || None);
     let Some((after, until)) = next_bounds(source, (lo, hi), after_ns) else {
         return found;
     };
+    // `None`: a source that gives two series one label set and one
+    // `CounterStream::source`, which cannot be told apart.
+    let mut want: std::collections::HashMap<(u64, &crate::labels::Labels), Option<usize>> =
+        std::collections::HashMap::with_capacity(series.len());
+    for (i, key) in series.enumerate() {
+        want.entry(key)
+            .and_modify(|at| *at = None)
+            .or_insert(Some(i));
+    }
+    let mut left = want.values().flatten().count();
     let mut from = after + 1;
     let mut width = ((source.counter_interval(name) * 1e9) as u64)
         .max(1)
         .saturating_mul(16);
-    while from <= until && found.len() < want.len() {
+    while from <= until && left > 0 {
         let to = after.saturating_add(width).min(until);
         if let Some(streams) = source.counter_streams(name, filter, from, to) {
             for mut stream in streams {
-                if !want.contains(&stream.labels) || found.contains_key(&stream.labels) {
+                let Some(&Some(i)) = want.get(&(stream.source, &stream.labels)) else {
                     continue;
-                }
-                if let Some(first) = stream.samples.next() {
-                    found.insert(stream.labels, first);
+                };
+                if found[i].is_none() {
+                    found[i] = stream.samples.next();
+                    left -= usize::from(found[i].is_some());
                 }
             }
         }
@@ -392,16 +412,15 @@ fn next_for_scan(
     after_ns: u64,
 ) -> Vec<Option<crate::batch_rate::Sample>> {
     // Without this, a range that ends at the source's last row still hashes
-    // every series' labels twice to find nothing.
+    // every series' labels to find nothing.
     if next_bounds(source, span, after_ns).is_none() {
         return vec![None; scan.series.len()];
     }
-    let want = scan.series.iter().map(|s| &s.labels).collect();
-    let mut next = next_samples(source, name, filter, span, after_ns, &want);
-    scan.series
-        .iter()
-        .map(|s| {
-            next.remove(&s.labels).map(|x| crate::batch_rate::Sample {
+    let series = scan.series.iter().map(|s| (s.source, &s.labels));
+    next_samples(source, name, filter, span, after_ns, series)
+        .into_iter()
+        .map(|x| {
+            x.map(|x| crate::batch_rate::Sample {
                 ts: x.ts,
                 value: x.value,
                 window: x.window,
@@ -3702,10 +3721,10 @@ where
             // a raw read ends at the range's end.
             if ctx.rate_mode == RateMode::Grid {
                 let (from, span) = ctx.next_from();
-                let want = streams.iter().map(|s| &s.labels).collect();
-                let mut next = next_samples(from, metric_name, filter, span, ctx.end_ns, &want);
-                for stream in &mut streams {
-                    if let Some(after) = next.remove(&stream.labels) {
+                let series = streams.iter().map(|s| (s.source, &s.labels));
+                let next = next_samples(from, metric_name, filter, span, ctx.end_ns, series);
+                for (stream, after) in streams.iter_mut().zip(next) {
+                    if let Some(after) = after {
                         let samples =
                             std::mem::replace(&mut stream.samples, Box::new(std::iter::empty()));
                         stream.samples = Box::new(samples.chain(std::iter::once(after)));
@@ -5650,7 +5669,7 @@ where
             let (Some(&first), Some(&last)) = (times.first(), times.last()) else {
                 continue;
             };
-            let mut rows: Vec<super::group_increase::MemberRows> = ranked
+            let rows: Vec<super::group_increase::MemberRows> = ranked
                 .iter()
                 .map(|&(interval_ns, m)| {
                     let mut rows = group_increase_rows(
@@ -5692,7 +5711,7 @@ where
                     let read_from = group_increase_from(m, first, range_ns, interval_ns);
                     let from = group_increase_from(m, at, range_ns, interval_ns);
                     if from < read_from {
-                        for (labels, mut before) in
+                        for (_, labels, mut before) in
                             group_increase_streams(m, name, &selection, from, read_from - 1)
                         {
                             let Some(&held) = early.get(&labels) else {
@@ -5819,7 +5838,7 @@ fn group_increase_streams(
     selection: &Selection,
     from: u64,
     to: u64,
-) -> Vec<(crate::labels::Labels, Vec<crate::types::CounterSample>)> {
+) -> Vec<(u64, crate::labels::Labels, Vec<crate::types::CounterSample>)> {
     let to = to.min(m.hi);
     match (from <= to)
         .then(|| m.source.counter_streams(name, &selection.filter, from, to))
@@ -5833,7 +5852,7 @@ fn group_increase_streams(
                     .samples
                     .filter(|x| (m.lo..=m.hi).contains(&x.ts))
                     .collect();
-                (s.labels, samples)
+                (s.source, s.labels, samples)
             })
             .collect(),
         None => Vec::new(),
@@ -5855,26 +5874,22 @@ fn group_increase_rows(
 ) -> super::group_increase::MemberRows {
     let from = group_increase_from(m, start_ns, range_ns, interval_ns);
     let mut series = group_increase_streams(m, name, selection, from, end_ns);
-    let labels: Vec<crate::labels::Labels> = series.iter().map(|(l, _)| l.clone()).collect();
-    let want: std::collections::HashSet<&crate::labels::Labels> = labels.iter().collect();
-    let mut next = next_samples(
+    let next = next_samples(
         m.source.as_ref(),
         name,
         &selection.filter,
         (m.lo, m.hi),
         end_ns,
-        &want,
+        series.iter().map(|(source, l, _)| (*source, l)),
     );
-    for (labels, samples) in series.iter_mut() {
-        if let Some(s) = next.remove(labels) {
-            samples.push(s);
-        }
+    for ((_, _, samples), next) in series.iter_mut().zip(next) {
+        samples.extend(next);
     }
     super::group_increase::MemberRows {
         epoch: m.epoch.clone(),
         interval_ns,
         before_restart: false,
-        series,
+        series: series.into_iter().map(|(_, l, s)| (l, s)).collect(),
     }
 }
 
@@ -5959,6 +5974,7 @@ mod interval_tests {
             windowed: false,
             float: false,
             interval: Some(interval),
+            source: 0,
             samples: Box::new(samples.into_iter()),
         }
     }

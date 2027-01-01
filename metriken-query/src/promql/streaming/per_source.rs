@@ -1621,6 +1621,7 @@ impl DataSource for Tap {
                         windowed: s.windowed,
                         float: s.float,
                         interval: s.interval,
+                        source: s.source,
                         samples: Box::new(
                             s.samples
                                 .filter(move |x| lo <= x.ts && x.ts <= hi)

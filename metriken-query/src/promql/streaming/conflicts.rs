@@ -493,6 +493,7 @@ impl DataSource for Recorded {
                         windowed: s.windowed,
                         float: s.float,
                         interval: s.interval,
+                        source: s.source,
                         samples: Box::new(RecordedSamples {
                             inner: s.samples,
                             key,

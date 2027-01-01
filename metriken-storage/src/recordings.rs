@@ -86,10 +86,12 @@ impl DataSource for RecordingsSource {
         start_ns: u64,
         end_ns: u64,
     ) -> Option<Vec<CounterStream<'s>>> {
-        concat(self.children.iter().map(|c| {
+        let n = self.children.len();
+        concat(self.children.iter().enumerate().map(|(i, c)| {
             let mut streams = c.counter_streams(name, filter, start_ns, end_ns)?;
             let interval = c.counter_interval(name);
             for s in &mut streams {
+                s.source = crate::types::child_id(s.source, i, n);
                 s.interval.get_or_insert(interval);
             }
             Some(streams)
@@ -108,11 +110,12 @@ impl DataSource for RecordingsSource {
         end_ns: u64,
     ) -> Option<CounterScan<'_>> {
         let mut scans = Vec::new();
-        for c in &self.children {
+        for (i, c) in self.children.iter().enumerate() {
             match c.counter_scan(name, filter, start_ns, end_ns) {
                 Some(mut scan) => {
                     let interval = c.counter_interval(name);
                     for s in &mut scan.series {
+                        s.source = crate::types::child_id(s.source, i, self.children.len());
                         s.interval.get_or_insert(interval);
                     }
                     scans.push(scan);
