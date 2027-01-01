@@ -58,6 +58,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Fixed:** `deriv` and `predict_linear` at a time past 9.2233720369e9 s,
   over samples from before it, no longer panic in a debug build. A release
   build gives the value it gave before.
+- **Fixed:** a grid `increase` over a process group of several members
+  (copies or dumps of a recording, or a source whose producer restarted)
+  is now held past the group's last row as `rate` over one source is:
+  while a member with no row after the range's end has its last row
+  within its typical spacing of that end, and no later producer epoch of
+  its source follows it (another member may read on after a hole over the
+  end), at the increase over the window ending at the group's last row
+  before the end. An instant
+  query just after a recording's last row lost such series, and a range
+  ending there had no points after the last row, so
+  `sum(increase(c[1m]))` there was too low or empty (for two hosts, one
+  of them restarted, it fell to the other host's increase). Results at
+  and before a group's last row are unchanged. In metriken-query 0.51.0
+  through 0.54.1.
 - **Fixed:** a range of 585 years or more, longer than nanoseconds in a
   `u64` hold, wrapped to a much shorter one (585 years to 21 days):
   `idelta(g[585y])` and `max_over_time(g[585y])` at 1.8e10 were empty

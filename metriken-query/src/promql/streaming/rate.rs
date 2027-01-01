@@ -314,6 +314,35 @@ pub struct CounterGridRate<'a> {
 /// How many leading samples the typical spacing is taken from.
 pub(crate) const SPACING_PROBE: usize = 9;
 
+/// A series' typical spacing: the median of `spacings`, the gaps between
+/// its first [`SPACING_PROBE`] samples, and at least 1 ns.
+pub(crate) fn typical_spacing(mut spacings: Vec<u64>) -> u64 {
+    spacings.sort_unstable();
+    spacings
+        .get(spacings.len() / 2)
+        .copied()
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// Whether a series whose last sample is at `last`, with no sample after
+/// it, is held past it in a range ending at `end_ns`: a point past `last`
+/// is then the rate (or the increase) over the same span ending at `last`.
+/// It is when the series has at least two samples, `last` is within its
+/// `typical` spacing of the range's end, and no later producer epoch of
+/// its source follows (`before_restart`, [`EpochEdges`]): a series that
+/// stops earlier in the range ended, and one whose epoch another follows
+/// ended for good.
+pub(crate) fn held_past(
+    before_restart: bool,
+    samples: usize,
+    last: u64,
+    end_ns: u64,
+    typical: u64,
+) -> bool {
+    !before_restart && samples >= 2 && end_ns.saturating_sub(last) <= typical
+}
+
 impl<'a> CounterGridRate<'a> {
     /// From whole vectors; see [`from_stream`](Self::from_stream).
     #[cfg(test)]
@@ -381,13 +410,7 @@ impl<'a> CounterGridRate<'a> {
         if this.pulled < 2 {
             this.done = true;
         }
-        let mut spacings = this.spacings.clone();
-        spacings.sort_unstable();
-        this.typical = spacings
-            .get(spacings.len() / 2)
-            .copied()
-            .unwrap_or(1)
-            .max(1);
+        this.typical = typical_spacing(this.spacings.clone());
         this
     }
 
@@ -693,9 +716,13 @@ impl<'a> Iterator for CounterGridRate<'a> {
             let (at, from) = match self.last_ts.filter(|last| self.exhausted && t > *last) {
                 None => (t, left),
                 Some(last)
-                    if !self.epoch.before_restart
-                        && self.pulled >= 2
-                        && self.end_ns.saturating_sub(last) <= self.typical =>
+                    if held_past(
+                        self.epoch.before_restart,
+                        self.pulled,
+                        last,
+                        self.end_ns,
+                        self.typical,
+                    ) =>
                 {
                     (last, last.saturating_sub(t - left))
                 }

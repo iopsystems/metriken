@@ -29,8 +29,8 @@ use crate::labels::Labels;
 use crate::promql::streaming::conflicts::{Conflicts, Reading, Row, SourceName};
 use crate::promql::streaming::per_source::EpochEdges;
 use crate::promql::streaming::{
-    derive_group_labels, scalar_point, AggOp, BinOp, GroupBy, LabeledPoints, Point, RateEdges,
-    SPACING_PROBE,
+    derive_group_labels, held_past, scalar_point, typical_spacing, AggOp, BinOp, GroupBy,
+    LabeledPoints, Point, RateEdges, SPACING_PROBE,
 };
 use crate::scan::LaterRows;
 use crate::types::CounterValue;
@@ -789,18 +789,13 @@ impl SeriesRate {
 
     fn settle(&mut self, grid: &Grid, series: usize, sink: &mut dyn Sink) {
         self.settled = true;
-        let mut spacings: Vec<u64> = self
-            .probe
-            .windows(2)
-            .map(|w| w[1].ts - w[0].ts)
-            .take(SPACING_PROBE - 1)
-            .collect();
-        spacings.sort_unstable();
-        self.typical = spacings
-            .get(spacings.len() / 2)
-            .copied()
-            .unwrap_or(1)
-            .max(1);
+        self.typical = typical_spacing(
+            self.probe
+                .windows(2)
+                .map(|w| w[1].ts - w[0].ts)
+                .take(SPACING_PROBE - 1)
+                .collect(),
+        );
         if self.probe.len() < 2 || grid.step_ns == 0 {
             self.done = true;
             self.probe = Vec::new();
@@ -877,9 +872,13 @@ impl SeriesRate {
             let (at, from) = match self.last_ts.filter(|last| exhausted && t > *last) {
                 None => (t, left),
                 Some(last)
-                    if !self.epoch.before_restart
-                        && self.pulled >= 2
-                        && grid.end_ns.saturating_sub(last) <= self.typical =>
+                    if held_past(
+                        self.epoch.before_restart,
+                        self.pulled,
+                        last,
+                        grid.end_ns,
+                        self.typical,
+                    ) =>
                 {
                     (last, last.saturating_sub(t - left))
                 }

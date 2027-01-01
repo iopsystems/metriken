@@ -1852,13 +1852,17 @@ fn an_irate_after_a_hole_early_in_a_new_epoch_has_the_long_ranges_values() {
 }
 
 /// Two hosts with rows every 5 s (370 ms past the second) to 10:09:55.37,
-/// host a restarting at 10:05 with its new epoch from its first row, and
-/// host b not: from 1 to 4 s after the last row, an instant `rate` or
-/// `irate` has a value for both hosts. A's last epoch follows the
-/// restart and no epoch follows it, so its series is held past its last
-/// row at the recording's end, as b's is.
+/// as one source whose host a restarts at 10:05 with its new epoch from its
+/// first row, and as two copies of one recording with no restart (a group
+/// of two members of one epoch): from 1 to 4 s after the last row, an
+/// instant `rate`, `irate` or `increase` has a value for both hosts, and a
+/// range ending there at a 1 s step, on the batched and the per-series
+/// path, has a point for both hosts after the last row. A's last epoch
+/// follows the restart and no epoch follows it, so its series is held past
+/// its last row at the recording's end, as b's is, and as each copy's is.
+/// A held `increase` is the held `rate` times the minute.
 #[test]
-fn an_instant_rate_after_the_last_row_keeps_the_restarted_host() {
+fn a_rate_after_the_last_row_keeps_every_host() {
     let dir = tempfile::tempdir().unwrap();
     let a = Restart {
         at: at(10, 5, 0),
@@ -1866,22 +1870,489 @@ fn an_instant_rate_after_the_last_row_keeps_the_restarted_host() {
         from_first_row: true,
         hole: None,
     };
-    let reader = archive(
-        dir.path(),
-        "end",
-        &[
-            spaced_spec("a", 0.0, (5, 370), Some(a)),
+    let two = |restart| {
+        [
+            spaced_spec("a", 0.0, (5, 370), restart),
             spaced_spec("b", 1.3, (5, 370), None),
-        ],
-    );
+        ]
+    };
+    let restarted = archive(dir.path(), "end", &two(Some(a)));
+    let one = dir.path().join("one.dendro");
+    write(&one, &two(None));
+    let both = dir.path().join("both.dendro");
+    combine(&both, &[(&one, None), (&one, None)]);
+    let copies = open(&both);
     let last = at(10, 9, 55) + 370 * MS;
-    for query in ["rate(cpu_cycles[1m])", "irate(cpu_cycles[1m])"] {
+    let close = |g: f64, w: f64| (g - w).abs() <= 1e-6 * w.abs().max(1.0);
+    let hosts_of = |labels: Vec<&Labels>| -> Vec<String> {
+        labels.into_iter().map(|l| l["host"].clone()).collect()
+    };
+    for (fixture, reader) in [("restarted", &restarted), ("two copies", &copies)] {
         for k in 1..=4 {
-            let got = instant_by_labels(&reader, query, last + k * S);
-            let hosts: Vec<&str> = got.keys().map(|l| l["host"].as_str()).collect();
-            assert_eq!(hosts, ["a", "b"], "{query} {k} s after the last row");
+            let t = last + k * S;
+            let mut instants = BTreeMap::new();
+            for query in [
+                "rate(cpu_cycles[1m])",
+                "irate(cpu_cycles[1m])",
+                "increase(cpu_cycles[1m])",
+            ] {
+                let what = format!("{fixture}: {query} {k} s after the last row");
+                let got = instant_by_labels(reader, query, t);
+                assert_eq!(hosts_of(got.keys().collect()), ["a", "b"], "{what}");
+                for path in [Path_::Batched, Path_::PerSeries] {
+                    let got = by_labels(reader, query, (last - MIN, t, 1.0), path);
+                    assert_eq!(
+                        hosts_of(got.keys().collect()),
+                        ["a", "b"],
+                        "{what} ({path:?})"
+                    );
+                    for (labels, points) in &got {
+                        let end = points.last().map(|p| ns(p.0));
+                        assert!(
+                            end.is_some_and(|e| e > last),
+                            "{what} ({path:?}) {labels:?}: last point at {end:?}"
+                        );
+                    }
+                }
+                instants.insert(query, got);
+            }
+            for (labels, rate) in &instants["rate(cpu_cycles[1m])"] {
+                let increase = instants["increase(cpu_cycles[1m])"][labels].1;
+                assert!(
+                    close(increase, rate.1 * 60.0),
+                    "{fixture} {labels:?} {k} s after the last row: increase {increase} \
+                     against rate {} times 60",
+                    rate.1
+                );
+            }
         }
     }
+}
+
+/// Past a group's last row, a grid `increase` has a point exactly where a
+/// `rate` has one, on the batched and the per-series path and at instants,
+/// for ranges starting a minute before the last row at a 1 s step and
+/// ending every 500 ms to 6 s after it, so that some end between two grid
+/// times. The groups: host a restarted at 10:05 beside host b, two copies
+/// of a recording with no restart (both with rows every 5 s 370 ms past
+/// the second), and one process recorded by two sources of one epoch,
+/// every second to 10:09:57 and every 5 s to 10:09:55. In the last, the
+/// finer member ends last and is held only to its own spacing past it;
+/// the coarser one is held for 5 s past its last row, and the series with
+/// it, as its `rate` is. A held instant's `increase` is the one at the
+/// group's last row.
+#[test]
+fn an_increase_after_a_groups_last_row_has_the_points_a_rate_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = Restart {
+        at: at(10, 5, 0),
+        down: 0,
+        from_first_row: true,
+        hole: None,
+    };
+    let two = |restart| {
+        [
+            spaced_spec("a", 0.0, (5, 370), restart),
+            spaced_spec("b", 1.3, (5, 370), None),
+        ]
+    };
+    let restarted = archive(dir.path(), "end", &two(Some(a)));
+    let one = dir.path().join("one.dendro");
+    write(&one, &two(None));
+    let both = dir.path().join("both.dendro");
+    combine(&both, &[(&one, None), (&one, None)]);
+    let copies = open(&both);
+    let counter = |every: u64, to: u64| {
+        spec(
+            &[("host", "a")],
+            &[("e1", at(10, 0, 0))],
+            rows(at(10, 0, 0), to, every * S),
+            |ts| Read {
+                counters: vec![("cpu_cycles", 10_000_000_000_000 + varying(ts - BASE, 0.0))],
+                gauges: Vec::new(),
+                histograms: Vec::new(),
+                window: MS,
+            },
+        )
+    };
+    let finer_last = archive(
+        dir.path(),
+        "finer_last",
+        &[counter(1, at(10, 9, 57)), counter(5, at(10, 9, 55))],
+    );
+    let last5 = at(10, 9, 55) + 370 * MS;
+    let fixtures = [
+        ("restarted", &restarted, last5, ["a", "b"].as_slice()),
+        ("two copies", &copies, last5, ["a", "b"].as_slice()),
+        (
+            "finer member last",
+            &finer_last,
+            at(10, 9, 57),
+            ["a"].as_slice(),
+        ),
+    ];
+    let times = |series: &BTreeMap<Labels, Vec<(f64, f64)>>| -> BTreeMap<Labels, Vec<u64>> {
+        series
+            .iter()
+            .map(|(l, p)| (l.clone(), p.iter().map(|p| ns(p.0)).collect()))
+            .collect()
+    };
+    let close = |g: f64, w: f64| (g - w).abs() <= 1e-9 * w.abs().max(1.0);
+    for (fixture, reader, last, hosts) in fixtures {
+        let mut held = 0;
+        let at_last = instant_by_labels(reader, "increase(cpu_cycles[1m])", last);
+        for k in 1..=12 {
+            let end = last + k * 500 * MS;
+            let what = format!("{fixture}: {} ms after the last row", k * 500);
+            let rate = instant_by_labels(reader, "rate(cpu_cycles[1m])", end);
+            let increase = instant_by_labels(reader, "increase(cpu_cycles[1m])", end);
+            assert_eq!(
+                increase.keys().collect::<Vec<_>>(),
+                rate.keys().collect::<Vec<_>>(),
+                "{what}: instant"
+            );
+            for (labels, (_, v)) in &increase {
+                let want = at_last[labels].1;
+                assert!(
+                    close(*v, want),
+                    "{what}: {v} against {want} at the last row"
+                );
+            }
+            held += increase.len();
+            for path in [Path_::Batched, Path_::PerSeries] {
+                let window = (last - MIN, end, 1.0);
+                let rate = by_labels(reader, "rate(cpu_cycles[1m])", window, path);
+                let increase = by_labels(reader, "increase(cpu_cycles[1m])", window, path);
+                assert_eq!(times(&increase), times(&rate), "{what} ({path:?})");
+            }
+        }
+        // Every host is held at some of these instants.
+        assert!(held >= hosts.len(), "{fixture}: {held} held points");
+    }
+}
+
+/// Two copies of a source whose `cpu_cycles` is in every 4th of its rows,
+/// which are a second apart: past the last row, the copies' `increase` is
+/// held for the series' spacing of 4 s, not the source's interval of 1 s,
+/// as the source's own `increase` is: the same points on the batched and
+/// the per-series path and at instants. (Their values differ before the
+/// last row too: a group sums the window's pieces.)
+#[test]
+fn an_increase_over_copies_is_held_for_the_series_spacing() {
+    let dir = tempfile::tempdir().unwrap();
+    let sparse = || {
+        spec(
+            &[("host", "a")],
+            &[("e1", at(10, 0, 0))],
+            rows(at(10, 0, 0), at(10, 10, 0), S),
+            |ts| Read {
+                counters: match (ts - at(10, 0, 0)) / S % 4 {
+                    0 => vec![("cpu_cycles", 10_000_000_000_000 + varying(ts - BASE, 0.0))],
+                    _ => Vec::new(),
+                },
+                gauges: vec![("g", 1)],
+                histograms: Vec::new(),
+                window: MS,
+            },
+        )
+    };
+    let one = dir.path().join("one.dendro");
+    write(&one, &[sparse()]);
+    let single = open(&one);
+    let both = dir.path().join("both.dendro");
+    combine(&both, &[(&one, None), (&one, None)]);
+    let copies = open(&both);
+    let last = at(10, 10, 0);
+    let query = "increase(cpu_cycles[1m])";
+    let mut held = Vec::new();
+    for k in 1..=10 {
+        let end = last + k * 500 * MS;
+        let what = format!("{} ms after the last row", k * 500);
+        let want = instant_by_labels(&single, query, end);
+        let got = instant_by_labels(&copies, query, end);
+        assert_eq!(
+            got.keys().collect::<Vec<_>>(),
+            want.keys().collect::<Vec<_>>(),
+            "{what}"
+        );
+        if !got.is_empty() {
+            held.push(k);
+        }
+        for path in [Path_::Batched, Path_::PerSeries] {
+            let window = (last - MIN, end, 1.0);
+            let want = by_labels(&single, query, window, path);
+            let got = by_labels(&copies, query, window, path);
+            assert_eq!(
+                got.keys().collect::<Vec<_>>(),
+                want.keys().collect::<Vec<_>>(),
+                "{what} ({path:?})"
+            );
+            for (labels, w) in &want {
+                let times = |p: &[(f64, f64)]| p.iter().map(|p| ns(p.0)).collect::<Vec<_>>();
+                assert_eq!(times(&got[labels]), times(w), "{what} ({path:?})");
+            }
+        }
+    }
+    // Held at the instants 0.5 to 3.5 s past the last row, as the source
+    // is, where held for an interval it would end at 1 s.
+    assert_eq!(held, (1..=7).collect::<Vec<_>>(), "held instants");
+}
+
+/// A grid `increase` over a group, held past the group's last row, is the
+/// increase over the window ending at that row however long after the row
+/// it is evaluated: at instants and at the same time in a range starting a
+/// minute before the row, on the batched and the per-series path. A
+/// counter rising 1000 a second, of one process recorded by one source
+/// every second to 10:09:05 and another every minute to 10:09:00 (from
+/// 10:00, or from 10:07), has `increase(c[5m])` 300000 at the last row and
+/// 5, 20 and 50 s after it, where the minutely source holds the series;
+/// and with a counter rising at a varying rate ([`varying`]), the two
+/// sources from 10:00 have the same `increase(c[1m])` at the last row and
+/// 5, 20 and 50 s after it. Two copies of a source with the counter in every 16th of its rows, a
+/// second apart, to 10:09:52, have `increase(c[1m])` 60000 at the last row
+/// and 1, 5 and 15 s after it.
+#[test]
+fn a_held_group_increase_is_the_increase_at_the_last_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let z = at(10, 0, 0);
+    let counter = |rows: Vec<u64>, every: u64, linear: bool| {
+        spec(&[("host", "a")], &[("e1", z)], rows, move |ts| Read {
+            counters: match (ts - z) / S % every {
+                0 if linear => vec![("cpu_cycles", (ts - BASE) / MS)],
+                0 => vec![("cpu_cycles", 10_000_000_000_000 + varying(ts - BASE, 0.0))],
+                _ => Vec::new(),
+            },
+            gauges: vec![("g", 1)],
+            histograms: Vec::new(),
+            window: MS,
+        })
+    };
+    let linear = |rows: Vec<u64>, every: u64| counter(rows, every, true);
+    let fine_to = at(10, 9, 5);
+    let coarse = archive(
+        dir.path(),
+        "coarse",
+        &[
+            linear(rows(z, fine_to, S), 1),
+            linear(rows(z, at(10, 9, 0), MIN), 1),
+        ],
+    );
+    let coarse_varying = archive(
+        dir.path(),
+        "coarse_varying",
+        &[
+            counter(rows(z, fine_to, S), 1, false),
+            counter(rows(z, at(10, 9, 0), MIN), 1, false),
+        ],
+    );
+    let coarse_late = archive(
+        dir.path(),
+        "coarse_late",
+        &[
+            linear(rows(z, fine_to, S), 1),
+            linear(rows(at(10, 7, 0), at(10, 9, 0), MIN), 1),
+        ],
+    );
+    let sparse_to = at(10, 9, 52);
+    let one = dir.path().join("sparse.dendro");
+    write(&one, &[linear(rows(z, sparse_to, S), 16)]);
+    let both = dir.path().join("sparse_copies.dendro");
+    combine(&both, &[(&one, None), (&one, None)]);
+    let copies = open(&both);
+    let close = |g: f64, w: f64| (g - w).abs() <= 1e-9 * w.abs().max(1.0);
+    let cases = [
+        (
+            "1 s and 60 s",
+            &coarse,
+            fine_to,
+            "5m",
+            Some(300_000.0),
+            [5, 20, 50],
+        ),
+        (
+            "1 s and 60 s, varying",
+            &coarse_varying,
+            fine_to,
+            "1m",
+            None,
+            [5, 20, 50],
+        ),
+        (
+            "1 s and 60 s from 10:07",
+            &coarse_late,
+            fine_to,
+            "5m",
+            Some(300_000.0),
+            [5, 20, 50],
+        ),
+        (
+            "sparse copies",
+            &copies,
+            sparse_to,
+            "1m",
+            Some(60_000.0),
+            [1, 5, 15],
+        ),
+    ];
+    for (fixture, reader, last, r, known, after) in cases {
+        let query = format!("increase(cpu_cycles[{r}])");
+        let at_last = instant_by_labels(reader, &query, last);
+        let [(labels, (_, v))] = &at_last.into_iter().collect::<Vec<_>>()[..] else {
+            panic!("{fixture}: {query} at the last row: not one series");
+        };
+        let want = *v;
+        assert!(
+            known.is_none_or(|k| close(want, k)),
+            "{fixture}: {query} at the last row: {want}"
+        );
+        for k in after {
+            let t = last + k * S;
+            let what = format!("{fixture}: {query} {k} s after the last row");
+            let got = instant_by_labels(reader, &query, t);
+            let v = got.get(labels).map(|p| p.1);
+            assert!(v.is_some_and(|v| close(v, want)), "{what}: instant {v:?}");
+            for path in [Path_::Batched, Path_::PerSeries] {
+                for (how, start) in [("instant", t), ("range", last - MIN)] {
+                    let got = by_labels(reader, &query, (start, t, 1.0), path);
+                    let v = got
+                        .get(labels)
+                        .and_then(|p| p.last())
+                        .filter(|p| ns(p.0) == t)
+                        .map(|p| p.1);
+                    assert!(
+                        v.is_some_and(|v| close(v, want)),
+                        "{what} ({path:?}, {how}): {v:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// One process recorded by two sources with rows every 5 s: a to 10:05:00
+/// and b to 10:04:00 and again from 10:05:20. From 0.5 to 3.5 s after
+/// 10:05:00, an instant has a `rate` and an `increase`, held at a's last
+/// row though b reads on after the range's end: the `increase` there is
+/// the one at 10:05:00, and the held `rate` times the minute. A range
+/// ending there, on the batched and the per-series path, has the same
+/// points for both, the last past 10:05:00 once a grid time is. With a
+/// ending at 10:04:10 instead, too far from the range's end to be held,
+/// neither has a point past 10:05:00.
+#[test]
+fn an_increase_is_held_where_another_member_has_a_hole_over_the_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let z = at(10, 0, 0);
+    let source = |rows: Vec<u64>| {
+        spec(&[("host", "a")], &[("e1", z)], rows, |ts| Read {
+            counters: vec![("cpu_cycles", 10_000_000_000_000 + varying(ts - BASE, 0.0))],
+            gauges: Vec::new(),
+            histograms: Vec::new(),
+            window: MS,
+        })
+    };
+    let b = || {
+        let mut rows = rows(z, at(10, 4, 0), 5 * S);
+        rows.extend(crate::rows(at(10, 5, 20), at(10, 10, 0), 5 * S));
+        source(rows)
+    };
+    let close = |g: f64, w: f64| (g - w).abs() <= 1e-6 * w.abs().max(1.0);
+    let rate = "rate(cpu_cycles[1m])";
+    let increase = "increase(cpu_cycles[1m])";
+    let last = at(10, 5, 0);
+    for (a_to, held) in [(last, true), (at(10, 4, 10), false)] {
+        let reader = archive(
+            dir.path(),
+            &format!("hole{held}"),
+            &[source(rows(z, a_to, 5 * S)), b()],
+        );
+        let at_last = instant_by_labels(&reader, increase, last);
+        for k in 1..=7 {
+            let t = last + k * 500 * MS;
+            let what = format!("a to {a_to}: {} ms after 10:05:00", k * 500);
+            let r = instant_by_labels(&reader, rate, t);
+            let i = instant_by_labels(&reader, increase, t);
+            assert_eq!(r.len(), usize::from(held), "{what}: {rate} {r:?}");
+            assert_eq!(i.len(), usize::from(held), "{what}: {increase} {i:?}");
+            for (labels, (_, v)) in &i {
+                let want = at_last[labels].1;
+                assert!(close(*v, want), "{what}: {v} against {want} at 10:05:00");
+                let r = r[labels].1;
+                assert!(close(*v, r * 60.0), "{what}: {v} against rate {r} times 60");
+            }
+            // A range at a 1 s step: its grid times are whole seconds.
+            for path in [Path_::Batched, Path_::PerSeries] {
+                let times = |query| -> Vec<Vec<u64>> {
+                    by_labels(&reader, query, (t - MIN, t, 1.0), path)
+                        .values()
+                        .map(|p| p.iter().map(|p| ns(p.0)).collect())
+                        .collect()
+                };
+                let (r, i) = (times(rate), times(increase));
+                assert_eq!(i, r, "{what} ({path:?}): point times");
+                let past = r.iter().any(|p| p.last().is_some_and(|e| *e > last));
+                assert_eq!(past, held && k >= 2, "{what} ({path:?}): {r:?}");
+            }
+        }
+    }
+}
+
+/// A series whose first row in an epoch that follows a restart is exactly
+/// two reaches (20 s, at rows every 5 s) after the epoch's start: host a
+/// restarts at 10:05, its rows every 5 s 370 ms past the second, its new
+/// epoch from its first row (10:05:00.37, `cpu="0"`'s), and `cpu="1"`
+/// first read at 10:05:20.37. An `irate`'s one-step window that reaches
+/// before that row starts at it, so a range at a 1 s step, on the batched
+/// and the per-series path, and instant queries both have `cpu="1"`'s
+/// first point after the restart at 10:05:21, not a step or an interval
+/// later.
+#[test]
+fn an_irate_whose_first_row_is_two_reaches_into_the_epoch_starts_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let restart = at(10, 5, 0);
+    let first = restart + 370 * MS;
+    let late = first + 20 * S;
+    let read = move |ts: u64| {
+        let value = |phase: f64| {
+            if ts < restart {
+                10_000_000_000_000 + varying(ts - BASE, phase)
+            } else {
+                5_000_000_000_000 + varying(ts - restart, phase)
+            }
+        };
+        let mut counters = vec![("cpu_cycles/cpu=0", value(0.0))];
+        if !(restart..late).contains(&ts) {
+            counters.push(("cpu_cycles/cpu=1", value(1.3)));
+        }
+        Read {
+            counters,
+            gauges: Vec::new(),
+            histograms: Vec::new(),
+            window: MS,
+        }
+    };
+    let reader = archive(
+        dir.path(),
+        "bound",
+        &[spec(
+            &[("host", "a")],
+            &[("e1", at(10, 0, 0) + 370 * MS), ("e2", first)],
+            rows(at(10, 0, 0) + 370 * MS, at(10, 10, 0), 5 * S),
+            read,
+        )],
+    );
+    let query = r#"irate(cpu_cycles{cpu="1"}[1m])"#;
+    for path in [Path_::Batched, Path_::PerSeries] {
+        let got = by_labels(&reader, query, (restart - 30 * S, restart + MIN, 1.0), path);
+        let [(_, points)] = &got.into_iter().collect::<Vec<_>>()[..] else {
+            panic!("{query} ({path:?}): not one series");
+        };
+        let first = points.iter().map(|p| ns(p.0)).find(|t| *t >= restart);
+        assert_eq!(first, Some(restart + 21 * S), "{query} ({path:?})");
+    }
+    let first = (0..=40u64)
+        .map(|k| restart + k * S)
+        .find(|t| !instant_by_labels(&reader, query, *t).is_empty());
+    assert_eq!(first, Some(restart + 21 * S), "{query} instants");
 }
 
 /// Two hosts with rows every 5 s from 10:00:00.37, host a restarting at
