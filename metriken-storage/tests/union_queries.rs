@@ -2448,10 +2448,10 @@ fn series_held_past_different_rows_each_hold_their_own_increase() {
             move |ts| {
                 let k = (ts - z) / S;
                 let mut counters = Vec::new();
-                if k % 16 == 0 {
+                if k.is_multiple_of(16) {
                     counters.push(("cpu_cycles/cpu=0", (ts - BASE) / MS));
                 }
-                if k % 4 == 0 {
+                if k.is_multiple_of(4) {
                     counters.push(("cpu_cycles/cpu=1", (ts - BASE) / MS));
                 }
                 Read {
