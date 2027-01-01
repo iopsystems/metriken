@@ -718,6 +718,12 @@ impl SeriesRate {
         self
     }
 
+    /// Whether the series has a sample after the range's end not yet taken
+    /// ([`take_next`](Self::take_next)).
+    pub fn has_next(&self) -> bool {
+        self.next.is_some()
+    }
+
     /// The series' first sample after the range's end, once: the caller
     /// pushes it when the scan has no more rows of the series.
     pub fn take_next(&mut self) -> Option<Sample> {
@@ -1708,6 +1714,10 @@ pub(crate) fn grid_rates(
     let mut rate_unit: Vec<Vec<usize>> = (0..parts).map(|_| Vec::new()).collect();
     // Per partition, each rate's scanned series.
     let mut rate_series: Vec<Vec<u32>> = (0..parts).map(|_| Vec::new()).collect();
+    // Which scanned series have no sample after the range's end: a union's
+    // member of one is held past its last row for the series' own spacing
+    // (`RowTrack::held`).
+    let ended: Vec<bool> = rates.iter().map(|r| !r.has_next()).collect();
     for (s, rate) in rates.into_iter().enumerate() {
         let p = partition[unit_of[s]];
         spart.push(p);
@@ -1785,6 +1795,7 @@ pub(crate) fn grid_rates(
                             m.after.clone(),
                             (grid.start_ns, grid.step_ns),
                         )
+                        .held(ended[s])
                     }));
                     ranked.push((ul, m.rank, slocal[s] as usize));
                     compared.push(CompareMember {

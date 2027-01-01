@@ -347,19 +347,35 @@ pub use union::UnionMetricsSource;
 /// range and the range's end has the value it has inside a longer range.
 /// When no sample follows the range's end (the recording ends, the series
 /// stops for good, or a scope's span ends first), a point past the series'
-/// last sample is held
-/// only when that sample is within the series' typical spacing of the
-/// range's end: the rate (or the increase) over the same span, ending at
-/// that sample. An `increase` over a process group of several members is
-/// held when any member with no sample after the range's end would be
-/// held past its own last sample, even where another member reads on after
-/// a hole over the end, and is then the increase over the window ending at
-/// the latest sample any member has at or before the range's end; so where the members end at different times (a finer one
-/// after a coarser one), a held `increase` is not the held `rate`, which
-/// is the coarser member's, times the window's length. A
-/// series whose last sample is further from the end has no points past it,
-/// so there a point can differ between a range ending just after the last
-/// sample and a longer one. A series of a producer epoch that another of
+/// last sample is held only when that sample is within the series' typical
+/// spacing of the range's end: the rate (or the increase) over the same
+/// span, ending at that sample. The typical spacing is the median gap
+/// between the first nine samples the read takes, which starts some way
+/// before the range's start (the window and a few of the series' interval
+/// for `rate`), so on a series whose spacing changes (a hole before its
+/// last sample, rows that quicken or slow), whether a point is held can
+/// depend on where the range starts: an instant and a longer range ending
+/// at the same time can differ there, and instants after the last sample
+/// can be held, then not, then held again. A `rate` or `irate` over a
+/// process group of several members is held past a member's last sample
+/// as that member alone would be, when it has no sample after the range's
+/// end, and is then the held rate of the member with the latest last
+/// sample. A member with a hole over the range's end (a sample after it)
+/// answers no point more than one interval of its table past its last
+/// sample before the hole.
+/// An `increase` over a process group of several members is held past the
+/// latest sample any member has when any member with no sample after the
+/// range's end would be held past its own last sample, even where another
+/// member reads on after a hole over the end, and is then the increase
+/// over the window ending at the latest sample any member has at or
+/// before the range's end. A point after that member's last sample but
+/// before the latest sample any member has is not held, where a `rate` can
+/// have one; and where the members end at different times (a finer one
+/// after a coarser one), a held `increase` is not the held `rate`, which is
+/// the coarser member's, times the window's length. A series whose last
+/// sample is further from the end has no points past it, so there a point
+/// can differ between a range ending just after the last sample and a
+/// longer one. A series of a producer epoch that another of
 /// its source follows (the producer restarted) is not held past its last
 /// sample in the epoch, whatever the range's end: a range that ends after
 /// the restart reads that sample as the series' last in the epoch, and an

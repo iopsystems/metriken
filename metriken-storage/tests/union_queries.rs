@@ -2098,6 +2098,87 @@ fn an_increase_over_copies_is_held_for_the_series_spacing() {
     assert_eq!(held, (1..=7).collect::<Vec<_>>(), "held instants");
 }
 
+/// Two copies of a source whose `cpu_cycles` is in every 4th of its rows,
+/// which are a second apart, hold `rate`, `irate` and `increase` past the
+/// last row for the series' spacing of 4 s, as the source alone does, not
+/// for the source's interval of 1 s: the same points at instants and in
+/// ranges to each of them on the batched and the per-series path, with
+/// the source's values for `rate` and `irate`.
+#[test]
+fn a_rate_over_copies_is_held_for_the_series_spacing() {
+    let dir = tempfile::tempdir().unwrap();
+    let one = dir.path().join("one.dendro");
+    write(
+        &one,
+        &[spec(
+            &[("host", "a")],
+            &[("e1", at(10, 0, 0))],
+            rows(at(10, 0, 0), at(10, 10, 0), S),
+            |ts| Read {
+                counters: match (ts - at(10, 0, 0)) / S % 4 {
+                    0 => vec![("cpu_cycles", 10_000_000_000_000 + varying(ts - BASE, 0.0))],
+                    _ => Vec::new(),
+                },
+                gauges: vec![("g", 1)],
+                histograms: Vec::new(),
+                window: MS,
+            },
+        )],
+    );
+    let single = open(&one);
+    let both = dir.path().join("both.dendro");
+    combine(&both, &[(&one, None), (&one, None)]);
+    let copies = open(&both);
+    let last = at(10, 10, 0);
+    let close = |g: f64, w: f64| (g - w).abs() <= 1e-9 * w.abs().max(1.0);
+    for query in [
+        "rate(cpu_cycles[1m])",
+        "irate(cpu_cycles[1m])",
+        "increase(cpu_cycles[1m])",
+    ] {
+        let values = !query.starts_with("increase");
+        let mut held = Vec::new();
+        for k in 1..=10 {
+            let end = last + k * 500 * MS;
+            let what = format!("{query}, {} ms after the last row", k * 500);
+            let want = instant_by_labels(&single, query, end);
+            let got = instant_by_labels(&copies, query, end);
+            assert_eq!(
+                got.keys().collect::<Vec<_>>(),
+                want.keys().collect::<Vec<_>>(),
+                "{what}"
+            );
+            for (labels, (_, w)) in want.iter().filter(|_| values) {
+                assert!(close(got[labels].1, *w), "{what}: {got:?} against {want:?}");
+            }
+            if !got.is_empty() {
+                held.push(k);
+            }
+            for path in [Path_::Batched, Path_::PerSeries] {
+                let window = (last - MIN, end, 1.0);
+                let want = by_labels(&single, query, window, path);
+                let got = by_labels(&copies, query, window, path);
+                assert_eq!(
+                    got.keys().collect::<Vec<_>>(),
+                    want.keys().collect::<Vec<_>>(),
+                    "{what} ({path:?})"
+                );
+                for (labels, w) in &want {
+                    let g = &got[labels];
+                    let times = |p: &[(f64, f64)]| p.iter().map(|p| ns(p.0)).collect::<Vec<_>>();
+                    assert_eq!(times(g), times(w), "{what} ({path:?})");
+                    for (g, w) in g.iter().zip(w).filter(|_| values) {
+                        assert!(close(g.1, w.1), "{what} ({path:?}): {g:?} against {w:?}");
+                    }
+                }
+            }
+        }
+        // Held at the instants 0.5 to 3.5 s past the last row, as the
+        // source is.
+        assert_eq!(held, (1..=7).collect::<Vec<_>>(), "{query}: held instants");
+    }
+}
+
 /// A grid `increase` over a group counts the stretch from one member's
 /// last row to another member's lone row after a hole. A counter rising
 /// 1000 a second, of one process recorded by one source every 5 s to
@@ -2225,9 +2306,9 @@ fn a_group_increase_bridged_to_a_lone_row_starts_no_earlier_than_the_window() {
 /// 5, 20 and 50 s after it, where the minutely source holds the series;
 /// and with a counter rising at a varying rate ([`varying`]), the two
 /// sources from 10:00 have the same `increase(c[1m])` at the last row and
-/// 5, 20 and 50 s after it. Two copies of a source with the counter in every 16th of its rows, a
-/// second apart, to 10:09:52, have `increase(c[1m])` 60000 at the last row
-/// and 1, 5 and 15 s after it.
+/// 5, 20 and 50 s after it. Two copies of a source with the counter in
+/// every 16th of its rows, a second apart, to 10:09:52, have
+/// `increase(c[1m])` 60000 at the last row and 1, 5 and 15 s after it.
 #[test]
 fn a_held_group_increase_is_the_increase_at_the_last_row() {
     let dir = tempfile::tempdir().unwrap();
@@ -2341,6 +2422,87 @@ fn a_held_group_increase_is_the_increase_at_the_last_row() {
                         "{what} ({path:?}, {how}): {v:?}"
                     );
                 }
+            }
+        }
+    }
+}
+
+/// Two series of one group held at one instant, past last rows of their
+/// own: each held `increase` is the one at its own last row. Two copies of
+/// a source with rows a second apart to 10:10:00 and a counter rising 1000
+/// a second, in every 16th row for `cpu=0` (to 10:09:52) and every 4th for
+/// `cpu=1` (to 10:10:00), have `increase(c[1m])` 60000 for each at 10:10:02,
+/// where both are held, as at each one's last row: at the instant, and in a
+/// range from 10:09 at a 1 s step, on the batched and the per-series path.
+#[test]
+fn series_held_past_different_rows_each_hold_their_own_increase() {
+    let dir = tempfile::tempdir().unwrap();
+    let z = at(10, 0, 0);
+    let one = dir.path().join("one.dendro");
+    write(
+        &one,
+        &[spec(
+            &[("host", "a")],
+            &[("e1", z)],
+            rows(z, at(10, 10, 0), S),
+            move |ts| {
+                let k = (ts - z) / S;
+                let mut counters = Vec::new();
+                if k.is_multiple_of(16) {
+                    counters.push(("cpu_cycles/cpu=0", (ts - BASE) / MS));
+                }
+                if k.is_multiple_of(4) {
+                    counters.push(("cpu_cycles/cpu=1", (ts - BASE) / MS));
+                }
+                Read {
+                    counters,
+                    gauges: vec![("g", 1)],
+                    histograms: Vec::new(),
+                    window: MS,
+                }
+            },
+        )],
+    );
+    let both = dir.path().join("both.dendro");
+    combine(&both, &[(&one, None), (&one, None)]);
+    let copies = open(&both);
+    let query = "increase(cpu_cycles[1m])";
+    let close = |g: f64, w: f64| (g - w).abs() <= 1e-9 * w.abs().max(1.0);
+    let cpu = |labels: &Labels| labels.get("cpu").cloned().unwrap_or_default();
+    let mut own = BTreeMap::new();
+    for (c, last) in [("0", at(10, 9, 52)), ("1", at(10, 10, 0))] {
+        let at_last = instant_by_labels(&copies, query, last);
+        let (_, v) = at_last
+            .iter()
+            .find(|(l, _)| cpu(l) == c)
+            .unwrap_or_else(|| panic!("cpu={c}: no {query} at its last row"));
+        assert!(close(v.1, 60_000.0), "cpu={c}: {v:?} at its last row");
+        own.insert(c.to_string(), v.1);
+    }
+    let t = at(10, 10, 2);
+    let got = instant_by_labels(&copies, query, t);
+    let got: BTreeMap<String, f64> = got.iter().map(|(l, v)| (cpu(l), v.1)).collect();
+    assert_eq!(
+        got.keys().collect::<Vec<_>>(),
+        own.keys().collect::<Vec<_>>()
+    );
+    for (c, v) in &got {
+        assert!(close(*v, own[c]), "cpu={c}: instant {v} against {}", own[c]);
+    }
+    for path in [Path_::Batched, Path_::PerSeries] {
+        for (how, start) in [("instant", t), ("range", at(10, 9, 0))] {
+            let got = by_labels(&copies, query, (start, t, 1.0), path);
+            for (c, want) in &own {
+                let v = got
+                    .iter()
+                    .find(|(l, _)| cpu(l) == *c)
+                    .and_then(|(_, p)| p.last())
+                    .filter(|p| ns(p.0) == t)
+                    .map(|p| p.1);
+                assert!(
+                    v.is_some_and(|v| close(v, *want)),
+                    "cpu={c} ({path:?}, {how}): {v:?} against {want}"
+                );
             }
         }
     }

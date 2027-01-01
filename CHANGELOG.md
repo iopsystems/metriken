@@ -65,13 +65,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   within its typical spacing of that end, and no later producer epoch of
   its source follows it (another member may read on after a hole over the
   end), at the increase over the window ending at the group's last row
-  before the end. An instant
-  query just after a recording's last row lost such series, and a range
-  ending there had no points after the last row, so
-  `sum(increase(c[1m]))` there was too low or empty (for two hosts, one
-  of them restarted, it fell to the other host's increase). Results at
-  and before a group's last row are unchanged. In metriken-query 0.51.0
+  before the end. An instant query just after a recording's last row lost
+  such series, and a range ending there had no points after the last row,
+  so `sum(increase(c[1m]))` there was too low or empty (for two hosts, one
+  of them restarted, it fell to the other host's increase). Results at and
+  before a group's last row are unchanged. In metriken-query 0.51.0
   through 0.54.1.
+- **Fixed:** a grid `rate` or `irate` over a process group of several
+  members (copies or dumps of a recording, or a source whose producer
+  restarted) is now held past a member's last row as over one recording:
+  while that row is within the series' typical spacing of the range's end
+  and the member has no row after the end. It was dropped one interval of
+  the member's table after that row. A series in every 4th row of a table
+  written every second was held at instants up to 3.5 s past its last row
+  from one recording, but only up to 1 s from two copies of it; rows with
+  jitter, rows that quicken before the end, and a hole before the last row
+  lost points the same way. Results at and before a member's last row are
+  unchanged. In metriken-query 0.42.0 through 0.54.1.
 - **Fixed:** a grid `increase` over a process group of several members
   of one producer epoch, at a member's row after a hole in its rows, left
   out the stretch before that row when no member had read it and another
