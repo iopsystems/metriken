@@ -169,6 +169,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `sum(irate(a[5s])) == sum(irate(b[5s]))`, could gain or lose points. The
   values of a single series did not vary. In metriken-storage 0.1.0 through
   0.15.3.
+- **Added:** `DataSource::resident_counter_streams`: the series `counters`
+  reads, as streams that carry the `interval` and `source` their
+  `counter_streams` give them, or `None` (the default) from a source that
+  cannot say. `types::resident_streams` answers it for a source whose
+  streams set neither. This crate's sources answer it. metriken-query takes
+  each series' row interval from it when a subquery's `rate`, `irate` or
+  `increase` reads a source that has no batched scan. A source outside this
+  crate that wraps others should forward it: otherwise metriken-query
+  matches the streams to the rows itself, which can fetch a segment per
+  series once the segments do not fit the buffer pool.
 
 ### metriken-query 0.54.1
 
