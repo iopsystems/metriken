@@ -48,7 +48,11 @@ pub(crate) enum Reduce {
 /// sorted and without repeats, when given, else `start_ns + k·step_ns` up to
 /// `end_ns`, or `start_ns` alone for a zero step or a range of one point. The
 /// caller snaps `start_ns` as the gauge grid does.
-pub(crate) fn times(start_ns: u64, end_ns: u64, step_ns: u64, eval: Option<&[u64]>) -> Vec<u64> {
+///
+/// A grid is not collected: a range at a step of a nanosecond has more
+/// times than memory holds. [`Times::at`] and [`Times::seek`] reach any of
+/// them.
+pub(crate) fn times(start_ns: u64, end_ns: u64, step_ns: u64, eval: Option<&[u64]>) -> Times {
     if let Some(points) = eval {
         // In order and once each: the walk reads each part's rows forward.
         let mut times: Vec<u64> = points
@@ -58,13 +62,68 @@ pub(crate) fn times(start_ns: u64, end_ns: u64, step_ns: u64, eval: Option<&[u64
             .collect();
         times.sort_unstable();
         times.dedup();
-        return times;
+        return Times::Points(times);
     }
     if step_ns == 0 || end_ns <= start_ns {
-        return vec![start_ns];
+        return Times::Grid {
+            start_ns,
+            step_ns: 1,
+            last: 0,
+        };
     }
-    let n = ((end_ns - start_ns) / step_ns).saturating_add(1);
-    (0..n).map(|k| start_ns + k * step_ns).collect()
+    Times::Grid {
+        start_ns,
+        step_ns,
+        last: (end_ns - start_ns) / step_ns,
+    }
+}
+
+/// The evaluation times of a read, in order: see [`times`].
+pub(crate) enum Times {
+    Points(Vec<u64>),
+    /// `start_ns + k·step_ns` for `k` in `0..=last`; the last of them is at
+    /// most the range's end, so none overflows.
+    Grid {
+        start_ns: u64,
+        step_ns: u64,
+        last: u64,
+    },
+}
+
+impl Times {
+    /// The time at position `k`, or `None` past the last.
+    pub(crate) fn at(&self, k: u64) -> Option<u64> {
+        match self {
+            Times::Points(points) => usize::try_from(k).ok().and_then(|k| points.get(k).copied()),
+            Times::Grid {
+                start_ns,
+                step_ns,
+                last,
+            } => (k <= *last).then(|| start_ns + k * step_ns),
+        }
+    }
+
+    /// The position of the first time at or after `t`, which may be past
+    /// the last.
+    fn seek(&self, t: u64) -> u64 {
+        match self {
+            Times::Points(points) => points.partition_point(|&p| p < t) as u64,
+            Times::Grid {
+                start_ns, step_ns, ..
+            } => t.saturating_sub(*start_ns).div_ceil(*step_ns),
+        }
+    }
+
+    pub(crate) fn first(&self) -> Option<u64> {
+        self.at(0)
+    }
+
+    pub(crate) fn last(&self) -> Option<u64> {
+        match self {
+            Times::Points(points) => points.last().copied(),
+            Times::Grid { last, .. } => self.at(*last),
+        }
+    }
 }
 
 /// One part of a read: a stream whose rows share an interval, and how long
@@ -127,7 +186,7 @@ fn merged(parts: Vec<Part>) -> Option<Merged> {
 /// had one. The accumulators must be drained by `at`.
 fn walk(
     mut m: Merged,
-    times: &[u64],
+    times: &Times,
     series_group: &[usize],
     groups: usize,
     mut at: impl FnMut(u64, &mut [Accum], &[bool]),
@@ -136,7 +195,8 @@ fn walk(
     let mut present = vec![false; groups];
     // Per series: the part and position of its answering row at this time.
     let mut best: Vec<Option<(u64, usize, usize)>> = vec![None; m.series.len()];
-    for &t in times {
+    let mut k = 0;
+    while let Some(t) = times.at(k) {
         best.fill(None);
         for (pi, part) in m.parts.iter_mut().enumerate() {
             while let Some(row) = part.rows.next_if(|r| r.timestamp <= t) {
@@ -164,6 +224,27 @@ fn walk(
             add_state(snapshot, &mut accums[g]);
         }
         at(t, &mut accums, &present);
+        // A grid of a nanosecond step over every nanosecond ends at
+        // `u64::MAX`.
+        let Some(after) = k.checked_add(1) else {
+            break;
+        };
+        k = if best.iter().any(Option::is_some) {
+            after
+        } else {
+            // No row is held, and none is until a part's next row: go to
+            // the first time at or after it, so a fine step over a long
+            // stretch without rows costs nothing.
+            let Some(next) = m
+                .parts
+                .iter_mut()
+                .filter_map(|part| part.rows.peek().map(|r| r.timestamp))
+                .min()
+            else {
+                break;
+            };
+            times.seek(next).max(after)
+        };
     }
 }
 
@@ -188,7 +269,7 @@ pub(crate) fn quantiles(
     parts: Vec<Part>,
     quantiles_in: &[f64],
     group_by: GroupBy<'_>,
-    times: &[u64],
+    times: &Times,
     metric_name: &str,
 ) -> Vec<MatrixSample> {
     let Some(m) = merged(parts) else {
@@ -225,7 +306,7 @@ pub(crate) fn reduce(
     parts: Vec<Part>,
     reduce: Reduce,
     group_by: GroupBy<'_>,
-    times: &[u64],
+    times: &Times,
     metric_name: &str,
 ) -> Vec<MatrixSample> {
     let Some(m) = merged(parts) else {
@@ -290,7 +371,7 @@ fn value(r: &CumulativeROHistogramRef<'_>, reduce: Reduce) -> Option<(f64, Optio
 /// The summed state of every series at each of `times`, as a heatmap: a
 /// column per time at which any series has a value (an empty state is a
 /// column with no cells), a cell per non-empty bucket.
-pub(crate) fn heatmap(parts: Vec<Part>, times: &[u64]) -> Option<HistogramHeatmapResult> {
+pub(crate) fn heatmap(parts: Vec<Part>, times: &Times) -> Option<HistogramHeatmapResult> {
     let m = merged(parts)?;
     let config: Config = m.config;
     if m.series.is_empty() {
@@ -474,7 +555,7 @@ mod tests {
             vec![(s(), S)],
             Reduce::Count,
             GroupBy::Include(&[]),
-            &[10 * S],
+            &times(10 * S, 10 * S, S, None),
             "free",
         );
         assert_eq!(count[0].values, [(10.0, 0.0)]);
@@ -482,7 +563,7 @@ mod tests {
             vec![(s(), S)],
             Reduce::Mean,
             GroupBy::Include(&[]),
-            &[10 * S],
+            &times(10 * S, 10 * S, S, None),
             "free"
         )
         .is_empty());
@@ -490,7 +571,7 @@ mod tests {
             vec![(stream(rows, 1), S)],
             &[0.5],
             GroupBy::Include(&[]),
-            &[10 * S],
+            &times(10 * S, 10 * S, S, None),
             "free"
         )
         .is_empty());
@@ -509,7 +590,7 @@ mod tests {
             vec![(stream(rows, 2), S)],
             &[0.5, 1.0],
             GroupBy::Include(&[]),
-            &[10 * S],
+            &times(10 * S, 10 * S, S, None),
             "free",
         );
         let by_q: Vec<(String, f64)> = got

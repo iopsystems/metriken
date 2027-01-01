@@ -70,8 +70,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   subquery.
 - **Fixed:** a range query whose start is more than 1 µs after its end is
   empty. The query is not evaluated, so a refusal (`c is a counter: ...`)
-  is no longer reported; an archive still reports a query that does not
-  parse or that names no metric it holds. Over a `MemoryStore` such a
+  is no longer reported; an archive still reports what it checks before
+  evaluating: a query that does not parse or names no metric it holds, or
+  a metric of different kinds in the recordings it reads. Over a
+  `MemoryStore` such a
   range of a gauge (`g`, `sum(g)`), or of a function whose range does not
   reach back to the end (`rate(c[1s])`, `irate(c[5s])` or `deriv(g[5s])`
   from 1700000050 to 1700000010), panicked, in metriken-query 0.26.0 (the
@@ -86,6 +88,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   build; a release build gave no value at a time before an earlier one.
   The timestamps are now evaluated in order and once each. In
   metriken-query 0.42.0 through 0.54.1 (a release build run at 0.54.1).
+- **Fixed:** `histogram_count`, `histogram_sum`, `histogram_mean` and
+  `histogram_quantile` of a gauge histogram over a range at a very fine
+  step, such as 0 to 1.7e9 s at a step of 1e-9 s, panicked ("capacity
+  overflow"): every evaluation time was collected before a row was read,
+  which for a shorter range took 8 bytes a step (80 MB for ten seconds at
+  a step of 1 µs). The times are now walked one at a time, and a stretch
+  with no row held is skipped to the next row, so that range gives its
+  points at 1.7e9 s at once. In metriken-query 0.42.0, which first reads a
+  gauge histogram, through 0.54.1 (both run).
 
 ### metriken-storage (unreleased)
 
